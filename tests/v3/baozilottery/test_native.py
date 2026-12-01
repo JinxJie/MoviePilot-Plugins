@@ -357,6 +357,76 @@ def test_known_refusal_and_balance_guard():
     assert not obj2._run()["success"] and not session2.posts
 
 
+def test_duplicate_rejection_retries_three_times_then_succeeds():
+    refusal = Response(payload={"ret": 1, "msg": "操作重复，请稍后"})
+    success = Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}})
+    obj, session = plugin([refusal, refusal, refusal, success], count=1, mode="single")
+    waits = []
+    obj._stop_requested.wait = lambda seconds: waits.append(seconds) or False
+    result = obj._run()
+    assert result["success"] and result["count"] == 1
+    assert len(session.posts) == 4 and waits == [obj._interval, 10, 20, 40]
+    assert obj.get_data("pending") is None and len(obj.get_data("history")) == 1
+
+
+def test_duplicate_retry_resets_next_draw_queue_clock():
+    refusal = Response(payload={"ret": 1, "msg": "重复"})
+    success = Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}})
+    obj, session = plugin([refusal, success, success], count=2, mode="single")
+    clock = [0.0]
+    waits = []
+    original_post = session.post
+    def post(*args, **kwargs):
+        response = original_post(*args, **kwargs)
+        clock[0] += 1
+        return response
+    def wait(seconds):
+        waits.append(seconds)
+        clock[0] += seconds
+        return False
+    session.post = post
+    obj._stop_requested.wait = wait
+    with patch.object(module.time, "monotonic", side_effect=lambda: clock[0]):
+        result = obj._run()
+    assert result["success"] and result["count"] == 2
+    assert len(session.posts) == 3 and waits == [obj._interval, 10, obj._interval - 1]
+
+
+def test_duplicate_rejection_exhaustion_stops_without_consumption():
+    refusal = Response(payload={"ret": 1, "msg": "重复"})
+    obj, session = plugin([refusal] * 4, count=1, mode="single")
+    waits = []
+    obj._stop_requested.wait = lambda seconds: waits.append(seconds) or False
+    result = obj._run()
+    assert not result["success"] and result["count"] == 0
+    assert "重试" in result["message"] and len(session.posts) == 4
+    assert waits == [obj._interval, 10, 20, 40]
+    assert obj.get_data("pending") is None and not obj.get_data("history")
+
+
+def test_duplicate_rejection_changed_balance_never_retries():
+    obj, session = plugin([Response(payload={"ret": 1, "msg": "重复"})], count=1, mode="single")
+    balances = iter([2200, 2200, 2100, 2100])
+    obj._read_page = lambda _: (100, next(balances))
+    result = obj._run()
+    assert not result["success"] and len(session.posts) == 1
+    assert obj.get_data("pending") and "待核对" in result["message"]
+
+
+def test_duplicate_rejection_stop_during_wait_does_not_retry():
+    obj, session = plugin([Response(payload={"ret": 1, "msg": "重复"})], count=1, mode="single")
+    waits = []
+    def wait(seconds):
+        waits.append(seconds)
+        if len(waits) == 2:
+            obj._stop_requested.set()
+        return False
+    obj._stop_requested.wait = wait
+    result = obj._run()
+    assert not result["success"] and len(session.posts) == 1
+    assert obj.get_data("pending") is None
+
+
 def test_bad_success_keeps_pending():
     obj, session = plugin([Response(payload={"ret": 0, "data": {"prize_text": ""}})])
     assert not obj._run()["success"] and obj.get_data("pending")

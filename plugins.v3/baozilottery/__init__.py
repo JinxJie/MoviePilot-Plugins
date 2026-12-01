@@ -344,6 +344,28 @@ class BaoziLottery(_PluginBase):
         logger.warning("包子抽奖 POST 响应未能确认：HTTP %s；结果未知，不重试", response.status_code)
         raise RuntimeError("抽奖响应不明，已暂停后续消费，请在站点核对")
 
+    def _paid_with_duplicate_retry(self, session, bulk, cost, balance, sent_at, generation):
+        for attempt in range(4):
+            if attempt:
+                delay = max(self._interval, 10 * (2 ** (attempt - 1)))
+                logger.warning("包子站点拒绝重复请求：等待 %s 秒后重试（%s/3）", delay, attempt)
+                self._stop_requested.wait(delay)
+                if self._stop_requested.is_set() or generation != self._run_generation:
+                    return (None, "配置已变更或收到停止请求"), sent_at
+                current_cost, current_balance = self._read_page(session)
+                if current_cost != cost or current_balance != balance:
+                    raise RuntimeError("拒绝后余额或成本变化，抽奖结果待核对")
+                sent_at = time.monotonic()
+                logger.info("包子抽奖重复拒绝后补试：%s/3，类型=%s，余额=%s",
+                            attempt, "十连" if bulk else "单抽", format_magic(current_balance))
+            result = self._paid(session, bulk)
+            if result[0] is not None or result[1] != "站点拒绝：重复":
+                return result, sent_at
+            current_cost, current_balance = self._read_page(session)
+            if current_cost != cost or current_balance != balance:
+                raise RuntimeError("拒绝后余额或成本变化，抽奖结果待核对")
+        return (None, "站点重复拒绝，已重试3次"), sent_at
+
     def _notify_result(self, title, lines):
         if self._notify:
             try:
@@ -446,13 +468,15 @@ class BaoziLottery(_PluginBase):
                             completed, target, "十连" if bulk else "单抽", gap,
                             format_magic(fresh_balance), count * cost)
                 try:
-                    result = self._paid(session, bulk)
+                    result, last_sent = self._paid_with_duplicate_retry(
+                        session, bulk, cost, fresh_balance, sent_at, generation)
                 except Exception:
                     raise RuntimeError("抽奖结果待核对，已停止；请在站点检查记录") from None
                 if result[0] is None:
                     self._write("pending", None)
                     reason = result[1]
                     break
+                sent_at = last_sent
                 prizes, magic, duration_ms = result
                 history = self._stored("history", [])
                 history.append({"time": marker["time"], "prizes": prizes, "count": count,
