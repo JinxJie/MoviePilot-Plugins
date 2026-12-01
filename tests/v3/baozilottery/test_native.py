@@ -85,6 +85,7 @@ def plugin(responses, **config):
     obj.init_plugin({"cookie": "test=value", "notify": True, **config})
     session = Session(responses)
     obj._session = lambda: session
+    obj._stop_requested.wait = lambda seconds: False
     return obj, session
 
 
@@ -154,6 +155,125 @@ def test_page_and_prizes():
         assert False, "incomplete bulk must stop"
 
 
+def test_site_prize_rules_report_hits_not_inventory():
+    prizes = [("邀请", 2), ("临时邀请", 3), ("VIP 7天", 2),
+              ("勋章", 2), ("改名卡", 3), ("彩虹 ID 7天", 2),
+              ("谢谢参与", 1)]
+    totals = module.prize_stats(prizes)
+    assert totals["中奖次数"] == 14 and totals["谢谢参与"] == 1
+    assert totals["邀请中奖次数"] == 2 and totals["临时邀请中奖次数"] == 3
+    assert totals["VIP中奖次数"] == 2 and totals["勋章中奖次数"] == 2
+    assert totals["改名卡中奖次数"] == 3
+    assert totals["彩虹ID中奖次数"] == 2 and totals["彩虹ID天数"] == 14
+    assert "邀请" not in totals and "VIP天数" not in totals and "改名卡" not in totals
+
+
+def test_conversion_requires_explicit_magic_in_response():
+    prizes, magic = module.parse_prizes("5次 邀请<br>2次 VIP 7天<br>"
+                                        "2次 勋章<br>1次 改名卡", bulk=True)
+    assert magic == 0
+    assert module.prize_stats(prizes)["邀请中奖次数"] == 5
+    prizes, magic = module.parse_prizes("5次 邀请折换魔力 10,000<br>"
+                                        "2次 VIP 折换魔力 2000<br>"
+                                        "2次 勋章折换魔力 500<br>"
+                                        "1次 改名卡", bulk=True)
+    assert magic == 55000
+    stats = module.prize_stats(prizes)
+    assert stats["邀请中奖次数"] == 5 and stats["VIP中奖次数"] == 2
+    assert stats["勋章中奖次数"] == 2 and stats["改名卡中奖次数"] == 1
+
+
+def test_adaptive_duration_and_send_time_fallback():
+    class Clock:
+        now = 0.0
+        sent = []
+        waits = []
+
+        def monotonic(self):
+            return self.now
+
+        def wait(self, seconds):
+            self.waits.append(seconds)
+            self.now += seconds
+            return False
+
+    clock = Clock()
+    responses = [Response(payload={"ret": 0, "data": {"prize_text": "魔力 5", "duration": 3976}}),
+                 Response(payload={"ret": 0, "data": {"prize_text": "魔力 5", "duration": 7666}}),
+                 Response(payload={"ret": 0, "data": {"prize_text": "魔力 5", "duration": -1}}),
+                 Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}})]
+    obj, session = plugin(responses, count=4, mode="single", interval=8)
+    original_post = session.post
+
+    def post(url, **kwargs):
+        clock.sent.append(clock.now)
+        clock.now += 0.3  # HTTP/JSON processing time is part of the cooldown.
+        return original_post(url, **kwargs)
+
+    session.post = post
+    with patch.object(module.time, "monotonic", clock.monotonic), \
+         patch.object(obj._stop_requested, "wait", clock.wait):
+        result = obj._run()
+    assert result["success"] and result["count"] == 4
+    assert len(session.posts) == 4
+    assert abs(clock.sent[1] - clock.sent[0] - 3.976) < 0.001
+    assert abs(clock.sent[2] - clock.sent[1] - 7.666) < 0.001
+    assert abs(clock.sent[3] - clock.sent[2] - 8) < 0.001
+    assert abs(clock.waits[0] - 8) < 0.001
+    assert abs(clock.waits[1] - 3.676) < 0.001
+    assert module.draw_duration_ms("300000") == 300000
+    for invalid in (None, False, 0, -1, 300001, "nan", "inf", "invalid", {}):
+        assert module.draw_duration_ms(invalid) is None
+
+
+def test_stop_during_initial_fallback_prevents_paid_request():
+    obj, session = plugin([Response(payload={"ret": 0, "data": {"prize_text": "魔力 5"}})])
+    def stop_on_wait(seconds):
+        assert seconds == 8
+        obj._stop_requested.set()
+        return True
+    with patch.object(obj._stop_requested, "wait", stop_on_wait):
+        result = obj._run()
+    assert not result["success"] and not session.posts
+    assert obj.get_data("pending") is None
+
+
+def test_diagnostic_logs_redact_untrusted_response():
+    import io
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    log = sys.modules["app.sdk.logging"].logger
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+    try:
+        obj, session = plugin([Response(payload={"ret": 1, "msg": "魔力不足 secret=value"})])
+        result = obj._run()
+        assert not result["success"] and len(session.posts) == 1
+        assert "secret=value" not in stream.getvalue() + str(obj.messages)
+        assert "明确拒绝" in stream.getvalue() and "待核对=False" in stream.getvalue()
+        stream.seek(0)
+        stream.truncate(0)
+        obj, session = plugin([Response(payload=ValueError("secret=value"))])
+        result = obj._run()
+        assert not result["success"] and obj.get_data("pending")
+        assert "secret=value" not in stream.getvalue() + str(obj.messages)
+        assert "解析失败" in stream.getvalue() and "待核对=True" in stream.getvalue()
+        stream.seek(0)
+        stream.truncate(0)
+        obj, session = plugin([Response(payload={"ret": 0, "data": {"prize_text": "魔力 5"}}),
+                               Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}})],
+                              count=2, mode="single", interval=3)
+        with patch.object(obj._stop_requested, "wait", return_value=False):
+            assert obj._run()["success"]
+        text = stream.getvalue()
+        assert "间隔=首次" in text and "兜底间隔=3" in text and "配置兜底" in text
+        assert "本笔奖品=魔力 5×1" in text and "确认次数=2" in text
+        assert "test=value" not in text
+    finally:
+        log.removeHandler(handler)
+
+
 def test_success_bulk_and_single():
     obj, session = plugin([Response(payload={"ret": 0, "data": {"prize_text": "10次 魔力 5"}}),
                            Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}})], count=11)
@@ -168,15 +288,47 @@ def test_success_bulk_and_single():
     assert obj.get_page()
 
 
-def test_unknown_response_blocks_next_run():
-    obj, session = plugin([Response(payload=TimeoutError())], count=3)
+def test_unknown_result_archived_once_then_next_run_is_new_draw():
+    obj, session = plugin([Response(payload=TimeoutError()),
+                           Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}})],
+                          count=1, mode="single")
     assert not obj._run()["success"]
-    assert obj.get_data("pending") and len(session.posts) == 1
+    marker = obj.get_data("pending")
+    assert marker and len(session.posts) == 1
     again = module.BaoziLottery()
     again.data = obj.data
-    again.init_plugin({"cookie": "test=value", "count": 3})
+    again.init_plugin({"cookie": "test=value", "count": 1, "mode": "single"})
     again._session = lambda: session
-    assert not again._run()["success"] and len(session.posts) == 1
+    result = again._run()
+    assert result["success"] and result["count"] == 1
+    assert len(session.posts) == 2 and again.get_data("pending") is None
+    assert again.get_data("unknown_history") == [marker]
+    assert len(again.get_data("history")) == 1
+    assert again.get_data("history")[0]["time"] != marker["time"] or len(session.posts) == 2
+
+
+def test_archive_failure_does_not_issue_paid_request():
+    obj, session = plugin([])
+    marker = {"time": "2026-12-01T11:02:30", "count": 1, "cost": 100, "balance": 2200}
+    obj.save_data("pending", marker)
+    original = obj.save_data
+    def fail_archive(key, value):
+        if key == "unknown_history":
+            return
+        original(key, value)
+    obj.save_data = fail_archive
+    result = obj._run()
+    assert not result["success"] and obj.get_data("pending") == marker
+    assert not session.posts
+
+
+def test_magic_display_never_uses_scientific_notation():
+    obj, _ = plugin([])
+    obj._read_page = lambda _: (100, 1493810.0)
+    page = obj.get_page()
+    assert "1,493,810" in str(page)
+    assert "e+" not in str(page)
+    assert module.format_magic(1493810.25) == "1,493,810.25"
 
 
 def test_known_refusal_and_balance_guard():
@@ -204,14 +356,18 @@ def test_continuous_reinvests_prize_and_stops_at_reserve():
     assert result["count"] == 2 and len(session.posts) == 2
     assert "魔力不足" in result["message"]
     assert len([m for m in obj.messages if "运行状态" in m["title"]]) == 2
-    assert "当前余额：2100" in obj.messages[-1]["text"]
+    assert "当前余额：2,100" in obj.messages[-1]["text"]
 
 
 def test_continuous_stop_and_unknown_result():
-    obj, session = plugin([Response(payload=TimeoutError())], continuous=True, mode="single")
+    obj, session = plugin([Response(payload=TimeoutError()),
+                           Response(payload=TimeoutError())], continuous=True, mode="single")
     assert not obj._run()["success"] and len(session.posts) == 1
-    assert obj.get_data("pending") and obj._run()["count"] == 0
-    assert len(session.posts) == 1
+    first = obj.get_data("pending")
+    assert first and obj._run()["count"] == 0
+    assert len(session.posts) == 2
+    assert obj.get_data("unknown_history") == [first]
+    assert obj.get_data("pending")
     other, stopped_session = plugin([], continuous=True)
     assert not other._stop_run()["success"]
     other._lock.acquire()
@@ -234,7 +390,7 @@ def test_bulk_progress_grand_prize_and_template():
     assert any("运行状态" in t for t in titles)
     assert any("命中大奖" in t for t in titles)
     assert "本轮盈亏" in obj.messages[-1]["text"]
-    assert "当前余额：2200" in obj.messages[-1]["text"]
+    assert "当前余额：2,200" in obj.messages[-1]["text"]
 
 
 def test_lifecycle_and_proxy():
@@ -258,9 +414,14 @@ def test_cookie_source_and_grouped_form():
     form, defaults = obj.get_form()
     sections = form[0]["content"]
     assert [item["content"][0]["content"][1]["text"] for item in sections] == [
-        "基础设置", "站点设置", "抽奖参数", "站内信", "说明"]
+        "基础设置", "站点设置", "抽奖参数", "说明"]
     site_fields = sections[1]["content"][2]["content"][0]["content"]
     assert site_fields[0]["content"][0]["props"]["model"] == "cookie_source"
+    models = [col["content"][0]["props"]["model"] for section in sections[:3]
+              for row in section["content"][2]["content"] for col in row["content"]]
+    assert len(models) == len(set(models)) == len(defaults)
+    assert set(models) == set(defaults)
+    assert models.index("clean_mail") > models.index("grand_stop")
     assert defaults["cookie_source"] == "manual"
     assert defaults["big_prize_keywords"] == "1000000,勋章"
     assert defaults["clean_mail"] is False

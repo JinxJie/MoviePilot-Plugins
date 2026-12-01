@@ -5,6 +5,7 @@ import threading
 import time
 from collections import Counter
 from datetime import datetime
+from decimal import Decimal
 from html.parser import HTMLParser
 
 from apscheduler.triggers.cron import CronTrigger
@@ -95,6 +96,9 @@ def parse_page(html):
     return cost if cost and cost > 0 else None, balance
 
 
+def format_magic(value):
+    return format(Decimal(str(value)).normalize(), ",f")
+
 def parse_prizes(text, bulk=False):
     if not isinstance(text, str) or not text.strip():
         raise ValueError("missing prize")
@@ -120,21 +124,48 @@ def parse_prizes(text, bulk=False):
     return prizes, magic
 
 
+def draw_duration_ms(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        duration = Decimal(str(value))
+    except (ValueError, ArithmeticError):
+        return None
+    return float(duration) if duration.is_finite() and 0 < duration <= 300000 else None
+
+
 def prize_stats(prizes):
     totals = Counter()
     for name, count in prizes:
-        match = re.search(r"(\d+(?:\.\d+)?)", name.replace(",", ""))
-        value = float(match.group(1)) if match else 0
         if "谢谢参与" in name:
             totals["谢谢参与"] += count
-        elif "魔力" in name:
-            totals["中奖次数"] += count
-        else:
-            kind = next((label for key, label in (("上传量", "上传GB"), ("彩虹", "彩虹ID天数"),
-                        ("VIP", "VIP天数"), ("改名卡", "改名卡"), ("补签卡", "补签卡"),
-                        ("邀请", "邀请"), ("勋章", "勋章")) if key in name), "其他奖品")
-            totals[kind] += value * count if kind != "其他奖品" else count
-            totals["中奖次数"] += count
+            continue
+        totals["中奖次数"] += count
+        if "临时邀请" in name:
+            totals["临时邀请中奖次数"] += count
+        elif "邀请" in name:
+            totals["邀请中奖次数"] += count
+        elif "彩虹" in name:
+            totals["彩虹ID中奖次数"] += count
+            days = re.search(r"(\d+(?:\.\d+)?)\s*天", name)
+            if days:
+                totals["彩虹ID天数"] += float(days.group(1)) * count
+        elif "VIP" in name:
+            totals["VIP中奖次数"] += count
+        elif "勋章" in name:
+            totals["勋章中奖次数"] += count
+        elif "改名卡" in name:
+            totals["改名卡中奖次数"] += count
+        elif "补签卡" in name:
+            totals["补签卡中奖次数"] += count
+        elif "上传量" in name:
+            amount = re.search(r"(\d+(?:\.\d+)?)\s*GB", name.replace(",", ""), re.I)
+            if amount:
+                totals["上传GB"] += float(amount.group(1)) * count
+            else:
+                totals["上传量中奖次数"] += count
+        elif "魔力" not in name:
+            totals["其他奖品"] += count
     return totals
 
 
@@ -142,7 +173,7 @@ class BaoziLottery(_PluginBase):
     plugin_name = "包子 幸运大转盘"
     plugin_desc = "包子 幸运大转盘单抽/十连抽、魔力护栏、统计与结果通知；抽奖消耗魔力"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/baozilottery.png"
-    plugin_version = "3.0.0"
+    plugin_version = "3.0.1"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "baozilottery_"
@@ -277,18 +308,35 @@ class BaoziLottery(_PluginBase):
             response = session.post(self.BASE + path, data={"option": "0"} if bulk else {},
                                     headers={"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"},
                                     timeout=30)
+        except Exception as exc:
+            logger.warning("包子抽奖 POST 网络失败：%s；结果未知，不重试", type(exc).__name__)
+            raise RuntimeError("抽奖响应不明，已暂停后续消费，请在站点核对") from None
+        try:
             payload = response.json()
-        except Exception:
+        except Exception as exc:
+            logger.warning("包子抽奖 POST 解析失败：HTTP %s，%s；结果未知，不重试",
+                           response.status_code, type(exc).__name__)
             raise RuntimeError("抽奖响应不明，已暂停后续消费，请在站点核对") from None
         if not isinstance(payload, dict):
+            logger.warning("包子抽奖 POST 返回格式异常：HTTP %s；结果未知，不重试", response.status_code)
             raise RuntimeError("抽奖响应不明，已暂停后续消费，请在站点核对")
         if response.status_code == 200 and payload.get("ret") == 0:
             data = payload.get("data")
-            return parse_prizes(data.get("prize_text") if isinstance(data, dict) else None, bulk)
+            try:
+                prizes, magic = parse_prizes(data.get("prize_text") if isinstance(data, dict) else None, bulk)
+                return prizes, magic, draw_duration_ms(data.get("duration")) if isinstance(data, dict) else None
+            except ValueError:
+                logger.warning("包子抽奖 POST 奖品格式异常：HTTP 200，ret=0；结果未知，不重试")
+                raise RuntimeError("抽奖响应不明，已暂停后续消费，请在站点核对") from None
         message = str(payload.get("msg") or "")
         if response.status_code in (200, 400, 429) and payload.get("ret") not in (None, 0) and any(x in message for x in
             ("不足", "不够", "上限", "用完", "已达", "请登录", "未登录", "权限", "重复", "请稍后", "频繁", "太快", "冷却")):
-            return None, message[:60]
+            category = next(x for x in
+                            ("不足", "不够", "上限", "用完", "已达", "请登录", "未登录", "权限", "重复", "请稍后", "频繁", "太快", "冷却") if x in message)
+            logger.warning("包子抽奖 POST 明确拒绝：HTTP %s，类别=%s，未计入消费",
+                           response.status_code, category)
+            return None, "魔力不足" if category in ("不足", "不够") else f"站点拒绝：{category}"
+        logger.warning("包子抽奖 POST 响应未能确认：HTTP %s；结果未知，不重试", response.status_code)
         raise RuntimeError("抽奖响应不明，已暂停后续消费，请在站点核对")
 
     def _notify_result(self, title, lines):
@@ -337,19 +385,31 @@ class BaoziLottery(_PluginBase):
         spent = won = completed = 0
         reason = ""
         generation = self._run_generation
+        last_sent = None
         try:
             if self._stop_requested.is_set():
                 raise RuntimeError("用户手动停止抽奖")
-            if self.get_data("pending"):
-                raise RuntimeError("上次抽奖结果待核对，请先在站点核实；本插件不会自动重抽")
             session = self._session()
             cost, balance = self._read_page(session)
+            logger.info("包子抽奖预检：余额=%s 魔力，单抽成本=%s，保留=%s，模式=%s，兜底间隔=%s秒",
+                        format_magic(balance), cost, self._reserve, self._mode, self._interval)
+            pending = self.get_data("pending")
+            if pending:
+                if self._stop_requested.is_set() or generation != self._run_generation:
+                    raise RuntimeError("配置已变更或收到停止请求")
+                unknown = self._stored("unknown_history", [])
+                if pending not in unknown:
+                    self._write("unknown_history", [*unknown, pending][-200:])
+                self._write("pending", None)
+                logger.warning("包子上一笔抽奖结果未知，已归档并解除暂停；未补记奖品或重发旧请求")
             target = (5000 if self._continuous else
                       min(5000, int(max(0, balance - self._reserve) // cost)) if self._maximum else self._count)
             if target == 0:
                 raise RuntimeError("魔力不足或低于保留值")
             logger.info("包子抽奖开始：%s，单次消耗 %s",
                         "持续抽（本轮安全上限 5000 次）" if self._continuous else f"目标 {target} 次", cost)
+            logger.info("包子抽奖首次排队：兜底间隔=%s秒", self._interval)
+            self._stop_requested.wait(self._interval)
             while completed < target:
                 if self._stop_requested.is_set() or generation != self._run_generation:
                     reason = "用户手动停止抽奖" if self._stop_requested.is_set() else "配置已变更，停止当前抽奖"
@@ -374,6 +434,12 @@ class BaoziLottery(_PluginBase):
                 marker = {"time": datetime.now().isoformat(timespec="seconds"), "count": count,
                           "balance": fresh_balance, "cost": cost}
                 self._write("pending", marker)
+                sent_at = time.monotonic()
+                gap = "首次" if last_sent is None else f"{sent_at - last_sent:.2f}秒"
+                last_sent = sent_at
+                logger.info("包子抽奖请求：进度=%s/%s，类型=%s，间隔=%s，余额=%s，预计消耗=%s",
+                            completed, target, "十连" if bulk else "单抽", gap,
+                            format_magic(fresh_balance), count * cost)
                 try:
                     result = self._paid(session, bulk)
                 except Exception:
@@ -382,7 +448,7 @@ class BaoziLottery(_PluginBase):
                     self._write("pending", None)
                     reason = result[1]
                     break
-                prizes, magic = result
+                prizes, magic, duration_ms = result
                 history = self._stored("history", [])
                 history.append({"time": marker["time"], "prizes": prizes, "count": count,
                                 "cost": count * cost, "magic": magic})
@@ -399,6 +465,9 @@ class BaoziLottery(_PluginBase):
                                         [f"📡 已抽：{completed} 次", "🎁 本区间奖品：",
                                          *(f"• {name} ×{n}" for name, n in segment.items())])
                     segment.clear()
+                logger.info("包子抽奖确认：%s/%s 次，本笔奖品=%s，本笔消耗=%s，本笔获魔力=%s，累计消耗=%s，累计获魔力=%s",
+                            completed, target, "、".join(f"{name}×{n}" for name, n in prizes),
+                            count * cost, format_magic(magic), format_magic(spent), format_magic(won))
                 hits = [name for name, _ in prizes if any(kw in name for kw in
                         (part.strip() for part in self._big_prize_keywords.split(",")) if kw)]
                 if hits:
@@ -407,9 +476,13 @@ class BaoziLottery(_PluginBase):
                     if self._grand_stop:
                         reason = "命中大奖，已止损"
                         break
-                logger.info("包子抽奖已确认 %s/%s 次", completed, target)
-                if completed < target and not self._stop_requested.wait(self._interval):
-                    continue
+                if completed < target:
+                    gap_seconds = duration_ms / 1000 if duration_ms is not None else self._interval
+                    wait_seconds = max(0.05, sent_at + gap_seconds - time.monotonic())
+                    logger.info("包子抽奖排队：%s，目标发送间隔=%.3f秒，剩余等待=%.3f秒",
+                                "响应时长" if duration_ms is not None else "配置兜底",
+                                gap_seconds, wait_seconds)
+                    self._stop_requested.wait(wait_seconds)
             reason = reason or ("用户手动停止抽奖" if self._stop_requested.is_set() else
                                 "达到本轮安全上限 5000 次" if self._continuous else "已完成")
         except Exception as exc:
@@ -424,15 +497,18 @@ class BaoziLottery(_PluginBase):
                     except Exception as exc:
                         logger.warning("包子站内信清理未完成：%s", exc)
                 final_balance = "获取失败"
-                if session is not None and not self.get_data("pending"):
+                if session is not None:
                     try:
                         _, balance = self._read_page(session)
-                        final_balance = f"{balance:g}"
-                    except Exception:
-                        pass
-                lines = [f"🎲 完成次数：{completed}", f"💸 本轮消耗：{spent:g} 魔力",
+                        final_balance = format_magic(balance)
+                    except Exception as exc:
+                        logger.warning("包子抽奖结束余额读取失败：%s", type(exc).__name__)
+                logger.info("包子抽奖结束：原因=%s，确认次数=%s，确认消耗=%s，确认获魔力=%s，余额=%s，待核对=%s",
+                            reason, completed, format_magic(spent), format_magic(won), final_balance,
+                            bool(self.get_data("pending")))
+                lines = [f"🎲 完成次数：{completed}", f"💸 本轮消耗：{format_magic(spent)} 魔力",
                          f"💰 当前余额：{final_balance} 魔力",
-                         f"{'🟢' if won >= spent else '🔴'} 本轮盈亏：{won-spent:+g} 魔力",
+                         f"{'🟢' if won >= spent else '🔴'} 本轮盈亏：{'+' if won >= spent else ''}{format_magic(won-spent)} 魔力",
                          f"⏹️ {reason}", "", "🎁 奖品统计："]
                 lines += [f"• {name} ×{n}" for name, n in summary.items()] or ["无已确认奖品"]
                 self._notify_result("包子 幸运大转盘 · 抽奖结束", lines)
@@ -499,7 +575,7 @@ class BaoziLottery(_PluginBase):
                     {"title": "MoviePilot 站点管理", "value": "site"}])),
                  (6, field("VSwitch", "use_system_proxy", "使用系统代理", "优先使用 MoviePilot 的代理配置"))],
                 [(12, field("VTextField", "cookie", "包子站 Cookie", "仅手动来源时需要；站点管理失败不会回退", type="password"))],
-                [(12, field("VTextField", "proxy", "自定义代理", "关闭系统代理时生效；留空则直连"))]]),
+                [(6, field("VTextField", "proxy", "自定义代理", "关闭系统代理时生效；留空则直连"))]]),
             section("抽奖参数", "mdi-slot-machine", "success", [
                 [(4, field("VSelect", "mode", "抽奖模式", "智能模式优先十连，不足十次则单抽", items=[
                     {"title": "智能十连+单抽", "value": "auto"},
@@ -509,16 +585,15 @@ class BaoziLottery(_PluginBase):
                  (4, field("VTextField", "reserve", "至少保留魔力", "每次消费前核对，余额不足即停", type="number", min="0"))],
                 [(6, field("VSwitch", "maximum", "最大次数", "按余额及单抽成本估算，并非站点每日额度")),
                  (6, field("VSwitch", "continuous", "持续抽", "忽略次数，本轮最多 5000 次；仍受余额保护"))],
-                [(6, field("VTextField", "interval", "抽奖间隔（秒）", "连续请求之间等待", type="number", min="3", max="300")),
+                [(6, field("VTextField", "interval", "⏱ 自适应模式兜底间隔（秒）", "正常抽奖按上一抽转盘时长自动排队；首次抽奖、未返回有效时长或接口异常时使用此值，默认 8 秒", type="number", min="3", max="300")),
                  (6, field("VTextField", "notify_interval", "状态播报间隔（次）", "跨过每 N 抽发送一次；0 关闭播报", type="number", min="0"))],
                 [(6, field("VSwitch", "grand_stop", "命中大奖后停止", "关闭仍可收到大奖通知（须开启通知）")),
-                 (6, field("VTextField", "big_prize_keywords", "大奖关键词", "逗号分隔，按奖品名称匹配", placeholder="1000000,勋章"))]]),
-            section("站内信", "mdi-email-remove-outline", "warning", [
-                [(12, field("VSwitch", "clean_mail", "自动清理中奖站内信",
-                            "默认关闭；仅本轮有已确认抽奖且无待核对结果时，删除标题完全等于「幸运大转盘 中奖通知」的收件箱邮件"))]]),
+                 (6, field("VSwitch", "clean_mail", "自动清理中奖站内信",
+                           "默认关闭；仅本轮有已确认抽奖且无待核对结果时，删除标题完全等于「幸运大转盘 中奖通知」的收件箱邮件"))],
+                [(6, field("VTextField", "big_prize_keywords", "大奖关键词", "逗号分隔，按奖品名称匹配", placeholder="1000000,勋章"))]]),
             section("说明", "mdi-information", "info", [
                 [(12, {"component": "VAlert", "props": {"type": "warning", "variant": "tonal", "text":
-                 "单抽、十连、定时与立即运行都会消耗魔力。请求结果不明会保留待核对状态并停止，后续不会自动重试。"}})],
+                 "单抽、十连、定时与立即运行都会消耗魔力。请求结果不明时停止本轮；下次运行默认归档未知结果并继续新抽奖，不重发旧请求，也不补记未知奖品。"}})],
                 [(12, {"component": "VAlert", "props": {"type": "info", "variant": "tonal", "text":
                  "支持手动 Cookie 或站点管理；抽中关键词可即时通知，并可选择止损。站内信清理沿用 NexusPHP 请求格式，须在包子站实际验证。"}})]])]
         return [{"component": "VForm", "content": fields}], {
@@ -526,7 +601,8 @@ class BaoziLottery(_PluginBase):
             "count": 1, "maximum": False, "continuous": False, "stop_current": False,
             "grand_stop": False, "big_prize_keywords": "1000000,勋章", "notify_interval": 100,
             "reserve": 0, "interval": 8,
-            "notify": True, "clean_mail": False, "use_system_proxy": True, "proxy": "", "onlyonce": False}
+            "notify": True, "clean_mail": False, "use_system_proxy": True, "proxy": "", "onlyonce": False,
+        }
 
     def get_page(self):
         balance = "获取失败"
@@ -535,7 +611,7 @@ class BaoziLottery(_PluginBase):
             try:
                 session = self._session()
                 _, balance = self._read_page(session)
-                balance = f"{balance:g}"
+                balance = format_magic(balance)
             except Exception:
                 logger.warning("包子首页读取实时魔力失败")
             finally:
@@ -548,12 +624,17 @@ class BaoziLottery(_PluginBase):
         details = Counter()
         for item in history:
             details.update(prize_stats(item.get("prizes", [])))
-        status = "结果待核对" if self.get_data("pending") else "就绪"
+        pending = self.get_data("pending")
+        status = "结果待核对" if pending else "就绪"
+        pending_detail = (f'{pending.get("time", "时间未知")} · {pending.get("count", "未知")} 次 · '
+                          f'单抽 {pending.get("cost", "未知")} 魔力') if isinstance(pending, dict) else ""
         rows = [("当前魔力（实时）", balance), ("状态", status), ("已记录抽奖", total), ("消耗魔力", spent),
-                ("获得魔力", f"{won:g}"), ("魔力盈亏", f"{won-spent:g}"),
+                ("获得魔力", format_magic(won)), ("魔力盈亏", format_magic(won-spent)),
                 ("中奖次数", details["中奖次数"])]
-        rows.extend((key, f"{value:g}") for key, value in details.items() if key != "中奖次数")
-        return [{"component": "VRow", "content": [
+        rows.extend((key, format_magic(value)) for key, value in details.items() if key != "中奖次数")
+        return [*([{"component": "VAlert", "props": {"type": "warning", "variant": "tonal",
+                                                 "text": "待核对请求：" + pending_detail + "。下次运行默认归档未知结果并继续新抽奖；旧请求不重发，未知奖品不计入统计。"}}]
+                  if pending_detail else []), {"component": "VRow", "content": [
             {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [
                 {"component": "div", "props": {"class": "text-center pa-3"}, "content": [
                     {"component": "div", "props": {"class": "text-h6", "style": "overflow-wrap:anywhere"}, "text": str(value)},
