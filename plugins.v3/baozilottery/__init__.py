@@ -8,7 +8,7 @@ from collections import Counter
 from datetime import datetime
 from decimal import Decimal
 from html.parser import HTMLParser
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
 from app.plugins import _PluginBase
 from app.schemas.types import NotificationType
@@ -20,6 +20,10 @@ try:
     from curl_cffi import requests as curl_requests
 except ImportError:
     curl_requests = None
+
+_REQUEST_ERRORS = (OSError, TimeoutError)
+if curl_requests is not None:
+    _REQUEST_ERRORS += (curl_requests.exceptions.RequestException,)
 
 
 class _PageText(HTMLParser):
@@ -48,42 +52,229 @@ class _PageText(HTMLParser):
 
 MAIL_SUBJECT = "幸运大转盘 中奖通知"
 
+
+def _message_checkbox_name(name):
+    """
+    判断复选框名称是否明确表示消息 ID 列表。
+    """
+    return bool(re.fullmatch(r"(?:messages?|message_ids?|msgs?|msg_ids?)(?:\[\])?", name, re.IGNORECASE))
+
+
 class _Mailbox(HTMLParser):
-    def __init__(self):
+    def __init__(self, checkbox_name="messages[]"):
         super().__init__()
+        self.checkbox_name = checkbox_name
         self.rows = []
         self.row = None
         self.link = False
+        self.pages = set()
+        self.checkboxes = Counter()
+        self.messages = {}
+        self.message = None
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
+        if tag == "a":
+            self.message = None
+            target = urlsplit(attrs.get("href") or "")
+            query = parse_qs(target.query)
+            page = query.get("page", [""])[0]
+            if (target.path in ("", "messages.php", "/messages.php")
+                    and query.get("action") == ["viewmailbox"] and query.get("box") == ["1"]
+                    and page.isascii() and page.isdigit()):
+                self.pages.add((target.netloc, int(page)))
+            mid = query.get("id", [""])[0]
+            if (target.path in ("", "messages.php", "/messages.php")
+                    and query.get("action") == ["viewmessage"] and mid.isascii() and mid.isdigit()):
+                self.message = (mid, [])
+        checkbox_name = attrs.get("name", "")
+        if (tag == "input" and
+                (checkbox_name == self.checkbox_name if self.checkbox_name else
+                 _message_checkbox_name(checkbox_name)) and str(attrs.get("value", "")).isdigit()):
+            self.checkboxes[str(attrs["value"])] += 1
         if tag == "tr":
-            self.row = {"ids": [], "subjects": []}
+            self.row = {"ids": [], "subjects": [], "message_ids": []}
         if self.row is None:
             return
-        if tag == "input" and attrs.get("name") == "messages[]" and str(attrs.get("value", "")).isdigit():
+        if (tag == "input" and
+                (checkbox_name == self.checkbox_name if self.checkbox_name else
+                 _message_checkbox_name(checkbox_name)) and str(attrs.get("value", "")).isdigit()):
             self.row["ids"].append(str(attrs["value"]))
         if tag == "a" and "viewmessage" in (attrs.get("href") or ""):
             self.link = True
             self.row["subjects"].append("")
+            self.row["message_ids"].append(query.get("id", [""])[0])
 
     def handle_data(self, data):
+        if self.message is not None:
+            self.message[1].append(data)
         if self.row is not None and self.link:
             self.row["subjects"][-1] += data
 
     def handle_endtag(self, tag):
         if tag == "a":
+            if self.message is not None:
+                mid, parts = self.message
+                self.messages.setdefault(mid, []).append("".join(parts))
+                self.message = None
             self.link = False
         if tag == "tr" and self.row is not None:
             self.rows.append(self.row)
             self.row = None
 
 def lottery_mail_ids(html):
+    """
+    提取标准消息复选框中标题完全匹配的中奖通知 ID。
+
+    :param html: 收件箱页面内容
+    :return: 唯一关联到中奖通知的消息 ID
+    """
     parser = _Mailbox()
     parser.feed(html)
-    return [row["ids"][0] for row in parser.rows
-            if len(row["ids"]) == 1 and len(row["subjects"]) == 1
-            and " ".join(row["subjects"][0].split()) == MAIL_SUBJECT]
+    return _mail_ids(parser)
+
+
+def _has_lottery_subject(html):
+    """
+    只判断页面是否出现精确中奖主题，用于发现未能安全识别的邮件行。
+    """
+    parser = _Mailbox(None)
+    parser.feed(html)
+    return any(" ".join(row["subjects"][0].split()) == MAIL_SUBJECT
+               and row["message_ids"][0] in ("", row["ids"][0] if len(row["ids"]) == 1 else None)
+               for row in parser.rows if len(row["subjects"]) == 1) or any(
+                   " ".join(subject.split()) == MAIL_SUBJECT
+                   for subjects in parser.messages.values() for subject in subjects)
+
+
+def _mail_ids(parser):
+    """
+    按复选框与主题链接的唯一 ID 关联筛选中奖通知。
+    """
+    ids = {row["ids"][0] for row in parser.rows
+           if len(row["ids"]) == 1 and len(row["subjects"]) == 1
+           and row["message_ids"][0] in ("", row["ids"][0])
+           and " ".join(row["subjects"][0].split()) == MAIL_SUBJECT}
+    # 新版列表可能不使用 tr；仅通过明确相同的邮件 ID 关联复选框和主题。
+    ids.update(mid for mid, subjects in parser.messages.items()
+               if len(subjects) == 1 and " ".join(subjects[0].split()) == MAIL_SUBJECT)
+    return [mid for mid, count in parser.checkboxes.items() if count == 1 and mid in ids]
+
+class _MailForms(HTMLParser):
+    """
+    收集收件箱的真实表单、隐藏字段、消息复选框及删除提交按钮。
+
+    备用适配仅接受普通 POST 表单，不执行页面脚本或猜测接口。
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.forms = []
+        self.controls = []
+        self.current = None
+        self.button = None
+        self.ignored = 0
+
+    def handle_starttag(self, tag, attrs):
+        """
+        记录控件的显式表单归属，并排除脚本及禁用控件。
+        """
+        attrs = dict(attrs)
+        if tag in ("script", "style", "template"):
+            self.ignored += 1
+        if self.ignored:
+            return
+        if tag == "form":
+            if self.current is not None:
+                self.current["ambiguous"] = True
+            self.current = {"attrs": attrs, "controls": [], "ambiguous": False}
+            self.forms.append(self.current)
+        elif tag in ("input", "button") and "disabled" not in attrs:
+            control = {"attrs": attrs, "tag": tag, "text": []}
+            self.controls.append((attrs.get("form"), self.current, control))
+            if tag == "button":
+                self.button = control
+
+    def handle_data(self, data):
+        if self.button is not None and not self.ignored:
+            self.button["text"].append(data)
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style", "template") and self.ignored:
+            self.ignored -= 1
+        elif not self.ignored and tag == "form":
+            self.current = None
+        elif not self.ignored and tag == "button":
+            self.button = None
+
+    def candidates(self, html, source_url):
+        """
+        返回唯一可验证的同源收件箱删除表单候选。
+
+        :param html: 用于关联复选框和精确通知主题的完整页面
+        :param source_url: 当前收件箱地址，同时限定提交的来源与路径
+        :return: 含提交地址、隐藏字段、按钮、复选框名称和目标 ID 的列表
+        """
+        for form_id, parent, control in self.controls:
+            owners = ([form for form in self.forms if form["attrs"].get("id") == form_id]
+                      if form_id is not None else [parent] if parent is not None else [])
+            if len(owners) == 1:
+                owners[0]["controls"].append(control)
+        origin = urlsplit(source_url)
+        candidates = []
+        for form in self.forms:
+            attrs = form["attrs"]
+            target = urljoin(source_url, attrs.get("action", ""))
+            parsed = urlsplit(target)
+            if (form["ambiguous"] or attrs.get("method", "get").lower() != "post"
+                    or parsed.scheme != origin.scheme or parsed.netloc != origin.netloc
+                    or parsed.path != origin.path or parsed.username or parsed.password
+                    or parsed.fragment):
+                continue
+            fields, buttons, checkboxes = [], [], {}
+            for control in form["controls"]:
+                attr = control["attrs"]
+                name, value = attr.get("name", ""), attr.get("value", "")
+                kind = attr.get("type", "submit" if control["tag"] == "button" else "text").lower()
+                if kind == "hidden" and name:
+                    fields.append((name, value))
+                elif kind == "checkbox" and _message_checkbox_name(name):
+                    if value.isascii() and value.isdigit():
+                        checkboxes.setdefault(name, []).append(value)
+                elif kind == "submit" and name and not any(
+                        key in attr for key in ("formaction", "formmethod", "formenctype")):
+                    label = " ".join((value if control["tag"] == "input" else
+                                      "".join(control["text"])).split()).lower()
+                    if label in ("删除", "刪除", "删除选中", "刪除選中", "delete", "delete selected", "remove"):
+                        buttons.append((name, value))
+            scopes = [value for name, value in fields if name in ("box", "mailbox", "folder")]
+            scopes.extend(value for name, values in parse_qs(parsed.query).items()
+                          if name in ("box", "mailbox", "folder") for value in values)
+            if (any(value != "1" for value in scopes)
+                    or len(buttons) != 1 or len(checkboxes) > 1):
+                continue
+            name, values = next(iter(checkboxes.items()), ("messages[]", []))
+            if any(key in (name, buttons[0][0]) for key, _ in fields):
+                continue
+            mailbox = _Mailbox(name)
+            mailbox.feed(html)
+            ids = [mid for mid in _mail_ids(mailbox) if mid in values]
+            candidates.append({"url": target, "fields": fields, "button": buttons[0],
+                               "name": name, "ids": ids, "values": values})
+        return candidates
+
+
+def _mail_form(html, source_url):
+    """
+    仅在删除表单候选唯一时返回备用提交参数，否则保持不提交。
+    """
+    parser = _MailForms()
+    parser.feed(html)
+    candidates = parser.candidates(html, source_url)
+    if len(candidates) != 1:
+        return None
+    return candidates[0]
+
 
 def parse_page(html):
     page = _PageText()
@@ -104,16 +295,47 @@ class _InvitePage(HTMLParser):
         self.text = []
         self.rows = []
         self._rows = []
+        self.forms = {}
+        self._select_form = None
         self._hidden = 0
 
     def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
         if tag in ("script", "style"):
             self._hidden += 1
         if self._hidden:
             return
+        if tag == "form" and attrs.get("id"):
+            if attrs["id"] in self.forms:
+                self.forms[attrs["id"]]["ambiguous"] = True
+            else:
+                self.forms[attrs["id"]] = {
+                    "action": attrs.get("action", ""),
+                    "method": attrs.get("method", "get").lower(),
+                    "fields": {},
+                    "submit": [],
+                    "invite_types": [],
+                    "invite_selects": 0,
+                    "ambiguous": False,
+                }
+        form = self.forms.get(attrs.get("form"))
+        if tag == "input" and form and "disabled" not in attrs:
+            name = attrs.get("name")
+            if attrs.get("type", "text").lower() == "hidden" and name:
+                form["fields"].setdefault(name, []).append(attrs.get("value", ""))
+            elif attrs.get("type", "text").lower() == "submit" and name:
+                form["submit"].append((name, attrs.get("value", "")))
+        if tag == "select" and attrs.get("name") == "invite_type":
+            self._select_form = attrs.get("form") if "disabled" not in attrs else None
+            if self._select_form in self.forms:
+                self.forms[self._select_form]["invite_selects"] += 1
+        elif tag == "option" and self._select_form and attrs.get("value") and "disabled" not in attrs:
+            form = self.forms.get(self._select_form)
+            if form:
+                form["invite_types"].append(attrs["value"])
         if tag == "tr":
             self._rows.append({"text": [], "temporary": False})
-        href = dict(attrs).get("href", "")
+        href = attrs.get("href", "")
         if tag == "a" and "do=reclaim_invite" in href and "type=temporary" in href:
             for row in self._rows:
                 row["temporary"] = True
@@ -121,6 +343,8 @@ class _InvitePage(HTMLParser):
     def handle_endtag(self, tag):
         if tag in ("script", "style") and self._hidden:
             self._hidden -= 1
+        elif tag == "select":
+            self._select_form = None
         elif tag == "tr" and self._rows:
             self.rows.append(self._rows.pop())
 
@@ -140,8 +364,10 @@ def parse_invites(html):
     patterns = (
         r"临时邀请(?:数量|数)?\s*(?:[:：=]|为|是)\s*" + number + r"(?![\d,.])",
         r"临时邀请(?:数量|数)\s+" + number + r"(?![\d,.])",
-        r"(?:当前|目前|现有|已有|剩余|可用|拥有|持有|你有|您有)\s*(?:拥有|持有|有)?\s*"
-        + number + r"\s*个\s*临时邀请",
+        r"临时邀请\s*[（(]\s*(?:可用|剩余|拥有|持有)\s*" + number
+        + r"\s*个\s*[）)]",
+        r"(?:当前|目前|现有|已有|剩余|可用|拥有|持有|你有|您有)\s*"
+        r"(?:拥有|持有|有)?\s*" + number + r"\s*个\s*临时邀请",
     )
     counts = {int(match.replace(",", "")) for pattern in patterns for match in re.findall(pattern, text)}
     for row in page.rows:
@@ -152,6 +378,34 @@ def parse_invites(html):
     if len(counts) != 1:
         raise ValueError("无法唯一确认当前临时邀请数")
     return counts.pop()
+
+
+def parse_invite_reclaim_form(html):
+    page = _InvitePage()
+    page.feed(html)
+    candidates = []
+    for form in page.forms.values():
+        options = form["fields"].get("option", [])
+        submits = form["submit"]
+        fields = form["fields"]
+        if (not form["ambiguous"] and form["method"] == "post" and form["action"]
+                and form["invite_selects"] == 1
+                and form["invite_types"].count("temporary") == 1
+                and len(options) == 1 and options[0] and len(submits) == 1
+                and submits[0] == ("submit", "回收")
+                and "invite_type" not in fields and "submit" not in fields
+                and all(len(values) == 1 for values in fields.values())):
+            data = {name: values[0] for name, values in fields.items()}
+            data["invite_type"] = "temporary"
+            data["submit"] = submits[0][1]
+            candidates.append({
+                "action": form["action"],
+                "method": form["method"],
+                "data": data,
+            })
+    if len(candidates) != 1:
+        raise ValueError("无法唯一确认临时邀请回收表单")
+    return candidates[0]
 
 
 def format_magic(value):
@@ -232,11 +486,31 @@ def prize_stats(prizes):
     return totals
 
 
+class _InviteInventoryUnavailable(RuntimeError):
+    """库存初读失败，尚未发送本次回收请求，可稍后重新检查。"""
+
+
+class _InviteReclaimIncomplete(RuntimeError):
+    """
+    保留回收中断前已逐个核验的数量，不计入结果未知的请求。
+    """
+
+    def __init__(self, message, reclaimed):
+        """
+        保存失败原因与已确认数量。
+
+        :param message: 现有回收失败说明
+        :param reclaimed: 本次调用中已确认回收的邀请数
+        """
+        super().__init__(message)
+        self.reclaimed = reclaimed
+
+
 class BaoziLottery(_PluginBase):
     plugin_name = "包子 幸运大转盘"
     plugin_desc = "包子 幸运大转盘单抽/十连抽、魔力护栏、统计与结果通知；可选自动回收临时邀请"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/baozilottery.png"
-    plugin_version = "3.0.3"
+    plugin_version = "3.0.4"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "baozilottery_"
@@ -244,6 +518,7 @@ class BaoziLottery(_PluginBase):
     auth_level = 2
     BASE = "https://p.t-baozi.cc"
     MAX_RECLAIM = 100
+    RECLAIM_RETRY_SECONDS = 60
 
     def __init__(self):
         super().__init__()
@@ -298,6 +573,10 @@ class BaoziLottery(_PluginBase):
             self._auto_reclaim = bool(config.get("auto_reclaim", False))
             self._use_system_proxy = bool(config.get("use_system_proxy", True))
             self._proxy = str(config.get("proxy") or "").strip()
+            logger.info("包子自动回收配置：%s，Cookie 来源=%s，每分钟独立检查=%s",
+                        "开启" if self._auto_reclaim else "关闭", self._cookie_source,
+                        "可注册" if self._auto_reclaim and (self._cookie_source == "site" or self._cookie)
+                        else "不注册")
             if config.get("onlyonce") or config.get("stop_current"):
                 self.update_config({"enabled": self._enabled, "cookie": self._cookie,
                                     "cookie_source": self._cookie_source,
@@ -386,17 +665,34 @@ class BaoziLottery(_PluginBase):
             return cost, balance
         raise RuntimeError(f"余额页面读取连续3次失败（{failure}）；请检查站点或代理网络")
 
-    def _read_invites(self, session):
+    def _invite_page(self, session):
         try:
             response = session.get(self.BASE + "/mybonus.php", timeout=(8, 12), allow_redirects=False)
         except Exception as exc:
             raise RuntimeError(f"临时邀请读取网络异常（{network_error_kind(exc)}）") from exc
         if response.status_code != 200 or "login.php" in str(getattr(response, "url", "")):
             raise RuntimeError(f"临时邀请页面读取失败或登录失效（HTTP {response.status_code}）")
+        return response.text
+
+    def _read_invites(self, session):
         try:
-            return parse_invites(response.text)
+            return parse_invites(self._invite_page(session))
         except ValueError:
             raise RuntimeError("无法确认当前临时邀请数，已跳过回收") from None
+
+    def _read_invite_snapshot(self, session):
+        html = self._invite_page(session)
+        try:
+            count = parse_invites(html)
+        except ValueError:
+            raise RuntimeError("无法确认当前临时邀请数") from None
+        try:
+            form = parse_invite_reclaim_form(html)
+        except ValueError:
+            form = None
+        if count and form is None:
+            raise RuntimeError("无法确认临时邀请回收表单")
+        return count, form
 
     def _reclaim_invites(self, session, generation):
         def stopped():
@@ -404,33 +700,52 @@ class BaoziLottery(_PluginBase):
                     or generation != self._run_generation)
 
         if stopped():
+            logger.info("包子邀请检查跳过：回收已关闭、收到停止请求或配置已变更")
             return 0
-        count = self._read_invites(session)
-        logger.info("包子当前临时邀请：%s 个", count)
+        try:
+            count, form = self._read_invite_snapshot(session)
+        except RuntimeError as exc:
+            raise _InviteInventoryUnavailable(str(exc)) from exc
+        logger.info("包子当前临时邀请：%s 个%s", count, "，无需回收" if count == 0 else "")
         reclaimed = 0
         while count > 0 and reclaimed < self.MAX_RECLAIM:
             if reclaimed:
                 self._stop_requested.wait(max(3, self._interval))
-            # 回收虽使用 GET，仍是写操作；不跟随跳转，也不重试未知结果。
             with self._submit_lock:
                 if stopped():
+                    logger.info("包子邀请回收中止：回收已关闭、收到停止请求或配置已变更，已确认回收 %s 个", reclaimed)
                     return reclaimed
+                target = urljoin(self.BASE + "/mybonus.php", form["action"])
+                origin = urlsplit(self.BASE)
+                parsed_target = urlsplit(target)
+                if (parsed_target.scheme != origin.scheme or parsed_target.netloc != origin.netloc
+                        or parsed_target.path != "/mybonus.php"):
+                    raise _InviteReclaimIncomplete("临时邀请回收表单提交地址不安全，已停止本轮回收", reclaimed)
                 try:
-                    response = session.get(self.BASE + "/mybonus.php?do=reclaim_invite&type=temporary",
-                                           headers={"Referer": self.BASE + "/mybonus.php"},
-                                           timeout=(8, 20), allow_redirects=False)
+                    response = session.post(target, data=form["data"],
+                                            headers={"Referer": self.BASE + "/mybonus.php"},
+                                            timeout=(8, 20), allow_redirects=False)
                 except Exception as exc:
-                    raise RuntimeError(f"临时邀请回收结果未知（{network_error_kind(exc)}），已停止本轮回收") from exc
+                    raise _InviteReclaimIncomplete(
+                        f"临时邀请回收结果未知（{network_error_kind(exc)}），已停止本轮回收", reclaimed
+                    ) from exc
             if response.status_code not in (200, 302, 303):
-                raise RuntimeError(f"临时邀请回收未确认（HTTP {response.status_code}），已停止本轮回收")
+                raise _InviteReclaimIncomplete(
+                    f"临时邀请回收未确认（HTTP {response.status_code}），已停止本轮回收", reclaimed
+                )
             location = str((getattr(response, "headers", None) or {}).get("Location", ""))
             if "login.php" in location or "login.php" in str(getattr(response, "url", "")):
-                raise RuntimeError("临时邀请回收登录失效，已停止本轮回收")
-            after = self._read_invites(session)
+                raise _InviteReclaimIncomplete("临时邀请回收登录失效，已停止本轮回收", reclaimed)
+            try:
+                after, next_form = self._read_invite_snapshot(session)
+            except RuntimeError as exc:
+                raise _InviteReclaimIncomplete(
+                    f"临时邀请回收结果未知，无法读取回收后库存（{exc}），已停止本轮回收", reclaimed
+                ) from None
             if after != count - 1:
-                raise RuntimeError("临时邀请数量未按预期减少 1 个，已停止本轮回收，请在站点核对")
+                raise _InviteReclaimIncomplete("临时邀请数量未按预期减少 1 个，已停止本轮回收，请在站点核对", reclaimed)
             reclaimed += 1
-            count = after
+            count, form = after, next_form
             logger.info("包子临时邀请已确认回收：本轮 %s 个，当前剩余 %s 个", reclaimed, count)
         if count:
             logger.warning("包子临时邀请回收达到本轮 %s 个上限，当前剩余 %s 个", self.MAX_RECLAIM, count)
@@ -439,15 +754,23 @@ class BaoziLottery(_PluginBase):
     def _run_reclaim_scheduled(self):
         with self._submit_lock:
             if not self._auto_reclaim or self._stop_requested.is_set():
-                return False, "自动回收已关闭或收到停止请求"
+                message = "自动回收已关闭或收到停止请求"
+                logger.info("包子定时邀请检查跳过：%s", message)
+                return False, message
             if not self._lock.acquire(blocking=False):
-                return False, "已有任务运行中，跳过本轮邀请检查"
+                message = "已有任务运行中，跳过本轮邀请检查"
+                logger.info("包子定时邀请检查跳过：%s；抽奖期间由抽奖流程检查库存", message)
+                return False, message
             generation = self._run_generation
         session = None
         try:
             session = self._session()
             reclaimed = self._reclaim_invites(session, generation)
             return True, f"本轮已确认回收 {reclaimed} 个临时邀请"
+        except _InviteInventoryUnavailable as exc:
+            message = str(exc)
+            logger.warning("包子定时邀请库存读取失败：%s；未发送回收请求，下一分钟重新检查", message)
+            return False, message
         except RuntimeError as exc:
             message = str(exc)
             logger.warning("包子自动回收停止：%s", message)
@@ -540,50 +863,144 @@ class BaoziLottery(_PluginBase):
                 raise RuntimeError("拒绝后余额或成本变化，抽奖结果待核对")
         return (None, "站点重复拒绝，已重试3次"), sent_at
 
-    def _notify_result(self, title, lines):
-        if self._notify:
+    def _notify_result(self, title, lines, *, enabled=None):
+        if enabled is None:
+            enabled = self._notify
+        if enabled:
             try:
                 self.post_message(mtype=NotificationType.Plugin, title=title,
                                   text="\n".join([f"🕒 {datetime.now():%Y-%m-%d %H:%M:%S}", *lines]))
             except Exception:
                 logger.warning("包子抽奖通知发送失败")
 
-    def _mail_page(self, session):
-        url = self.BASE + "/messages.php?action=viewmailbox&box=1&page=0"
-        response = session.get(url, timeout=20)
-        if (response.status_code != 200 or "login.php" in str(getattr(response, "url", ""))
-                or "moveordel" not in response.text):
+    def _mail_page(self, session, page=0):
+        """
+        读取收件箱，接受原生格式或可唯一识别的备用删除表单。
+        """
+        url = self.BASE + f"/messages.php?action=viewmailbox&box=1&page={page}"
+        response = session.get(url, timeout=20, allow_redirects=False)
+        target = urlsplit(str(getattr(response, "url", "") or url))
+        origin = urlsplit(url)
+        if (response.status_code != 200 or target.scheme != origin.scheme
+                or target.netloc != origin.netloc or target.path != origin.path
+                or ("moveordel" not in response.text and _mail_form(response.text, url) is None)):
             raise RuntimeError("无法确认包子站收件箱格式或登录状态，已跳过清理")
         return url, response.text
 
-    def _clean_messages(self, session):
-        deleted = 0
-        for _ in range(20):
-            url, html = self._mail_page(session)
-            ids = lottery_mail_ids(html)
-            if not ids:
-                return deleted
-            # curl_cffi does not expand list-valued form fields when encoding a dict.
-            data = urlencode({"action": "moveordel", "messages[]": ids, "delete": "删除"}, doseq=True)
-            response = session.post(self.BASE + "/messages.php",
-                                    data=data,
+    def _post_mail_batch(self, session, page, url, ids, form=None):
+        """
+        提交单批删除并读取收件箱核验，未知结果不得触发再次提交。
+
+        :param form: 备用真实表单；为 None 时使用既有包子原生参数
+        :return: 仍存在的目标 ID 和最新收件箱内容
+        :raises RuntimeError: 登录失效、核验失败，或提交结果未知且仍有目标
+        """
+        fields = (form["fields"] + [(form["name"], mid) for mid in ids] + [form["button"]]
+                  if form else [("action", "moveordel"), *[("messages[]", mid) for mid in ids],
+                                ("delete", "删除"), ("box", "1")])
+        # curl_cffi 的字典列表字段不会自动展开，统一编码为重复键。
+        status = None
+        try:
+            response = session.post(form["url"] if form else self.BASE + "/messages.php",
+                                    data=urlencode(fields),
                                     headers={"Referer": url, "Content-Type": "application/x-www-form-urlencoded"},
                                     timeout=20, allow_redirects=False)
-            if response.status_code not in (200, 302, 303):
-                raise RuntimeError("站内信删除请求未成功，已停止清理")
-            _, after = self._mail_page(session)
-            remaining = set(lottery_mail_ids(after))
-            if remaining.intersection(ids):
-                raise RuntimeError("无法确认站内信已删除，已停止清理")
-            deleted += len(ids)
-        logger.warning("包子站内信清理达到 20 页上限")
-        return deleted
+            status = response.status_code
+            location = str((getattr(response, "headers", None) or {}).get("Location", ""))
+            if status in (401, 403, 429) or "login.php" in location:
+                raise RuntimeError("站内信删除被拒绝或登录失效，已停止清理")
+        except RuntimeError:
+            raise
+        except _REQUEST_ERRORS as exc:
+            logger.warning("包子清信提交网络异常：%s；先只读核验，不重发未知请求", network_error_kind(exc))
+        try:
+            _, after = self._mail_page(session, page)
+        except Exception as exc:
+            raise RuntimeError("站内信删除结果未知，无法读取收件箱核验，已停止清理") from exc
+        mailbox = _Mailbox()
+        mailbox.feed(after)
+        controls = _MailForms()
+        controls.feed(after)
+        present = set(mailbox.messages)
+        present.update(control["attrs"].get("value", "") for _, _, control in controls.controls
+                       if control["attrs"].get("type", "").lower() == "checkbox"
+                       or control["attrs"].get("name") == "messages[]")
+        remaining = [mid for mid in ids if mid in present]
+        if remaining and status not in (200, 302, 303, 400, 404, 405, 413, 422):
+            raise RuntimeError("站内信删除结果未知，已停止清理，不重发请求")
+        return remaining, after
+
+    def _clean_mail_form(self, session, page, url, html, ids):
+        """
+        使用最新真实表单处理剩余目标；仅明确未删除时缩小批量。
+
+        每次提交后重新读取隐藏字段，并且只重试已确认仍存在的精确目标。
+        """
+        pending = list(ids)
+        for size in (50, 20, 5, 1):
+            retry = []
+            for offset in range(0, len(pending), size):
+                chunk = pending[offset:offset + size]
+                form = _mail_form(html, url)
+                if form is None or not set(chunk).issubset(form["ids"]):
+                    raise RuntimeError("无法唯一确认中奖通知删除表单，已停止备用清理")
+                remaining, html = self._post_mail_batch(session, page, url, chunk, form)
+                retry.extend(remaining)
+            pending = retry
+            if not pending:
+                return
+        raise RuntimeError("备用表单清理后仍有中奖通知，已停止清理")
+
+    def _clean_messages(self, session):
+        """
+        优先使用原生清信方式，仅在不兼容或核验仍存在时启用表单备用适配。
+
+        仅清理精确主题的中奖通知；删除引起分页前移时重新扫描首页。
+        """
+        deleted = set()
+        pages = {0}
+        visited = set()
+        while pages:
+            page = min(pages)
+            pages.remove(page)
+            url, html = self._mail_page(session, page)
+            mailbox = _Mailbox()
+            mailbox.feed(html)
+            ids = lottery_mail_ids(html)
+            native = bool(ids) and "moveordel" in html
+            if not native:
+                form = _mail_form(html, url)
+                ids = form["ids"] if form else ids
+                if not ids and _has_lottery_subject(html):
+                    raise RuntimeError("发现中奖通知但无法唯一识别删除表单，已停止清理")
+            if deleted.intersection(ids):
+                raise RuntimeError("已清理的站内信再次出现，已停止清理，请在站点核对")
+            if not ids:
+                visited.add(page)
+                pages.update(number for host, number in mailbox.pages
+                             if not host or host == urlsplit(url).netloc)
+                pages.difference_update(visited)
+                continue
+            remaining = ids
+            if native:
+                remaining, html = self._post_mail_batch(session, page, url, ids)
+            if remaining:
+                logger.info("包子清信启用真实表单备用适配：页码=%s，剩余 %s 封", page, len(remaining))
+                self._clean_mail_form(session, page, url, html, remaining)
+            deleted.update(ids)
+            logger.info("包子中奖站内信清理：页码=%s，本批确认 %s 封，累计 %s 封", page, len(ids), len(deleted))
+            # 删除会使后续邮件前移，重新扫描收件箱，避免按旧页码跳过邮件。
+            pages = {0}
+            visited.clear()
+        return len(deleted)
 
     def _run(self):
         with self._submit_lock:
             if not self._lock.acquire(blocking=False):
                 return {"success": False, "message": "已有任务运行中"}
             generation = self._run_generation
+            clean_mail = self._clean_mail
+            notify = self._notify
         session = None
         summary = Counter()
         segment = Counter()
@@ -592,17 +1009,39 @@ class BaoziLottery(_PluginBase):
         last_sent = None
         last_balance = None
         reclaim_active = self._auto_reclaim
+        reclaim_retry_at = 0.0
+        reclaimed_invites = 0
+        reclaim_status = "尚未完成库存检查" if reclaim_active else "未启用"
 
         def reclaim_if_enabled():
-            nonlocal reclaim_active
-            if reclaim_active:
+            nonlocal reclaim_active, reclaim_retry_at, reclaimed_invites, reclaim_status
+            if not self._auto_reclaim or self._stop_requested.is_set() or generation != self._run_generation:
+                return
+            if reclaim_active and time.monotonic() >= reclaim_retry_at:
                 try:
-                    self._reclaim_invites(session, generation)
+                    reclaimed_invites += self._reclaim_invites(session, generation)
+                    reclaim_status = f"已确认回收 {reclaimed_invites} 个临时邀请"
+                    if reclaim_retry_at:
+                        logger.info("包子自动回收库存检查已恢复")
+                    reclaim_retry_at = 0
+                except _InviteInventoryUnavailable as exc:
+                    reclaim_retry_at = time.monotonic() + self.RECLAIM_RETRY_SECONDS
+                    reclaim_status = f"已确认回收 {reclaimed_invites} 个临时邀请；本次库存读取失败，未发送回收请求，等待重试"
+                    logger.warning(
+                        "包子临时邀请库存读取失败：%s；未发送回收请求，%s 秒后重新检查",
+                        exc,
+                        self.RECLAIM_RETRY_SECONDS,
+                    )
                 except RuntimeError as exc:
+                    if isinstance(exc, _InviteReclaimIncomplete):
+                        reclaimed_invites += exc.reclaimed
                     reclaim_active = False
-                    logger.warning("包子本轮自动回收已暂停：%s", exc)
+                    reclaim_retry_at = 0
+                    reclaim_status = f"回收已暂停，已确认回收 {reclaimed_invites} 个；{exc}"
+                    logger.warning("包子本轮自动回收已暂停：%s；本轮不再发送回收请求，请核对站点", exc)
 
         try:
+            logger.info("包子抽奖自动回收：%s", "开启" if reclaim_active else "关闭")
             if self._stop_requested.is_set():
                 raise RuntimeError("用户手动停止抽奖")
             session = self._session()
@@ -634,6 +1073,8 @@ class BaoziLottery(_PluginBase):
                 if self._stop_requested.is_set() or generation != self._run_generation:
                     reason = "用户手动停止抽奖" if self._stop_requested.is_set() else "配置已变更，停止当前抽奖"
                     break
+                if reclaim_retry_at:
+                    reclaim_if_enabled()
                 fresh_cost, fresh_balance = self._read_page(session)
                 last_balance = fresh_balance
                 if fresh_cost != cost:
@@ -722,12 +1163,6 @@ class BaoziLottery(_PluginBase):
             logger.warning("包子抽奖停止：%s", reason)
         finally:
             try:
-                if self._clean_mail and completed and session is not None and not self.get_data("pending"):
-                    try:
-                        deleted = self._clean_messages(session)
-                        logger.info("包子中奖站内信确认清理 %s 封", deleted)
-                    except Exception as exc:
-                        logger.warning("包子站内信清理未完成：%s", exc)
                 final_balance = "获取失败"
                 checked_balance = None
                 if session is not None and last_balance is not None:
@@ -738,13 +1173,41 @@ class BaoziLottery(_PluginBase):
                     except Exception as exc:
                         logger.warning("包子抽奖结束余额读取失败：%s", type(exc).__name__)
                 pending = self.get_data("pending")
-                logger.info("包子抽奖结束：原因=%s，确认次数=%s，确认消耗=%s，确认获魔力=%s，余额=%s，待核对=%s",
-                            reason, completed, format_magic(spent), format_magic(won), final_balance,
-                            bool(pending))
-                lines = [f"🎲 完成次数：{completed}", f"💸 本轮消耗：{format_magic(spent)} 魔力",
-                         f"💰 当前余额：{final_balance} 魔力",
-                         f"{'🟢' if won >= spent else '🔴'} 本轮盈亏：{'+' if won >= spent else ''}{format_magic(won-spent)} 魔力",
-                         f"⏹️ {reason}"]
+                mail_status = "未启用"
+                if clean_mail and session is None:
+                    mail_status = "未执行：站点会话不可用"
+                elif clean_mail and pending:
+                    mail_status = "因存在待核对抽奖而跳过，中奖邮件已保留"
+                    logger.info("包子中奖站内信清理跳过：存在待核对抽奖，保留邮件供核对")
+                elif clean_mail:
+                    try:
+                        logger.info("包子中奖站内信清理开始：遍历收件箱，仅删除标题完全匹配的中奖通知")
+                        deleted = self._clean_messages(session)
+                        mail_status = f"已确认清理 {deleted} 封中奖通知"
+                        logger.info("包子中奖站内信确认清理 %s 封", deleted)
+                    except Exception as exc:
+                        mail_status = "未能确认完成，请查看插件日志并在站点核对"
+                        logger.warning("包子站内信清理未完成：%s", exc)
+                else:
+                    logger.info("包子中奖站内信清理跳过：本轮未开启自动清理")
+                logger.info(
+                    "包子抽奖结束：原因=%s，确认次数=%s，确认消耗=%s，确认获魔力=%s，余额=%s，待核对=%s",
+                    reason,
+                    completed,
+                    format_magic(spent),
+                    format_magic(won),
+                    final_balance,
+                    bool(pending),
+                )
+                lines = [
+                    f"🎲 完成次数：{completed}",
+                    f"💸 本轮消耗：{format_magic(spent)} 魔力",
+                    f"💰 当前余额：{final_balance} 魔力",
+                    f"{'🟢' if won >= spent else '🔴'} 本轮盈亏：{'+' if won >= spent else ''}{format_magic(won - spent)} 魔力",
+                    f"⏹️ {reason}",
+                    f"📨 临时邀请回收：{reclaim_status}",
+                    f"✉️ 中奖站内信清理：{mail_status}",
+                ]
                 if checked_balance is None and last_balance is not None:
                     lines.append(f"ℹ️ 最近成功读取余额：{format_magic(last_balance)} 魔力（非实时，仅供参考）")
                 if pending:
@@ -763,7 +1226,7 @@ class BaoziLottery(_PluginBase):
                                 lines.append(f"余额复核：{change}；余额不能单独确认抽奖是否成功，请核对站点记录。")
                 lines += ["", "🎁 奖品统计："]
                 lines += [f"• {name} ×{n}" for name, n in summary.items()] or ["无已确认奖品"]
-                self._notify_result("包子 幸运大转盘 · 抽奖结束", lines)
+                self._notify_result("包子 幸运大转盘 · 抽奖结束", lines, enabled=notify)
             finally:
                 if session:
                     try:
@@ -855,7 +1318,7 @@ class BaoziLottery(_PluginBase):
                  (6, field("VTextField", "notify_interval", "状态播报间隔（次）", "跨过每 N 抽发送一次；0 关闭播报", type="number", min="0"))],
                 [(6, field("VSwitch", "grand_stop", "命中大奖后停止", "关闭仍可收到大奖通知（须开启通知）")),
                  (6, field("VSwitch", "clean_mail", "自动清理中奖站内信",
-                           "默认关闭；仅本轮有已确认抽奖且无待核对结果时，删除标题完全等于「幸运大转盘 中奖通知」的收件箱邮件"))],
+                           "默认关闭；结束或手动停止后清理收件箱各页标题完全等于「幸运大转盘 中奖通知」的邮件，清理结果汇入结算通知；有待核对结果时保留"))],
                 [(6, field("VSwitch", "auto_reclaim", "自动回收临时邀请",
                            "默认关闭；独立每分钟检查，抽奖确认后及时检查；实时库存大于 0 时逐个回收为魔力，不处理永久邀请")),
                  (6, field("VTextField", "big_prize_keywords", "大奖关键词", "逗号分隔，按奖品名称匹配", placeholder="1000000,勋章"))]]),

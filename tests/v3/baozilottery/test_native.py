@@ -8,7 +8,7 @@ import types
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock, patch
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -303,12 +303,12 @@ def test_mail_cleanup_exact_subject_and_verification():
                            page([('18', '幸运大转盘 系统通知')])])
     assert obj._clean_messages(session) == 1
     assert parse_qs(session.posts[0][1]['data']) == {
-        'action': ['moveordel'], 'messages[]': ['17'], 'delete': ['删除']}
+        'action': ['moveordel'], 'messages[]': ['17'], 'delete': ['删除'], 'box': ['1']}
     assert len(session.posts) == 1
     empty = MailSession([page([('17', '幸运大转盘 中奖通知')]), page([]), page([])])
     assert obj._clean_messages(empty) == 1
     assert len(empty.posts) == 1
-    for pages, status in [([inbox, inbox], 200), ([inbox], 500),
+    for pages, status in [([inbox, inbox], 200), ([inbox, inbox], 500),
                           (['<html>login</html>'], 200)]:
         attempt = MailSession(pages, status)
         try:
@@ -348,7 +348,261 @@ def test_mail_cleanup_encodes_ids_as_repeated_form_fields(ids):
     bodies = [args[1] for args, _ in curl.setopt.call_args_list if args[0] == CurlOpt.POSTFIELDS]
     assert len(bodies) == 1
     assert parse_qs(bodies[0].decode()) == {
-        "action": ["moveordel"], "messages[]": ids, "delete": ["删除"]}
+        "action": ["moveordel"], "messages[]": ids, "delete": ["删除"], "box": ["1"]}
+
+
+@pytest.mark.parametrize("container", ["div", "li", "tr"])
+def test_mail_ids_match_checkbox_and_message_link_without_table_rows(container):
+    html = ''.join(
+        f'<{container}><input value="{mid}" name="messages[]" type="checkbox">'
+        f'<a href="messages.php?action=viewmessage&amp;id={mid}"><span>{subject}</span></a></{container}>'
+        for mid, subject in [("17", module.MAIL_SUBJECT), ("18", "其他邮件"),
+                             ("19", module.MAIL_SUBJECT + "（测试）")])
+    assert module.lottery_mail_ids(html) == ["17"]
+    assert module.lottery_mail_ids(
+        f'<{container}><input name="messages[]" value="17">'
+        f'<a href="messages.php?action=viewmessage&amp;id=18">幸运大转盘 中奖通知</a></{container}>') == []
+
+
+def _mailbox_session(rows, page_size=2):
+    class MailSession:
+        def __init__(self):
+            self.rows = list(rows)
+            self.gets = []
+            self.posts = []
+
+        def get(self, url, **kwargs):
+            query = parse_qs(urlsplit(url).query)
+            assert query["action"] == ["viewmailbox"] and query["box"] == ["1"]
+            page = int(query["page"][0])
+            self.gets.append(page)
+            links = ''.join(
+                f'<a href="messages.php?action=viewmailbox&amp;box=1&amp;page={number}">{number + 1}</a>'
+                for number in range((len(self.rows) + page_size - 1) // page_size))
+            messages = ''.join(
+                f'<tr><td><input name="messages[]" value="{mid}" type="checkbox"></td>'
+                f'<td><a href="messages.php?action=viewmessage&id={mid}">{subject}</a></td></tr>'
+                for mid, subject in self.rows[page * page_size:(page + 1) * page_size])
+            return Response(text=f'{links}<form action="moveordel"><table>{messages}</table></form>')
+
+        def post(self, url, **kwargs):
+            assert url.endswith("/messages.php") and kwargs["allow_redirects"] is False
+            data = parse_qs(kwargs["data"])
+            ids = data["messages[]"]
+            assert data["action"] == ["moveordel"] and data["delete"] == ["删除"]
+            assert data["box"] == ["1"]
+            assert ids and all(subject == module.MAIL_SUBJECT for mid, subject in self.rows if mid in ids)
+            self.posts.append(ids)
+            self.rows = [(mid, subject) for mid, subject in self.rows if mid not in ids]
+            return Response(status=302)
+
+    return MailSession()
+
+
+def _mail_form_page(rows, token="token-1", *, name="messages[]", action="messages.php", native=True):
+    controls = ''.join(
+        f'<div><input type="checkbox" name="{name}" value="{mid}">'
+        f'<a href="messages.php?action=viewmessage&amp;id={mid}">{subject}</a></div>'
+        for mid, subject in rows)
+    operation = "moveordel" if native else "manage"
+    return (f'<form method="post" action="{action}">'
+            f'<input type="hidden" name="action" value="{operation}">'
+            f'<input type="hidden" name="csrf" value="{token}">'
+            '<input type="hidden" name="scope[]" value="one">'
+            '<input type="hidden" name="scope[]" value="two">'
+            '<input type="hidden" name="box" value="1">'
+            f'{controls}<button name="operate" value="remove"><span>删除</span></button></form>')
+
+
+def _scripted_mail_session(pages, replies):
+    return types.SimpleNamespace(
+        get=MagicMock(side_effect=[Response(text=html) for html in pages]),
+        post=MagicMock(side_effect=replies))
+
+
+def test_mail_form_fallback_only_submits_remaining_ids_and_refreshes_hidden_fields(caplog):
+    obj, _ = plugin([])
+    rows = [("17", module.MAIL_SUBJECT), ("18", module.MAIL_SUBJECT), ("19", "其他邮件")]
+    inbox = _mail_form_page(rows)
+    partial = _mail_form_page(rows[1:], token="token-2")
+    after = _mail_form_page(rows[2:], token="token-3")
+    session = _scripted_mail_session([inbox, partial, after, after],
+                                     [Response(), Response(status=302)])
+    with caplog.at_level(logging.INFO):
+        assert obj._clean_messages(session) == 2
+    assert session.post.call_count == 2
+    native, fallback = session.post.call_args_list
+    assert parse_qs(native.kwargs["data"])["messages[]"] == ["17", "18"]
+    assert parse_qs(fallback.kwargs["data"]) == {
+        "action": ["moveordel"], "csrf": ["token-2"], "scope[]": ["one", "two"],
+        "box": ["1"], "messages[]": ["18"], "operate": ["remove"]}
+    assert "备用适配" in caplog.text
+    assert all(call.kwargs["allow_redirects"] is False for call in session.post.call_args_list)
+
+
+def test_native_mail_success_does_not_run_form_fallback():
+    obj, _ = plugin([])
+    inbox = _mail_form_page([("17", module.MAIL_SUBJECT)])
+    after = _mail_form_page([])
+    session = _scripted_mail_session([inbox, after, after], [Response(status=302)])
+    assert obj._clean_messages(session) == 1
+    session.post.assert_called_once()
+    assert "operate" not in parse_qs(session.post.call_args.kwargs["data"])
+
+
+@pytest.mark.parametrize("name", ["messages[]", "msg[]", "message_ids[]"])
+def test_form_layout_fallback_uses_real_message_field_without_native_submission(name):
+    obj, _ = plugin([])
+    inbox = _mail_form_page([("17", module.MAIL_SUBJECT), ("18", "其他邮件")], name=name, native=False)
+    after = _mail_form_page([("18", "其他邮件")], name=name, native=False)
+    session = _scripted_mail_session([inbox, after, after], [Response(status=303)])
+    assert obj._clean_messages(session) == 1
+    session.post.assert_called_once()
+    data = parse_qs(session.post.call_args.kwargs["data"])
+    assert data[name] == ["17"] and data["operate"] == ["remove"]
+    assert "delete" not in data
+
+
+@pytest.mark.parametrize("outcome", [TimeoutError("response lost"), Response(status=500)])
+@pytest.mark.parametrize("removed", [True, False])
+def test_unknown_mail_submission_verifies_but_never_retries_remaining_ids(outcome, removed):
+    obj, _ = plugin([])
+    inbox = _mail_form_page([("17", module.MAIL_SUBJECT)])
+    after = _mail_form_page([]) if removed else inbox
+    session = _scripted_mail_session([inbox, after, after], [outcome])
+    if removed:
+        assert obj._clean_messages(session) == 1
+    else:
+        with pytest.raises(RuntimeError, match="结果未知"):
+            obj._clean_messages(session)
+    session.post.assert_called_once()
+
+
+@pytest.mark.parametrize("outcome", [Response(status=403), Response(status=429)])
+def test_mail_auth_or_rate_rejection_never_runs_fallback(outcome):
+    obj, _ = plugin([])
+    session = _scripted_mail_session([_mail_form_page([("17", module.MAIL_SUBJECT)])], [outcome])
+    with pytest.raises(RuntimeError, match="拒绝"):
+        obj._clean_messages(session)
+    session.post.assert_called_once()
+    session.get.assert_called_once()
+
+
+@pytest.mark.parametrize("after", ["<html>login</html>", "<html>temporary error</html>"])
+def test_mail_unrecognized_verification_page_is_not_success_or_fallback(after):
+    obj, _ = plugin([])
+    session = _scripted_mail_session([_mail_form_page([("17", module.MAIL_SUBJECT)]), after], [Response()])
+    with pytest.raises(RuntimeError, match="结果未知"):
+        obj._clean_messages(session)
+    session.post.assert_called_once()
+
+
+def test_mail_subject_change_is_not_mistaken_for_deleted_message():
+    obj, _ = plugin([])
+    session = _scripted_mail_session(
+        [_mail_form_page([("17", module.MAIL_SUBJECT)]), _mail_form_page([("17", "其他邮件")])],
+        [Response()])
+    with pytest.raises(RuntimeError, match="无法唯一"):
+        obj._clean_messages(session)
+    session.post.assert_called_once()
+
+
+@pytest.mark.parametrize("change", ["foreign", "sent", "duplicate", "get", "disabled", "override"])
+def test_unsafe_or_ambiguous_mail_form_is_never_submitted(change):
+    obj, _ = plugin([])
+    inbox = _mail_form_page([("17", module.MAIL_SUBJECT)])
+    if change == "foreign":
+        inbox = inbox.replace('action="messages.php"', 'action="https://other.invalid/messages.php"')
+    elif change == "sent":
+        inbox = inbox.replace('name="box" value="1"', 'name="box" value="2"')
+    elif change == "duplicate":
+        inbox += inbox
+    elif change == "get":
+        inbox = inbox.replace('method="post"', 'method="get"')
+    elif change == "disabled":
+        inbox = inbox.replace('<button name=', '<button disabled name=')
+    else:
+        inbox = inbox.replace('<button name=', '<button formaction="other.php" name=')
+    session = _scripted_mail_session([inbox, inbox], [Response()])
+    with pytest.raises(RuntimeError, match="无法唯一"):
+        obj._clean_messages(session)
+    assert session.post.call_count == (0 if change == "duplicate" else 1)
+    assert all("delete" in parse_qs(call.kwargs["data"]) for call in session.post.call_args_list)
+
+
+def test_form_fallback_reduces_batch_only_after_verified_no_change():
+    obj, _ = plugin([])
+    rows = [(str(mid), module.MAIL_SUBJECT) for mid in range(1, 7)] + [("7", "其他邮件")]
+    posts = []
+    reads = []
+
+    def get(url, **kwargs):
+        reads.append(url)
+        return Response(text=_mail_form_page(rows, token=f"token-{len(reads)}"))
+
+    def post(url, **kwargs):
+        data = parse_qs(kwargs["data"])
+        ids = data["messages[]"]
+        posts.append(data)
+        if data.get("operate") == ["remove"]:
+            assert data["csrf"] == [f"token-{len(reads)}"]
+            if len(ids) <= 5:
+                rows[:] = [(mid, subject) for mid, subject in rows if mid not in ids]
+        return Response()
+
+    session = types.SimpleNamespace(get=get, post=post)
+    assert obj._clean_messages(session) == 6
+    assert rows == [("7", "其他邮件")]
+    assert [len(data["messages[]"]) for data in posts] == [6, 6, 6, 5, 1]
+
+
+def test_mail_cleanup_scans_all_pages_and_rechecks_shifted_rows():
+    other = [(str(mid), "其他邮件") for mid in range(1, 6)]
+    wins = [(str(mid), module.MAIL_SUBJECT) for mid in range(6, 15)]
+    rows = other[:3] + wins[:3] + other[3:] + wins[3:]
+    obj, _ = plugin([])
+    session = _mailbox_session(rows)
+    assert obj._clean_messages(session) == len(wins)
+    assert session.rows == other
+    assert {mid for batch in session.posts for mid in batch} == {mid for mid, _ in wins}
+    assert len(session.gets) < 100
+
+
+def test_mail_cleanup_does_not_stop_after_twenty_batches():
+    rows = [(str(mid), module.MAIL_SUBJECT) for mid in range(1, 24)]
+    obj, _ = plugin([])
+    session = _mailbox_session(rows, page_size=1)
+    assert obj._clean_messages(session) == len(rows)
+    assert not session.rows and len(session.posts) == len(rows)
+
+
+def test_mail_cleanup_does_not_follow_sent_box_or_foreign_page_links():
+    obj, _ = plugin([])
+    html = ('<form action="moveordel"><table></table></form>'
+            '<a href="messages.php?action=viewmailbox&amp;box=1&amp;page=0">当前页</a>'
+            '<a href="messages.php?action=viewmailbox&amp;box=2&amp;page=1">发件箱</a>'
+            '<a href="other.php?action=viewmailbox&amp;box=1&amp;page=2">其他页面</a>'
+            '<a href="https://other.invalid/messages.php?action=viewmailbox&amp;box=1&amp;page=3">其他站点</a>'
+            '<a href="messages.php?action=viewmailbox&amp;box=1&amp;page=-1">无效页码</a>')
+    session = types.SimpleNamespace(get=MagicMock(return_value=Response(text=html)), post=MagicMock())
+    assert obj._clean_messages(session) == 0
+    session.get.assert_called_once()
+    session.post.assert_not_called()
+
+
+def test_mail_cleanup_never_resubmits_a_deleted_id_that_reappears_on_another_page():
+    obj, _ = plugin([])
+    inbox = ('<form action="moveordel"><tr><input name="messages[]" value="17">'
+             '<a href="messages.php?action=viewmessage&amp;id=17">幸运大转盘 中奖通知</a></tr></form>')
+    empty = ('<form action="moveordel"></form>'
+             '<a href="messages.php?action=viewmailbox&amp;box=1&amp;page=1">下一页</a>')
+    session = types.SimpleNamespace(get=MagicMock(side_effect=[Response(text=page)
+                                                              for page in [inbox, empty, empty, inbox]]),
+                                    post=MagicMock(return_value=Response(status=302)))
+    with pytest.raises(RuntimeError, match="再次出现"):
+        obj._clean_messages(session)
+    session.post.assert_called_once()
+    assert session.get.call_count == 4
 
 
 @pytest.mark.parametrize("clean_mail", [True, False])
@@ -381,6 +635,7 @@ def test_run_cleans_confirmed_mail_after_stopping(ending, clean_mail):
     def get(url, **kwargs):
         if "/messages.php" in url:
             mail_gets.append(url)
+            assert not any(message["title"].endswith("抽奖结束") for message in obj.messages)
             return Response(text=next(pages))
         return original_get(url, **kwargs)
 
@@ -413,10 +668,97 @@ def test_run_cleans_confirmed_mail_after_stopping(ending, clean_mail):
     assert len(mail_posts) == int(should_clean)
     assert bool(mail_gets) is should_clean
     if should_clean:
+        settlement = next(message["text"] for message in obj.messages
+                          if message["title"].endswith("抽奖结束"))
+        assert "完成次数：1" in settlement and "本轮消耗：100 魔力" in settlement
+        assert "本轮盈亏：-95 魔力" in settlement and "魔力 5 ×1" in settlement
+        assert result["message"] in settlement
+        assert "临时邀请回收：未启用" in settlement
+        assert "中奖站内信清理：已确认清理 1 封中奖通知" in settlement
         assert parse_qs(mail_posts[0][1]["data"]) == {
-            "action": ["moveordel"], "messages[]": ["17"], "delete": ["删除"]}
+            "action": ["moveordel"], "messages[]": ["17"], "delete": ["删除"], "box": ["1"]}
+    else:
+        settlement = next(message["text"] for message in obj.messages
+                          if message["title"].endswith("抽奖结束"))
+        expected_mail = "因存在待核对抽奖而跳过，中奖邮件已保留" if clean_mail else "未启用"
+        assert f"中奖站内信清理：{expected_mail}" in settlement
     assert bool(obj.get_data("pending")) is (ending == "unknown")
     assert obj.messages[-1]["title"].endswith("抽奖结束")
+    assert not obj._lock.locked() and not obj._stop_requested.is_set()
+
+
+@pytest.mark.parametrize("control", ["stop", "form", "stop_service"])
+def test_stop_before_first_draw_still_cleans_old_wins_and_sends_settlement(control):
+    config = {"cookie": "test=value", "count": 2, "mode": "single", "clean_mail": True}
+    obj, session = plugin([], **config)
+    clean = MagicMock(return_value=3)
+    waits = []
+
+    def wait(seconds):
+        waits.append(seconds)
+        if control == "stop":
+            assert obj._stop_run()["success"]
+        elif control == "form":
+            obj.init_plugin({**config, "stop_current": True})
+        else:
+            obj.stop_service()
+        return True
+
+    obj._stop_requested.wait = wait
+    with patch.object(obj, "_clean_messages", clean):
+        result = obj._run()
+    assert waits and result["count"] == 0 and not session.posts
+    assert "停止" in result["message"] and obj.get_data("pending") is None
+    clean.assert_called_once_with(session)
+    settlements = [message for message in obj.messages if message["title"].endswith("抽奖结束")]
+    assert len(settlements) == 1
+    assert "完成次数：0" in settlements[0]["text"] and "本轮消耗：0 魔力" in settlements[0]["text"]
+    assert "临时邀请回收：未启用" in settlements[0]["text"]
+    assert "中奖站内信清理：已确认清理 3 封中奖通知" in settlements[0]["text"]
+    assert not obj._lock.locked() and not obj._stop_requested.is_set()
+
+
+@pytest.mark.parametrize("notify", [True, False])
+@pytest.mark.parametrize("clean_mail", [True, False])
+def test_stop_config_reload_keeps_current_round_notification_and_cleanup_options(notify, clean_mail):
+    config = {"cookie": "test=value", "count": 2, "mode": "single",
+              "clean_mail": clean_mail, "notify": notify}
+    obj, session = plugin([Response(payload={"ret": 0, "data": {"prize_text": "魔力 5"}})], **config)
+
+    def wait(seconds):
+        if session.posts:
+            obj.init_plugin({**config, "stop_current": True, "clean_mail": not clean_mail,
+                             "notify": not notify})
+        return obj._stop_requested.is_set()
+
+    obj._stop_requested.wait = wait
+    with patch.object(obj, "_clean_messages", return_value=2) as clean:
+        result = obj._run()
+    assert result["count"] == 1 and len(session.posts) == 1
+    assert clean.call_count == int(clean_mail)
+    assert len(obj.messages) == int(notify)
+    if notify:
+        assert obj.messages[0]["title"].endswith("抽奖结束")
+        assert "本轮消耗：100 魔力" in obj.messages[0]["text"]
+        expected_mail = ("已确认清理 2 封中奖通知" if clean_mail else "未启用")
+        assert f"中奖站内信清理：{expected_mail}" in obj.messages[0]["text"]
+    assert obj._clean_mail is not clean_mail and obj._notify is not notify
+
+
+@pytest.mark.parametrize("notify", [True, False])
+def test_cleanup_failure_keeps_settlement_and_releases_run_lock(notify, caplog):
+    obj, session = plugin([Response(payload={"ret": 0, "data": {"prize_text": "魔力 5"}})],
+                          clean_mail=True, notify=notify)
+    with patch.object(obj, "_clean_messages", side_effect=RuntimeError("delete unconfirmed")) as clean:
+        result = obj._run()
+    assert result == {"success": True, "message": "已完成", "count": 1}
+    clean.assert_called_once_with(session)
+    assert "清理未完成" in caplog.text
+    assert len(obj.messages) == (1 if notify else 0)
+    if notify:
+        assert obj.messages[0]["title"].endswith("抽奖结束")
+        assert "本轮消耗：100 魔力" in obj.messages[0]["text"]
+        assert "中奖站内信清理：未能确认完成，请查看插件日志并在站点核对" in obj.messages[0]["text"]
     assert not obj._lock.locked() and not obj._stop_requested.is_set()
 
 
@@ -940,9 +1282,15 @@ def test_cookie_source_and_grouped_form():
         assert False, "missing site module must not fall back to manual cookie"
 
 
-# Temporary-invite regressions use mocked sessions, including mutating GETs.
+# Temporary-invite regressions use mocked sessions, including mutating POSTs.
 def _invite_response(count=2, *, text=None, status=200, path="/mybonus.php", location=""):
-    response = Response(text=f"<span>临时邀请：{count} 个</span>" if text is None else text, status=status)
+    if text is None:
+        text = (f'<form id="bonus-exchange-15" action="?action=exchange" method="post">'
+                f'<input form="bonus-exchange-15" type="hidden" name="option" value="15"></form>'
+                f'<select form="bonus-exchange-15" name="invite_type">'
+                f'<option value="temporary">临时邀请（可用 {count} 个）</option></select>'
+                f'<input form="bonus-exchange-15" type="submit" name="submit" value="回收">')
+    response = Response(text=text, status=status)
     response.url = module.BaoziLottery.BASE + path
     response.headers = {"Location": location} if location else {}
     return response
@@ -985,10 +1333,14 @@ def _invite_site(initial, changes, **config):
     def get(url, **kwargs):
         assert kwargs.get("timeout")
         assert kwargs["allow_redirects"] is False
-        if url == obj.BASE + "/mybonus.php":
-            events.append(("inventory", current[0]))
-            return _invite_response(current[0])
-        assert url == obj.BASE + "/mybonus.php?do=reclaim_invite&type=temporary"
+        assert url == obj.BASE + "/mybonus.php"
+        events.append(("inventory", current[0]))
+        return _invite_response(current[0])
+
+    def post(url, **kwargs):
+        assert url == obj.BASE + "/mybonus.php?action=exchange"
+        assert kwargs["allow_redirects"] is False and kwargs.get("timeout")
+        assert kwargs["data"] == {"option": "15", "invite_type": "temporary", "submit": "回收"}
         events.append(("reclaim", current[0], module.time.monotonic()))
         change = next(changes)
         if isinstance(change, Exception):
@@ -996,9 +1348,10 @@ def _invite_site(initial, changes, **config):
         if isinstance(change, Response):
             return change
         current[0] = change
-        return _invite_response(text="", path="/mybonus.php?do=reclaim_invite&type=temporary")
+        return _invite_response(text="", path="/mybonus.php?action=exchange")
 
     session.get.side_effect = get
+    session.post.side_effect = post
     return obj, session, events
 
 
@@ -1009,6 +1362,8 @@ def _invite_site(initial, changes, **config):
     ("<span>临时邀请：1,234 个</span>", 1234),
     (('<tr><td>已有邀请数：2</td><td><a href="mybonus.php?do=reclaim_invite&amp;type=temporary">'
       '回收1个邀请</a></td><td>价格：8000 魔力</td></tr>'), 2),
+    ('<select name="invite_type"><option value="temporary">临时邀请（可用 1 个）</option></select>', 1),
+    ('<select name="invite_type"><option value="temporary">临时邀请（可用 1,234 个）</option></select>', 1234),
     (('<span>永久邀请：99 个</span><span>临时邀请：2 个</span>'
       '<a href="mybonus.php?do=reclaim_invite&amp;type=temporary">回收1个邀请</a>'
       '<span>价格：8000 魔力</span>'), 2),
@@ -1034,6 +1389,65 @@ def test_parse_invites_reads_only_explicit_temporary_inventory(html, expected):
 def test_parse_invites_rejects_unknown_negative_fractional_or_conflicting_counts(html):
     with pytest.raises(ValueError):
         module.parse_invites(html)
+
+
+def test_parse_reclaim_form_preserves_hidden_fields_and_selects_only_temporary():
+    html = _invite_response(2).text.replace(
+        '<option value="temporary">', '<option value="permanent">永久邀请（可用 99 个）</option>'
+        '<option value="temporary">').replace(
+        '</form>', '<input form="bonus-exchange-15" type="hidden" name="csrf" value="test-token"></form>')
+    html += ('<td class="mybonus-exchange-row__number"><b>16</b></td>'
+             '<td class="mybonus-reclaim-reward"><strong>+25,000.0</strong><small>返还</small></td>')
+    assert module.parse_invites(html) == 2
+    assert module.parse_invite_reclaim_form(html) == {
+        "action": "?action=exchange", "method": "post",
+        "data": {"option": "15", "csrf": "test-token", "invite_type": "temporary", "submit": "回收"}}
+
+
+@pytest.mark.parametrize("change", [
+    lambda html: html.replace('value="temporary"', 'value="permanent"'),
+    lambda html: html.replace('value="回收"', 'value="购买"'),
+    lambda html: html.replace('method="post"', 'method="get"'),
+    lambda html: html.replace('</form>', '<input form="bonus-exchange-15" type="hidden" name="option" value="16"></form>'),
+    lambda html: html.replace('</form>', '<input form="bonus-exchange-15" type="hidden" name="invite_type" value="permanent"></form>'),
+    lambda html: html.replace('</form>', '</form><form id="bonus-exchange-15" action="?action=exchange" method="post"></form>'),
+    lambda html: html.replace('<select ', '<select disabled '),
+    lambda html: html.replace('<option ', '<option disabled '),
+    lambda html: html.replace('type="submit"', 'disabled type="submit"'),
+    lambda html: html + html.replace('bonus-exchange-15', 'another-reclaim'),
+])
+def test_parse_reclaim_form_rejects_unknown_disabled_or_ambiguous_forms(change):
+    with pytest.raises(ValueError):
+        module.parse_invite_reclaim_form(change(_invite_response(2).text))
+
+
+@pytest.mark.parametrize("action", ["https://other.invalid/mybonus.php?action=exchange", "/other.php?action=exchange"])
+def test_reclaim_rejects_form_target_outside_bonus_page_without_post(action):
+    obj, session = _invite_plugin()
+    session.get.side_effect = [_invite_response(text=_invite_response(1).text.replace('?action=exchange', action))]
+    with pytest.raises(RuntimeError, match="提交地址不安全"):
+        obj._reclaim_invites(session, obj._run_generation)
+    session.post.assert_not_called()
+    session.get.assert_called_once()
+
+
+@pytest.mark.parametrize("status", [200, 302, 303])
+def test_reclaim_refreshes_form_fields_after_each_verified_post(status):
+    obj, session = _invite_plugin()
+
+    def snapshot(count, option):
+        html = _invite_response(count).text.replace('name="option" value="15"', f'name="option" value="{option}"')
+        return _invite_response(text=html.replace('</form>',
+            f'<input form="bonus-exchange-15" type="hidden" name="csrf" value="token-{count}"></form>'))
+
+    session.get.side_effect = [snapshot(2, 15), snapshot(1, 16), snapshot(0, 17)]
+    session.post.side_effect = [_invite_response(text="", status=status, location="mybonus.php")] * 2
+    assert obj._reclaim_invites(session, obj._run_generation) == 2
+    assert [call.kwargs["data"] for call in session.post.call_args_list] == [
+        {"option": "15", "csrf": "token-2", "invite_type": "temporary", "submit": "回收"},
+        {"option": "16", "csrf": "token-1", "invite_type": "temporary", "submit": "回收"}]
+    assert session.get.call_count == 3
+    assert all(call.kwargs["allow_redirects"] is False for call in session.post.call_args_list)
 
 
 def test_auto_reclaim_defaults_off_and_has_one_saved_form_model():
@@ -1176,7 +1590,7 @@ def test_reclaim_multiple_invites_refreshes_each_result_and_waits_at_least_three
     sends = [event[2] for event in events if event[0] == "reclaim"]
     assert all(sends[index] - sends[index - 1] >= 3 for index in range(1, len(sends)))
     assert obj._stop_requested.wait.call_count == 2
-    session.post.assert_not_called()
+    assert session.post.call_count == 3
     assert obj.get_data("history") is None and obj.get_data("pending") is None
 
 
@@ -1187,11 +1601,11 @@ def test_reclaim_rejects_no_drop_increase_or_drop_larger_than_one(before, after)
         obj._reclaim_invites(session, obj._run_generation)
     assert [event[0] for event in events] == ["inventory", "reclaim", "inventory"]
     assert events[-1] == ("inventory", after)
-    session.post.assert_not_called()
+    session.post.assert_called_once()
 
 
 @pytest.mark.parametrize("failure", [
-    TimeoutError("mutating GET response unknown"),
+    TimeoutError("mutating POST response unknown"),
     _invite_response(status=500),
     _invite_response(status=302, location="login.php"),
     _invite_response(status=200, path="/login.php"),
@@ -1201,20 +1615,21 @@ def test_reclaim_failed_or_login_mutation_is_never_retried(failure):
     with pytest.raises(RuntimeError):
         obj._reclaim_invites(session, obj._run_generation)
     assert [event[0] for event in events] == ["inventory", "reclaim"]
-    session.post.assert_not_called()
+    session.post.assert_called_once()
 
 
 @pytest.mark.parametrize("phase", ["initial", "verification"])
 def test_reclaim_inventory_read_failure_stops_without_retry(phase):
     obj, session = _invite_plugin()
     session.get.side_effect = ([_invite_response(text="unrecognized inventory")] if phase == "initial" else [
-        _invite_response(2), _invite_response(text=""), TimeoutError("verification timeout")])
+        _invite_response(2), TimeoutError("verification timeout")])
+    session.post.side_effect = None
+    session.post.return_value = _invite_response(text="")
     with pytest.raises(RuntimeError):
         obj._reclaim_invites(session, obj._run_generation)
-    actions = [call for call in session.get.call_args_list if "do=reclaim_invite" in call.args[0]]
-    assert len(actions) == int(phase == "verification")
-    assert session.get.call_count == (1 if phase == "initial" else 3)
-    session.post.assert_not_called()
+    assert session.post.call_count == int(phase == "verification")
+    assert session.get.call_count == (1 if phase == "initial" else 2)
+    assert all(call.args[0] == obj.BASE + "/mybonus.php" for call in session.get.call_args_list)
 
 
 def test_reclaim_stops_after_later_failure_without_retrying_confirmed_invite():
@@ -1223,7 +1638,7 @@ def test_reclaim_stops_after_later_failure_without_retrying_confirmed_invite():
         obj._reclaim_invites(session, obj._run_generation)
     assert [event[:2] for event in events] == [
         ("inventory", 3), ("reclaim", 3), ("inventory", 2), ("reclaim", 2), ("inventory", 2)]
-    session.post.assert_not_called()
+    assert session.post.call_count == 2
 
 
 def test_reclaim_safety_cap_returns_only_confirmed_count():
@@ -1234,7 +1649,7 @@ def test_reclaim_safety_cap_returns_only_confirmed_count():
     assert type(result) is int and result == 2
     assert len([event for event in events if event[0] == "reclaim"]) == 2
     assert events[-1] == ("inventory", 2)
-    session.post.assert_not_called()
+    assert session.post.call_count == 2
 
 
 def _invite_control(obj, action):
@@ -1253,7 +1668,7 @@ def _invite_control(obj, action):
 
 @pytest.mark.parametrize("action", ["stop", "reload", "generation", "disable", "stop_service"])
 @pytest.mark.parametrize("boundary", ["before_read", "after_read", "wait"])
-def test_reclaim_control_boundaries_prevent_next_mutating_get(action, boundary):
+def test_reclaim_control_boundaries_prevent_next_mutating_post(action, boundary):
     obj, session, events = _invite_site(2, [1, 0])
     generation = obj._run_generation
     original_get = session.get.side_effect
@@ -1282,22 +1697,21 @@ def test_reclaim_control_boundaries_prevent_next_mutating_get(action, boundary):
     assert len([event for event in events if event[0] == "reclaim"]) == int(boundary == "wait")
     if boundary == "before_read":
         session.get.assert_not_called()
-    session.post.assert_not_called()
+    assert session.post.call_count == int(boundary == "wait")
 
 
 @pytest.mark.parametrize("action", ["stop", "reload", "disable", "stop_service"])
-def test_reclaim_submission_lock_serializes_inflight_get_with_control(action):
+def test_reclaim_submission_lock_serializes_inflight_post_with_control(action):
     obj, session, events = _invite_site(1, [0])
     generation = obj._run_generation
     entered, release, requested, finished = (threading.Event() for _ in range(4))
-    original_get = session.get.side_effect
+    original_post = session.post.side_effect
 
-    def get(url, **kwargs):
-        if "do=reclaim_invite" in url:
-            entered.set()
-            if not release.wait(5):
-                raise RuntimeError("test reclaim was not released")
-        return original_get(url, **kwargs)
+    def post(url, **kwargs):
+        entered.set()
+        if not release.wait(5):
+            raise RuntimeError("test reclaim was not released")
+        return original_post(url, **kwargs)
 
     def control():
         requested.set()
@@ -1309,7 +1723,7 @@ def test_reclaim_submission_lock_serializes_inflight_get_with_control(action):
         finally:
             finished.set()
 
-    session.get.side_effect = get
+    session.post.side_effect = post
     obj._lock.acquire()
     with ThreadPoolExecutor(max_workers=2) as pool:
         submitter = pool.submit(obj._reclaim_invites, session, generation)
@@ -1356,7 +1770,7 @@ def test_reclaim_scheduler_runs_without_draw_and_returns_host_tuple():
     assert events[-1] == ("inventory", 0)
     draw.assert_not_called()
     balance.assert_not_called()
-    session.post.assert_not_called()
+    session.post.assert_called_once()
     session.close.assert_called_once()
     assert not obj._lock.locked() and not obj._stop_requested.is_set()
 
@@ -1367,7 +1781,7 @@ def test_reclaim_scheduler_failure_releases_session_and_shared_lock():
     assert isinstance(result, tuple) and result[0] is False and isinstance(result[1], str) and result[1]
     session.close.assert_called_once()
     assert not obj._lock.locked() and not obj._stop_requested.is_set()
-    session.post.assert_not_called()
+    session.post.assert_called_once()
 
 
 def test_reclaim_scheduler_skips_when_shared_draw_lock_is_busy():
@@ -1420,6 +1834,69 @@ def test_disabled_auto_reclaim_does_not_run_during_confirmed_draw():
     session.get.assert_not_called()
 
 
+@pytest.mark.parametrize("failure", ["timeout", "http", "verification", "inventory"])
+def test_run_notification_preserves_partial_invite_reclaims(failure):
+    """
+    同批回收中断后，结算只累计已复核成功的邀请，不重发未知请求。
+    """
+    obj, session = _invite_plugin(count=1, mode="single")
+    snapshots = [_invite_response(2), _invite_response(1)]
+    if failure == "verification":
+        snapshots.append(TimeoutError("verification failed"))
+    elif failure == "inventory":
+        snapshots.append(_invite_response(1))
+    session.get.side_effect = snapshots
+    outcome = (TimeoutError("response lost") if failure == "timeout"
+               else _invite_response(status=500 if failure == "http" else 200))
+    session.post.side_effect = [
+        _invite_response(), outcome,
+        Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}}),
+    ]
+    with patch.object(obj, "_read_page", return_value=(100, 2200.0)):
+        result = obj._run()
+    assert result["success"] and result["count"] == 1
+    assert session.post.call_count == 3
+    assert "临时邀请回收：回收已暂停，已确认回收 1 个；" in obj.messages[-1]["text"]
+    assert "中奖站内信清理：未启用" in obj.messages[-1]["text"]
+    assert obj.get_data("pending") is None
+    assert not obj._lock.locked()
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_run_notification_reports_zero_invites_or_inventory_read_failure(available):
+    """
+    结算区分零库存与读取失败，失败检查不会被报成成功回收。
+    """
+    obj, session = _invite_plugin(count=1, mode="single")
+    session.get.side_effect = [_invite_response(0), _invite_response(0)] if available else [TimeoutError("offline")]
+    session.post.side_effect = [Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}})]
+    with patch.object(obj, "_read_page", return_value=(100, 2200.0)), \
+         patch.object(module.time, "monotonic", return_value=0):
+        result = obj._run()
+    assert result["success"]
+    expected = "临时邀请回收：已确认回收 0 个临时邀请"
+    assert expected in obj.messages[-1]["text"]
+    assert ("本次库存读取失败" in obj.messages[-1]["text"]) is not available
+    assert session.post.call_count == 1
+
+
+@pytest.mark.parametrize("deleted", [0, 4])
+def test_run_notification_includes_completed_mail_cleanup(deleted):
+    """
+    邮件清理后发送单条结算，成功数量包含零封结果。
+    """
+    obj, _ = plugin([Response(payload={"ret": 0, "data": {"prize_text": "魔力 5"}})], clean_mail=True)
+
+    def cleanup(_):
+        assert not obj.messages
+        return deleted
+
+    with patch.object(obj, "_clean_messages", side_effect=cleanup):
+        result = obj._run()
+    assert result["success"] and len(obj.messages) == 1
+    assert f"中奖站内信清理：已确认清理 {deleted} 封中奖通知" in obj.messages[0]["text"]
+
+
 def test_run_reclaims_before_balance_and_after_each_confirmed_ledger():
     obj, session = _invite_plugin(count=2, mode="single")
     session.post.side_effect = [Response(payload={"ret": 0, "data": {"prize_text": "临时邀请"}})] * 2
@@ -1447,6 +1924,7 @@ def test_run_reclaims_before_balance_and_after_each_confirmed_ledger():
     assert sum(row["cost"] for row in obj.get_data("history")) == 200
     assert obj.get_data("pending") is None
     assert session.post.call_count == 2
+    assert "临时邀请回收：已确认回收 2 个临时邀请" in obj.messages[-1]["text"]
 
 
 def test_run_reclaims_confirmed_invite_prize_before_grand_prize_stop():
@@ -1474,7 +1952,7 @@ def test_run_reclaims_confirmed_invite_prize_before_grand_prize_stop():
 
 
 @pytest.mark.parametrize("failure_phase", ["initial", "after_confirmed_draw"])
-def test_run_reclaim_failure_disables_retry_for_round_and_preserves_draw_ledger(failure_phase):
+def test_run_reclaim_unconfirmed_result_disables_retry_for_round_and_preserves_draw_ledger(failure_phase):
     obj, session = _invite_plugin(count=2, mode="single")
     session.post.side_effect = [Response(payload={"ret": 0, "data": {"prize_text": "魔力 5"}})] * 2
     calls = []
@@ -1498,6 +1976,132 @@ def test_run_reclaim_failure_disables_retry_for_round_and_preserves_draw_ledger(
     assert sum(row["magic"] for row in history) == 10
     assert "本轮消耗：200 魔力" in obj.messages[-1]["text"]
     assert "本轮盈亏：-190 魔力" in obj.messages[-1]["text"]
+    assert "临时邀请回收：回收已暂停，已确认回收 0 个；offline reclaim failed" in obj.messages[-1]["text"]
+
+
+@pytest.mark.parametrize("failure_phase", ["initial", "verification"])
+def test_reclaim_only_initial_inventory_failure_is_recoverable(failure_phase):
+    obj, session = _invite_plugin()
+    responses = [TimeoutError("offline")]
+    if failure_phase == "verification":
+        responses = [_invite_response(1), *responses]
+    session.get.side_effect = responses
+    session.post.side_effect = None
+    session.post.return_value = _invite_response(text="")
+    with pytest.raises(RuntimeError) as caught:
+        obj._reclaim_invites(session, obj._run_generation)
+    assert isinstance(caught.value, module._InviteInventoryUnavailable) is (failure_phase == "initial")
+    assert session.post.call_count == int(failure_phase == "verification")
+    assert all(call.args[0] == obj.BASE + "/mybonus.php" for call in session.get.call_args_list)
+
+
+def test_run_recovers_four_invite_wins_after_initial_read_failure_and_busy_scheduler(caplog):
+    obj, session, events = _invite_site(0, [3, 2, 1, 0], count=4, mode="single")
+    clock = [0.0]
+    inventory = [0]
+    reads = []
+
+    def get(url, **kwargs):
+        assert url == obj.BASE + "/mybonus.php"
+        assert kwargs["allow_redirects"] is False
+        reads.append(clock[0])
+        if len(reads) == 1:
+            raise TimeoutError("initial read failed")
+        return _invite_response(inventory[0])
+
+    def post(url, **kwargs):
+        assert obj._lock.locked()
+        if url == obj.BASE + "/mybonus.php?action=exchange":
+            assert kwargs["data"] == {"option": "15", "invite_type": "temporary", "submit": "回收"}
+            assert kwargs["allow_redirects"] is False
+            events.append(("reclaim", inventory[0], clock[0]))
+            inventory[0] -= 1
+            return _invite_response(text="")
+        assert url == obj.BASE + "/plugin/lucky-draw"
+        assert not obj._run_reclaim_scheduled()[0]
+        inventory[0] += 1
+        clock[0] += 15
+        return Response(payload={"ret": 0, "data": {"prize_text": "临时邀请"}})
+
+    session.get.side_effect = get
+    session.post.side_effect = post
+    with caplog.at_level(logging.INFO, logger="baozi-test"), \
+         patch.object(module.time, "monotonic", side_effect=lambda: clock[0]), \
+         patch.object(obj, "_read_page", return_value=(100, 2200.0)):
+        result = obj._run()
+    assert result["success"] and result["count"] == 4
+    assert reads[:2] == [0, 60] and len(reads) == 6
+    assert inventory[0] == 0 and len(events) == 4
+    assert all(event[0] == "reclaim" for event in events)
+    assert sum(row["count"] for row in obj.get_data("history")) == 4
+    assert obj.get_data("pending") is None
+    assert "60 秒后重新检查" in caplog.text
+    assert "定时邀请检查跳过" in caplog.text
+    assert "库存检查已恢复" in caplog.text
+    assert "本轮 4 个，当前剩余 0 个" in caplog.text
+    assert "临时邀请回收：已确认回收 4 个临时邀请" in obj.messages[-1]["text"]
+
+
+def test_run_repeated_read_failures_observe_cooldown_and_eventually_recover(caplog):
+    obj, session = _invite_plugin(count=5, mode="single")
+    clock = [0.0]
+    reads = []
+
+    def get(url, **kwargs):
+        assert url == obj.BASE + "/mybonus.php"
+        reads.append(clock[0])
+        if len(reads) <= 2:
+            raise TimeoutError("offline")
+        return _invite_response(0)
+
+    def post(*args, **kwargs):
+        clock[0] += 30
+        return Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}})
+
+    session.get.side_effect = get
+    session.post.side_effect = post
+    with caplog.at_level(logging.INFO, logger="baozi-test"), \
+         patch.object(module.time, "monotonic", side_effect=lambda: clock[0]), \
+         patch.object(obj, "_read_page", return_value=(100, 2200.0)):
+        result = obj._run()
+    assert result["success"] and result["count"] == 5
+    assert reads == [0, 60, 120, 150]
+    assert caplog.text.count("60 秒后重新检查") == 2
+    assert caplog.text.count("库存检查已恢复") == 1
+    assert "无需回收" in caplog.text
+
+
+@pytest.mark.parametrize("action", ["stop", "reload", "generation", "disable", "stop_service"])
+def test_read_failure_cooldown_respects_control_before_recovery(action):
+    obj, session = _invite_plugin(count=2, mode="single")
+    clock = [0.0]
+    session.get.side_effect = TimeoutError("initial inventory failure")
+
+    def post(*args, **kwargs):
+        _invite_control(obj, action)
+        clock[0] = 60
+        return Response(payload={"ret": 0, "data": {"prize_text": "临时邀请"}})
+
+    session.post.side_effect = post
+    with patch.object(module.time, "monotonic", side_effect=lambda: clock[0]), \
+         patch.object(obj, "_read_page", return_value=(100, 2200.0)):
+        obj._run()
+    session.get.assert_called_once()
+    assert obj.get_data("pending") is None
+
+
+def test_reclaim_configuration_and_scheduler_skips_are_logged_without_cookie(caplog):
+    obj, _ = _invite_plugin()
+    with caplog.at_level(logging.INFO, logger="baozi-test"):
+        obj.init_plugin({"cookie": "secret=never-log-this", "auto_reclaim": False})
+        assert not obj._run_reclaim_scheduled()[0]
+        obj.init_plugin({"cookie": "secret=never-log-this", "auto_reclaim": True})
+        obj._stop_requested.set()
+        assert not obj._run_reclaim_scheduled()[0]
+    assert "自动回收配置：关闭" in caplog.text
+    assert "自动回收配置：开启" in caplog.text
+    assert "定时邀请检查跳过" in caplog.text
+    assert "secret" not in caplog.text
 
 
 @pytest.mark.parametrize("failure_key", ["history", "pending"])
