@@ -1,5 +1,6 @@
 """Offline Baozi plugin regressions. No network access or paid requests."""
 import importlib.util
+import json
 import logging
 import sys
 import types
@@ -25,12 +26,13 @@ class Base:
         self.messages = []
 
     def get_data(self, key):
-        return self.data.get(key)
+        value = self.data.get(key)
+        return json.loads(value) if isinstance(value, str) else value
 
     def save_data(self, key, value):
         if key in self.data and value is None:
             return  # MoviePilot's update drops None-valued fields.
-        self.data[key] = value
+        self.data[key] = json.dumps(value) if isinstance(value, (list, dict, tuple)) else value
 
     def del_data(self, key):
         self.data.pop(key, None)
@@ -289,6 +291,7 @@ def test_success_bulk_and_single():
     assert session.posts[1][1]["data"] == {}
     assert obj.get_data("pending") is None
     assert sum(r["cost"] for r in obj.get_data("history")) == 1100
+    assert obj.get_data("history")[0]["prizes"] == [["魔力 5", 10]]
     assert "魔力 5 ×10" in obj.messages[-1]["text"]
     assert obj.get_page()
 
