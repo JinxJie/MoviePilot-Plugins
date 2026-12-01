@@ -53,13 +53,14 @@
     "name": "包子 幸运大转盘（V3）",
     "description": "包子 幸运大转盘单抽与官方十连抽；支持定时、手动运行、魔力护栏、奖品统计及结果通知。抽奖消耗站点魔力。",
     "labels": "包子,抽奖,自动化,魔力",
-    "version": "3.0.0",
+    "version": "3.0.1",
     "icon": "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/baozilottery.png",
     "author": "JinxJie",
     "level": 2,
     "release": false,
     "system_version": ">=3.0.0",
     "history": {
+      "v3.0.1": "按上一抽转盘时长自适应排队，首次及无效时长按默认 8 秒兜底；未知结果归档后继续新抽奖且不重发旧请求；修正中奖次数、彩虹 ID 时长和明确魔力奖励统计，补充脱敏日志与完整数字展示。",
       "v3.0.0": "首个 V3 原生版本：包子站单抽与官方十连抽、手动与定时运行、魔力余额和消耗预检、结果待核对保护、奖品统计及通知；可选清理标题精确匹配的中奖站内信（默认关闭，待站点实测）。"
     }
   },
