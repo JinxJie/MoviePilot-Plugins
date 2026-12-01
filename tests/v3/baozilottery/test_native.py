@@ -28,7 +28,12 @@ class Base:
         return self.data.get(key)
 
     def save_data(self, key, value):
+        if key in self.data and value is None:
+            return  # MoviePilot's update drops None-valued fields.
         self.data[key] = value
+
+    def del_data(self, key):
+        self.data.pop(key, None)
 
     def update_config(self, config):
         self.config = config
@@ -305,6 +310,16 @@ def test_unknown_result_archived_once_then_next_run_is_new_draw():
     assert again.get_data("unknown_history") == [marker]
     assert len(again.get_data("history")) == 1
     assert again.get_data("history")[0]["time"] != marker["time"] or len(session.posts) == 2
+
+
+def test_pending_clear_failure_stops_after_confirmed_request():
+    obj, session = plugin([Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}})],
+                          count=2, mode="single")
+    obj.del_data = lambda key: None
+    result = obj._run()
+    assert not result["success"] and result["count"] == 0
+    assert len(session.posts) == 1 and obj.get_data("pending")
+    assert len(obj.get_data("history")) == 1
 
 
 def test_archive_failure_does_not_issue_paid_request():
