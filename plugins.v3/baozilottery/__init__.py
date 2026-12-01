@@ -1,4 +1,5 @@
 """Baozi lucky draw for MoviePilot V3. Paid requests are never retried."""
+import json
 import os
 import re
 import threading
@@ -302,7 +303,8 @@ class BaoziLottery(_PluginBase):
             self.del_data(key)
         else:
             self.save_data(key, value)
-        if self.get_data(key) != value:
+        expected = json.loads(json.dumps(value)) if value is not None else None
+        if self.get_data(key) != expected:
             raise RuntimeError("抽奖状态保存失败")
 
     def _paid(self, session, bulk):
