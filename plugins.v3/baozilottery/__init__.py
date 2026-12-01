@@ -174,7 +174,7 @@ class BaoziLottery(_PluginBase):
     plugin_name = "包子 幸运大转盘"
     plugin_desc = "包子 幸运大转盘单抽/十连抽、魔力护栏、统计与结果通知；抽奖消耗魔力"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/baozilottery.png"
-    plugin_version = "3.0.1"
+    plugin_version = "3.0.2"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "baozilottery_"
