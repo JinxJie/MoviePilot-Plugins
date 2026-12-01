@@ -1255,6 +1255,35 @@ def test_lifecycle_and_proxy():
     obj.stop_service()
 
 
+def test_onlyonce_thread_preserves_plugin_logging_context():
+    from contextvars import Context, ContextVar
+
+    context = ContextVar("baozi-plugin-log-level", default="global")
+    obj, _ = plugin([])
+    observed = []
+    finished = threading.Event()
+
+    def run():
+        observed.append(context.get())
+        finished.set()
+
+    # A fresh context simulates runtimes where raw threads do not inherit it.
+    def launch(**kwargs):
+        return threading.Thread(target=Context().run, args=(kwargs["target"], *kwargs.get("args", ())),
+                                daemon=True, name=kwargs["name"])
+
+    token = context.set("instance-debug")
+    try:
+        with patch.object(obj, "_run", side_effect=run), \
+             patch.object(module, "threading", types.SimpleNamespace(Thread=launch)):
+            obj.init_plugin({"cookie": "test=value", "onlyonce": True, "auto_reclaim": True})
+            assert finished.wait(2), "one-off worker did not start"
+    finally:
+        context.reset(token)
+    assert observed == ["instance-debug"]
+    assert obj.config["auto_reclaim"] is True and obj.config["onlyonce"] is False
+
+
 def test_cookie_source_and_grouped_form():
     obj, _ = plugin([])
     form, defaults = obj.get_form()
@@ -1440,6 +1469,90 @@ def test_parse_reclaim_form_preserves_hidden_fields_and_selects_only_temporary()
     assert module.parse_invite_reclaim_form(html) == {
         "action": "?action=exchange", "method": "post",
         "data": {"option": "15", "csrf": "test-token", "invite_type": "temporary", "submit": "回收"}}
+
+
+@pytest.mark.parametrize("form_id", ["", ' id="reclaim"'])
+@pytest.mark.parametrize("button", [
+    '<input type="submit" name="submit" value="回收">',
+    '<button name="submit" value="回收"><span>回收</span></button>',
+])
+def test_parse_reclaim_form_accepts_nested_controls_and_submit_buttons(form_id, button):
+    html = (f'<form{form_id} action="?action=exchange" method="post">'
+            '<input type="hidden" name="option" value="15">'
+            '<input type="hidden" name="csrf" value="test-token">'
+            '<select name="invite_type"><option value="permanent">永久邀请（可用 99 个）</option>'
+            '<option value="temporary">临时邀请（可用 2 个）</option></select>'
+            f'{button}</form>')
+    assert module.parse_invites(html) == 2
+    assert module.parse_invite_reclaim_form(html) == {
+        "action": "?action=exchange", "method": "post",
+        "data": {"option": "15", "csrf": "test-token", "invite_type": "temporary", "submit": "回收"}}
+
+
+@pytest.mark.parametrize("change", [
+    lambda html: html.replace('<input type="submit"', '<input formaction="/other.php" type="submit"'),
+    lambda html: html.replace('<input type="submit"', '<input formmethod="get" type="submit"'),
+    lambda html: html.replace('<input type="submit"', '<input formenctype="text/plain" type="submit"'),
+    lambda html: html.replace('<select ', '<select form="unrelated" '),
+    lambda html: html.replace('<select ', '<fieldset disabled><select ').replace('</select>', '</select></fieldset>'),
+    lambda html: html.replace('<select ', '<template><select ').replace('</select>', '</select></template>'),
+    lambda html: html.replace('<form ', '<form id="duplicate" ') + '<form id="duplicate"></form>',
+    lambda html: html.replace('</form>', '<form></form></form>'),
+])
+def test_nested_reclaim_form_rejects_overrides_disabled_or_ambiguous_controls(change):
+    html = ('<form action="?action=exchange" method="post">'
+            '<input type="hidden" name="option" value="15">'
+            '<select name="invite_type"><option value="temporary">临时邀请（可用 1 个）</option></select>'
+            '<input type="submit" name="submit" value="回收"></form>')
+    with pytest.raises(ValueError, match="回收表单"):
+        module.parse_invite_reclaim_form(change(html))
+
+
+@pytest.mark.parametrize("count", [1, 10])
+def test_continuous_draw_checks_real_inventory_with_unrecognized_prize_label(count, caplog):
+    obj, session = _invite_plugin(continuous=True, mode="single" if count == 1 else "bulk", notify_interval=count)
+    inventory = [0]
+    events = []
+
+    def get(url, **kwargs):
+        assert url == obj.BASE + "/mybonus.php"
+        events.append(("inventory", inventory[0]))
+        html = (f'<form action="?action=exchange" method="post">'
+                '<input type="hidden" name="option" value="15">'
+                '<select name="invite_type">'
+                f'<option value="temporary">临时邀请（可用 {inventory[0]} 个）</option></select>'
+                '<input type="submit" name="submit" value="回收"></form>')
+        return _invite_response(text=html)
+
+    def post(url, **kwargs):
+        if url == obj.BASE + "/mybonus.php?action=exchange":
+            assert kwargs["data"] == {"option": "15", "invite_type": "temporary", "submit": "回收"}
+            assert kwargs["allow_redirects"] is False
+            assert obj.get_data("pending") is None
+            events.append(("reclaim", inventory[0]))
+            inventory[0] -= 1
+            return _invite_response(text="")
+        path = "/plugin/lucky-draw" if count == 1 else "/plugin/lucky-draw-bulk"
+        assert url == obj.BASE + path
+        events.append(("draw", inventory[0]))
+        inventory[0] += 1
+        prize = "限时邀请 ×1" if count == 1 else "1次 限时邀请 ×1<br>9次 谢谢参与"
+        return Response(payload={"ret": 0, "data": {"prize_text": prize}})
+
+    obj._notify_result = MagicMock(side_effect=lambda title, lines, **kwargs:
+                                  obj._stop_requested.set() if "运行状态" in title else None)
+    session.get.side_effect = get
+    session.post.side_effect = post
+    with caplog.at_level(logging.INFO, logger="baozi-test"), \
+         patch.object(obj, "_read_page", return_value=(100, 2200.0)):
+        result = obj._run()
+    assert result["count"] == count and "停止" in result["message"]
+    assert events == [("inventory", 0), ("draw", 0), ("inventory", 1), ("reclaim", 1), ("inventory", 0)]
+    assert inventory[0] == 0 and obj.get_data("pending") is None
+    assert "邀请回收检查开始：触发=抽奖确认" in caplog.text
+    assert "当前临时邀请：1 个" in caplog.text and "已确认回收：本轮 1 个" in caplog.text
+    progress = next(call for call in obj._notify_result.call_args_list if "运行状态" in call.args[0])
+    assert any("已确认回收 1 个" in line for line in progress.args[1])
 
 
 @pytest.mark.parametrize("change", [
@@ -1889,7 +2002,7 @@ def test_run_notification_includes_completed_mail_cleanup(deleted):
     assert f"中奖站内信清理：已确认清理 {deleted} 封中奖通知" in obj.messages[0]["text"]
 
 
-def test_run_rechecks_invites_at_ten_draw_boundaries_without_polling_each_single():
+def test_run_rechecks_invites_after_every_confirmed_single_draw():
     obj, session = _invite_plugin(count=11, mode="single")
     session.post.side_effect = [
         Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}})
@@ -1905,7 +2018,7 @@ def test_run_rechecks_invites_at_ten_draw_boundaries_without_polling_each_single
          patch.object(obj, "_reclaim_invites", side_effect=reclaim):
         result = obj._run()
     assert result == {"success": True, "message": "已完成", "count": 11}
-    assert checkpoints == [0, 10]
+    assert checkpoints == list(range(12))
     assert session.post.call_count == 11
 
 
@@ -1927,7 +2040,7 @@ def test_run_reclaims_temporary_invite_immediately_before_next_draw():
          patch.object(obj, "_reclaim_invites", side_effect=reclaim):
         result = obj._run()
     assert result["success"] and result["count"] == 3
-    assert checkpoints == [0, 2]
+    assert checkpoints == [0, 1, 2, 3]
     assert session.post.call_count == 3
 
 
@@ -2027,7 +2140,7 @@ def test_run_reclaim_unconfirmed_result_disables_retry_for_round_and_preserves_d
          patch.object(obj, "_reclaim_invites", side_effect=reclaim):
         result = obj._run()
     assert result["success"] and result["count"] == target_count
-    assert calls == ([0] if failure_phase == "initial" else [0, 10])
+    assert calls == ([0] if failure_phase == "initial" else list(range(11)))
     assert session.post.call_count == target_count and obj.get_data("pending") is None
     history = obj.get_data("history")
     assert len(history) == target_count and sum(row["cost"] for row in history) == target_count * 100
@@ -2122,7 +2235,7 @@ def test_run_repeated_read_failures_observe_cooldown_and_eventually_recover(capl
          patch.object(obj, "_read_page", return_value=(100, 2200.0)):
         result = obj._run()
     assert result["success"] and result["count"] == 5
-    assert reads == [0, 60, 120]
+    assert reads == [0, 60, 120, 150]
     assert caplog.text.count("60 秒后重新检查") == 2
     assert caplog.text.count("库存检查已恢复") == 1
     assert "无需回收" in caplog.text
