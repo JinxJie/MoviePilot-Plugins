@@ -49,6 +49,20 @@
       "v3.0.0": "新增 V3 原生实现，兼容字典或对象型系统代理；保留普通签、运气签与默认关闭的签到后最大抽奖，修复签到签名格式并增加付费请求保护。"
     }
   },
+  "BaoziLottery": {
+    "name": "包子 幸运大转盘（V3）",
+    "description": "包子 幸运大转盘单抽与官方十连抽；支持定时、手动运行、魔力护栏、奖品统计及结果通知。抽奖消耗站点魔力。",
+    "labels": "包子,抽奖,自动化,魔力",
+    "version": "3.0.0",
+    "icon": "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/baozilottery.png",
+    "author": "JinxJie",
+    "level": 2,
+    "release": false,
+    "system_version": ">=3.0.0",
+    "history": {
+      "v3.0.0": "首个 V3 原生版本：包子站单抽与官方十连抽、手动与定时运行、魔力余额和消耗预检、结果待核对保护、奖品统计及通知；可选清理标题精确匹配的中奖站内信（默认关闭，待站点实测）。"
+    }
+  },
   "HDHavenSign": {
     "name": "栖影自动签到（V3）",
     "description": "栖影 HDHaven 每日签到；首页只读展示账户信息和本地签到记录，提供分行结果通知；先核对站点今日签到状态，明确未签到才提交，支持系统代理和可选 Browserless 备用模式。",

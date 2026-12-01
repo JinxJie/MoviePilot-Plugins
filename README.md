@@ -12,6 +12,7 @@ JinxJie 的 [MoviePilot](https://github.com/jxxghp/MoviePilot) 第三方插件�
 | NodeSeek 自动签到（V3） | [`plugins.v3/nodeseek`](plugins.v3/nodeseek) | 3.0.1 | 每日签到、鸡腿收益统计、签到记录与消息通知 |
 | 癫影自动签到（V3） | [`plugins.v3/dian115sign`](plugins.v3/dian115sign) | 3.0.2 | 普通签与运气签、转盘待核对后继续剩余计划、结束查询积分与次数 |
 | 癫影娱乐（V3） | [`plugins.v3/dian115wheel`](plugins.v3/dian115wheel) | 3.1.2 | 转盘、大富翁独立游玩，过程日志、积分护栏及结果记录 |
+| 包子 幸运大转盘（V3） | [`plugins.v3/baozilottery`](plugins.v3/baozilottery) | 3.0.0 | 单抽与官方十连抽、魔力护栏、奖品统计及结果通知 |
 | 栖影自动签到（V3） | [`plugins.v3/hdhavensign`](plugins.v3/hdhavensign) | 3.0.5 | 调度失败如实上报；配置重载/提交边界互斥；记录绑定账号并跨日保留待核对 |
 | PT论坛签到（V3） | [`plugins.v3/forumsignin`](plugins.v3/forumsignin) | 3.0.0 | 药丸、蜂巢、蓝影三论坛统一签到，独立 Cron、分论坛数据展示与失败重试 |
 
@@ -198,7 +199,40 @@ NodeSeek 论坛每日自动签到，使用 curl_cffi 模拟 Chrome 浏览器指�
 </details>
 
 <details>
-<summary>5. 🌙 栖影自动签到（HDHavenSign · V3）</summary>
+<summary>5. 🎰 包子 幸运大转盘（BaoziLottery · V3）</summary>
+
+**v3.0.0 · 站点抽奖 · 包子（p.t-baozi.cc）**
+
+**功能：**
+移植包子站油猴脚本的单抽与官方十连抽，支持保存后运行一次或按 Cron 定时运行，并新增憨憨自动抽奖风格的持续抽、手动停止、大奖止损和分段状态通知；结束时发送余额、盈亏、奖品明细汇总。记录本地奖品、魔力消耗与收益。
+
+**标签：**
+包子、抽奖、定时任务、魔力统计
+
+**特点：**
+- 默认关闭定时运行；单次预检实时余额与成本，支持自定义次数、最低保留魔力和按余额计算最大次数。
+- 智能模式优先十连，剩余目标不足十次时单抽；可选仅单抽或优先十连。
+- 未知消费结果保留待核对标记，下轮拒绝继续抽奖；不会重试已发出的请求。标记目前不能通过插件解除，需人工核对后处理。
+- 首页只读查询实时魔力（失败显示「获取失败」），并显示最近 200 笔已确认请求的统计和最近 20 条记录；不把本地数据当作站点实时账本。
+- 支持系统代理与自定义代理。
+- 可选清理收件箱中主题精确等于「幸运大转盘 中奖通知」的站内信，默认关闭；仅在本轮有已确认抽奖且无待核对结果时执行。沿用 NexusPHP 站内信请求格式，尚待包子站实际验证。
+
+**使用说明：**
+1. 在自己的浏览器登录包子站，复制完整 Cookie 到插件配置，勿将 Cookie 发到聊天或日志。
+2. 首次安装默认不启用定时任务；「保存后立即运行一次」同样会消耗魔力。建议先配置保留魔力和少量自定义次数。
+3. 若状态显示「结果待核对」，先到站点核查抽奖记录与魔力账目；不要反复开启任务。插件不会自行重发或自动清除此标记。
+4. 最大次数只按页面读取的魔力余额和单次消耗计算，**不代表站点每日剩余额度**。本站接口及 MoviePilot 宿主尚未经真实付费请求验收。
+
+**免责声明：**
+抽奖有魔力消耗与随机结果；站点接口或防护变化可能导致失败或账目不一致。请自行评估后启用。
+
+**更新说明：**
+- v3.0.0：首个 V3 原生版本：包子站单抽与官方十连抽、手动与定时运行、魔力余额和消耗预检、结果待核对保护、奖品统计及通知；可选清理标题精确匹配的中奖站内信（默认关闭，待站点实测）。
+
+</details>
+
+<details>
+<summary>6. 🌙 栖影自动签到（HDHavenSign · V3）</summary>
 
 **v3.0.5 · 签到自动化 · 栖影（hdhaven.com）**
 
@@ -238,7 +272,7 @@ NodeSeek 论坛每日自动签到，使用 curl_cffi 模拟 Chrome 浏览器指�
 </details>
 
 <details>
-<summary>6. 🧾 PT论坛签到（ForumSignin · V3）</summary>
+<summary>7. 🧾 PT论坛签到（ForumSignin · V3）</summary>
 
 **v3.0.0 · 签到自动化 · 药丸（invites.fun）/ 蜂巢（fengchao.chat）/ 蓝影（hdblue.cc）**
 
@@ -292,6 +326,7 @@ MoviePilot-Plugins/
 ├── plugins.v3/                 # MoviePilot V3 原生插件
 │   ├── dian115sign/            # 癫影自动签到（V3）
 │   ├── dian115wheel/           # 癫影娱乐（V3）
+│   ├── baozilottery/           # 包子 幸运大转盘（V3）
 │   ├── forumsignin/            # PT论坛签到（V3）
 │   ├── hdhavensign/            # 栖影自动签到（V3）
 │   └── nodeseek/               # NodeSeek 自动签到（V3）
