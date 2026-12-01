@@ -3,21 +3,20 @@ import importlib.util
 import json
 import logging
 import sys
+import threading
 import types
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs
+
+import pytest
 
 
 def _stub(name):
     module = types.ModuleType(name)
     sys.modules[name] = module
     return module
-
-
-for name in ("app", "app.plugins", "app.sdk", "app.sdk.config", "app.sdk.logging",
-             "app.schemas", "app.schemas.types", "apscheduler", "apscheduler.triggers",
-             "apscheduler.triggers.cron"):
-    _stub(name)
 
 
 class Base:
@@ -44,15 +43,20 @@ class Base:
         self.messages.append(kwargs)
 
 
-sys.modules["app.plugins"]._PluginBase = Base
-sys.modules["app.sdk.config"].settings = types.SimpleNamespace(PROXY={"https": "http://proxy.invalid"})
-sys.modules["app.sdk.logging"].logger = logging.getLogger("baozi-test")
-sys.modules["app.schemas.types"].NotificationType = types.SimpleNamespace(Plugin="plugin")
-sys.modules["apscheduler.triggers.cron"].CronTrigger = types.SimpleNamespace(from_crontab=lambda value: value)
-source = Path(__file__).resolve().parents[3] / "plugins.v3/baozilottery/__init__.py"
-spec = importlib.util.spec_from_file_location("baozilottery", source)
-module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
+with patch.dict(sys.modules):
+    for name in ("app", "app.plugins", "app.sdk", "app.sdk.config", "app.sdk.logging",
+                 "app.schemas", "app.schemas.types", "apscheduler", "apscheduler.triggers",
+                 "apscheduler.triggers.cron"):
+        _stub(name)
+    sys.modules["app.plugins"]._PluginBase = Base
+    sys.modules["app.sdk.config"].settings = types.SimpleNamespace(PROXY={"https": "http://proxy.invalid"})
+    sys.modules["app.sdk.logging"].logger = logging.getLogger("baozi-test")
+    sys.modules["app.schemas.types"].NotificationType = types.SimpleNamespace(Plugin="plugin")
+    sys.modules["apscheduler.triggers.cron"].CronTrigger = types.SimpleNamespace(from_crontab=lambda value: value)
+    source = Path(__file__).resolve().parents[3] / "plugins.v3/baozilottery/__init__.py"
+    spec = importlib.util.spec_from_file_location("baozilottery", source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
 
 PAGE = '<div class="lucky-hero__balance"><strong>2,200</strong></div><div class="draw-tip">每次抽奖需要魔力：100</div>'
 
@@ -96,6 +100,172 @@ def plugin(responses, **config):
     return obj, session
 
 
+def test_import_restores_host_modules():
+    from app.sdk.logging import logger as host_logger
+
+    assert hasattr(sys.modules["app"], "__path__")
+    assert host_logger is not module.logger
+    assert module._PluginBase is Base
+
+
+@pytest.mark.parametrize("stage", ["pending", "retry_read"])
+@pytest.mark.parametrize("action", ["stop", "reload", "stop_service"])
+def test_stop_or_reload_at_submission_boundary_prevents_paid_request(stage, action):
+    refusal = Response(payload={"ret": 1, "msg": "重复"})
+    success = Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}})
+    obj, session = plugin([refusal, success] if stage == "retry_read" else [success],
+                          count=1, mode="single")
+    controls = []
+
+    def control():
+        if action == "stop":
+            controls.append(obj._stop_run())
+        elif action == "reload":
+            obj.init_plugin({"cookie": "test=value", "reserve": 2200, "count": 1, "mode": "single"})
+            controls.append(obj._reserve)
+        else:
+            obj.stop_service()
+            controls.append(True)
+
+    original_write = obj._write
+    reads = 0
+
+    def write(key, value):
+        original_write(key, value)
+        if stage == "pending" and key == "pending" and value is not None:
+            control()
+
+    def read_page(_):
+        nonlocal reads
+        reads += 1
+        if stage == "retry_read" and reads == 4:
+            control()
+        return 100, 2200.0
+
+    obj._write = write
+    obj._read_page = read_page
+    result = obj._run()
+    assert controls and not result["success"] and result["count"] == 0
+    assert len(session.posts) == (1 if stage == "retry_read" else 0)
+    assert obj.get_data("pending") is None and not obj.get_data("history")
+
+
+@pytest.mark.parametrize("action", ["stop", "reload", "stop_service"])
+def test_control_waits_for_inflight_paid_submission(action):
+    success = Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}})
+    obj, session = plugin([success])
+    entered = threading.Event()
+    release = threading.Event()
+    requested = threading.Event()
+    finished = threading.Event()
+    original_post = session.post
+    generation = obj._run_generation
+
+    def post(*args, **kwargs):
+        entered.set()
+        if not release.wait(5):
+            raise RuntimeError("test submission was not released")
+        return original_post(*args, **kwargs)
+
+    def control():
+        requested.set()
+        try:
+            if action == "stop":
+                obj._stop_run()
+            elif action == "reload":
+                obj.init_plugin({"cookie": "test=value", "reserve": 2200})
+            else:
+                obj.stop_service()
+        finally:
+            finished.set()
+
+    session.post = post
+    obj._lock.acquire()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        submitter = pool.submit(obj._paid_with_duplicate_retry,
+                                session, False, 100, 2200.0, 0, generation)
+        controller = None
+        try:
+            assert entered.wait(5)
+            controller = pool.submit(control)
+            assert requested.wait(5)
+            assert not finished.wait(0.05)
+        finally:
+            release.set()
+            try:
+                submitter.result(timeout=5)
+                if controller is not None:
+                    controller.result(timeout=5)
+            finally:
+                obj._lock.release()
+    assert len(session.posts) == 1
+    assert finished.is_set() and obj._stop_requested.is_set()
+    result, _ = obj._paid_with_duplicate_retry(session, False, 100, 2200.0, 0, generation)
+    assert result[0] is None and len(session.posts) == 1
+
+
+def test_scheduled_result_matches_host_contract_and_keeps_api_dictionary():
+    from app.scheduler.execution import SchedulerExecutionOwner
+
+    obj, session = plugin([Response(payload={"ret": 1, "msg": "魔力不足"})], enabled=True)
+    service = obj.get_service()[0]
+    result = service["func"]()
+    assert result == (False, "魔力不足")
+    assert SchedulerExecutionOwner._get_result_error(result) == "魔力不足"
+    assert len(session.posts) == 1
+    success = Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}})
+    obj, _ = plugin([success], enabled=True)
+    result = obj.get_service()[0]["func"]()
+    assert result == (True, "已完成")
+    assert SchedulerExecutionOwner._get_result_error(result) is None
+    obj, _ = plugin([success])
+    assert obj.get_api()[0]["endpoint"]() == {"success": True, "message": "已完成", "count": 1}
+
+
+def test_history_save_failure_keeps_confirmed_cost_and_prizes():
+    obj, session = plugin([Response(payload={"ret": 0, "data": {"prize_text": "魔力 5"}})],
+                          count=2, mode="single", clean_mail=True)
+    original_write = obj._write
+
+    def fail_history(key, value):
+        if key == "history":
+            raise RuntimeError("storage unavailable")
+        original_write(key, value)
+
+    obj._write = fail_history
+    with patch.object(obj, "_clean_messages") as clean:
+        result = obj._run()
+    assert not result["success"] and result["count"] == 1
+    assert "站点已确认" in result["message"] and "保存失败" in result["message"]
+    assert len(session.posts) == 1 and obj.get_data("pending")
+    assert not obj.get_data("history") and not clean.called
+    assert "本轮消耗：100 魔力" in obj.messages[-1]["text"]
+    assert "本轮盈亏：-95 魔力" in obj.messages[-1]["text"]
+    assert "魔力 5 ×1" in obj.messages[-1]["text"]
+
+
+@pytest.mark.parametrize("system, custom, expected", [
+    (False, "", {}),
+    (False, "http://custom.invalid", {"http": "http://custom.invalid", "https": "http://custom.invalid"}),
+    (True, "", {"http": "http://proxy.invalid", "https": "http://proxy.invalid"}),
+])
+def test_session_disables_environment_proxy_and_preserves_selected_proxy(system, custom, expected):
+    calls = []
+
+    class FakeCurl:
+        @staticmethod
+        def Session(**kwargs):
+            calls.append(kwargs)
+            return types.SimpleNamespace(headers={}, proxies={})
+
+    obj = module.BaoziLottery()
+    obj.init_plugin({"cookie": "test=value", "use_system_proxy": system, "proxy": custom})
+    with patch.object(module, "curl_requests", FakeCurl):
+        session = obj._session()
+    assert calls == [{"impersonate": "chrome110", "trust_env": False}]
+    assert session.proxies == expected
+
+
 def test_mail_cleanup_exact_subject_and_verification():
     def page(ids):
         return '<form action="moveordel"><table>' + ''.join(
@@ -132,7 +302,8 @@ def test_mail_cleanup_exact_subject_and_verification():
     session = MailSession([inbox, page([('18', '幸运大转盘 系统通知')]),
                            page([('18', '幸运大转盘 系统通知')])])
     assert obj._clean_messages(session) == 1
-    assert session.posts[0][1]['data'] == {'action': 'moveordel', 'messages[]': ['17'], 'delete': '删除'}
+    assert parse_qs(session.posts[0][1]['data']) == {
+        'action': ['moveordel'], 'messages[]': ['17'], 'delete': ['删除']}
     assert len(session.posts) == 1
     empty = MailSession([page([('17', '幸运大转盘 中奖通知')]), page([]), page([])])
     assert obj._clean_messages(empty) == 1
@@ -147,6 +318,106 @@ def test_mail_cleanup_exact_subject_and_verification():
         else:
             assert False, 'mail cleanup must fail closed'
         assert len(attempt.posts) == (0 if status == 200 and pages[0] != inbox else 1)
+
+
+@pytest.mark.parametrize("ids", [["17"], ["17", "21"]])
+def test_mail_cleanup_encodes_ids_as_repeated_form_fields(ids):
+    from curl_cffi import CurlOpt
+    from curl_cffi.requests.utils import set_curl_options
+
+    inbox = '<form action="moveordel"><table>' + ''.join(
+        f'<tr><td><input name="messages[]" value="{mid}" type="checkbox"></td>'
+        f'<td><a href="messages.php?action=viewmessage&id={mid}">幸运大转盘 中奖通知</a></td></tr>'
+        for mid in ids) + '</table></form>'
+    empty = '<form action="moveordel"><table></table></form>'
+    obj, _ = plugin([])
+    session = types.SimpleNamespace(post=MagicMock(return_value=Response(status=302)))
+    url = obj.BASE + "/messages.php?action=viewmailbox&box=1&page=0"
+    with patch.object(obj, "_mail_page", side_effect=[(url, inbox), (url, empty), (url, empty)]):
+        assert obj._clean_messages(session) == len(ids)
+
+    session.post.assert_called_once()
+    args, kwargs = session.post.call_args
+    assert args == (obj.BASE + "/messages.php",)
+    assert kwargs["allow_redirects"] is False
+    assert kwargs["headers"]["Referer"] == url
+    curl = MagicMock()
+    set_curl_options(curl, "POST", args[0], data=kwargs["data"],
+                     params_list=[None, None], headers_list=[None, None],
+                     cookies_list=[None, None], proxies_list=[None, None], verify_list=[True, None])
+    bodies = [args[1] for args, _ in curl.setopt.call_args_list if args[0] == CurlOpt.POSTFIELDS]
+    assert len(bodies) == 1
+    assert parse_qs(bodies[0].decode()) == {
+        "action": ["moveordel"], "messages[]": ids, "delete": ["删除"]}
+
+
+@pytest.mark.parametrize("clean_mail", [True, False])
+@pytest.mark.parametrize("ending", ["complete", "stop", "reload", "stop_service", "prize", "refusal", "unknown"])
+def test_run_cleans_confirmed_mail_after_stopping(ending, clean_mail):
+    success = Response(payload={"ret": 0, "data": {"prize_text": "魔力 5"}})
+    responses = [success]
+    if ending == "refusal":
+        responses.append(Response(payload={"ret": 1, "msg": "魔力不足"}))
+    elif ending == "unknown":
+        responses.append(Response(payload=ValueError("unknown result")))
+    config = {"cookie": "test=value", "count": 1 if ending == "complete" else 2,
+              "mode": "single", "clean_mail": clean_mail,
+              "grand_stop": ending == "prize", "big_prize_keywords": "魔力"}
+    obj, session = plugin(responses, **config)
+    original_get, original_post = session.get, session.post
+    inbox = ('<form action="moveordel"><table>'
+             '<tr><td><input name="messages[]" value="17" type="checkbox"></td>'
+             '<td><a href="messages.php?action=viewmessage&id=17">幸运大转盘 中奖通知</a></td></tr>'
+             '<tr><td><input name="messages[]" value="18" type="checkbox"></td>'
+             '<td><a href="messages.php?action=viewmessage&id=18">其他邮件</a></td></tr>'
+             '</table></form>')
+    after = ('<form action="moveordel"><table>'
+             '<tr><td><input name="messages[]" value="18" type="checkbox"></td>'
+             '<td><a href="messages.php?action=viewmessage&id=18">其他邮件</a></td></tr>'
+             '</table></form>')
+    pages = iter([inbox, after, after])
+    mail_posts, mail_gets = [], []
+
+    def get(url, **kwargs):
+        if "/messages.php" in url:
+            mail_gets.append(url)
+            return Response(text=next(pages))
+        return original_get(url, **kwargs)
+
+    def post(url, **kwargs):
+        if url.endswith("/messages.php"):
+            assert obj._lock.locked()
+            assert obj.get_data("pending") is None
+            assert obj.get_data("history")[0]["count"] == 1
+            mail_posts.append((url, kwargs))
+            return Response(status=302)
+        return original_post(url, **kwargs)
+
+    def wait(seconds):
+        if session.posts:
+            if ending == "stop":
+                assert obj._stop_run()["success"]
+            elif ending == "reload":
+                obj.init_plugin({**config, "stop_current": True})
+            elif ending == "stop_service":
+                obj.stop_service()
+        return obj._stop_requested.is_set()
+
+    session.get, session.post = get, post
+    obj._stop_requested.wait = wait
+    result = obj._run()
+    assert result["count"] == 1
+    assert result["success"] is (ending == "complete")
+    assert len(session.posts) == (2 if ending in ("refusal", "unknown") else 1)
+    should_clean = clean_mail and ending != "unknown"
+    assert len(mail_posts) == int(should_clean)
+    assert bool(mail_gets) is should_clean
+    if should_clean:
+        assert parse_qs(mail_posts[0][1]["data"]) == {
+            "action": ["moveordel"], "messages[]": ["17"], "delete": ["删除"]}
+    assert bool(obj.get_data("pending")) is (ending == "unknown")
+    assert obj.messages[-1]["title"].endswith("抽奖结束")
+    assert not obj._lock.locked() and not obj._stop_requested.is_set()
 
 
 def test_page_and_prizes():
@@ -250,7 +521,7 @@ def test_diagnostic_logs_redact_untrusted_response():
     stream = io.StringIO()
     handler = logging.StreamHandler(stream)
     handler.setFormatter(logging.Formatter("%(message)s"))
-    log = sys.modules["app.sdk.logging"].logger
+    log = module.logger
     log.addHandler(handler)
     log.setLevel(logging.INFO)
     try:
@@ -320,9 +591,13 @@ def test_pending_clear_failure_stops_after_confirmed_request():
                           count=2, mode="single")
     obj.del_data = lambda key: None
     result = obj._run()
-    assert not result["success"] and result["count"] == 0
+    assert not result["success"] and result["count"] == 1
+    assert "站点已确认" in result["message"] and "保存失败" in result["message"]
     assert len(session.posts) == 1 and obj.get_data("pending")
     assert len(obj.get_data("history")) == 1
+    assert "完成次数：1" in obj.messages[-1]["text"]
+    assert "本轮消耗：100 魔力" in obj.messages[-1]["text"]
+    assert "谢谢参与 ×1" in obj.messages[-1]["text"]
 
 
 def test_archive_failure_does_not_issue_paid_request():
@@ -431,6 +706,115 @@ def test_bad_success_keeps_pending():
     obj, session = plugin([Response(payload={"ret": 0, "data": {"prize_text": ""}})])
     assert not obj._run()["success"] and obj.get_data("pending")
     assert len(session.posts) == 1
+
+
+@pytest.mark.parametrize("first_prize", ["魔力 200000", "谢谢参与"])
+def test_maximum_recalculates_target_from_latest_balance(first_prize, caplog):
+    obj, session = plugin([
+        Response(payload={"ret": 0, "data": {"prize_text": first_prize}}),
+        Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}}),
+        Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}}),
+    ], maximum=True, mode="single", reserve=1000000)
+    balances = iter([1100000, 1100000, 1200000, 1100000, 1000000, 1000000])
+    obj._read_page = lambda _: (100000, next(balances))
+    with caplog.at_level(logging.INFO, logger=module.logger.name):
+        result = obj._run()
+    assert result["count"] == 3 and len(session.posts) == 3
+    assert "魔力不足" in result["message"] and obj.get_data("pending") is None
+    assert len(obj.get_data("history")) == 3
+    requests = [record.getMessage() for record in caplog.records if "包子抽奖请求：" in record.getMessage()]
+    assert len(requests) == 3
+    assert "进度=0/1" in requests[0] and "进度=1/3" in requests[1] and "进度=2/3" in requests[2]
+    assert "当前余额：1,000,000 魔力" in obj.messages[-1]["text"]
+
+
+@pytest.mark.parametrize("mode", ["auto", "bulk"])
+def test_maximum_switches_to_bulk_after_balance_increases(mode):
+    obj, session = plugin([
+        Response(payload={"ret": 0, "data": {"prize_text": "魔力 1000"}}),
+        Response(payload={"ret": 0, "data": {"prize_text": "10次 谢谢参与"}}),
+    ], maximum=True, mode=mode, reserve=1000000)
+    balances = iter([1000100, 1000100, 1001000, 1000000, 1000000])
+    obj._read_page = lambda _: (100, next(balances))
+    result = obj._run()
+    assert result["count"] == 11 and "魔力不足" in result["message"]
+    assert [url.rsplit("/", 1)[-1] for url, _ in session.posts] == ["lucky-draw", "lucky-draw-bulk"]
+    assert [row["count"] for row in obj.get_data("history")] == [1, 10]
+    assert obj.get_data("pending") is None
+
+
+@pytest.mark.parametrize("mode", ["single", "auto", "bulk"])
+def test_maximum_shrinks_estimate_when_balance_decreases(mode, caplog):
+    success = Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}})
+    obj, session = plugin([success] * 3, maximum=True, mode=mode, reserve=1000000)
+    balances = iter([1001200, 1000300, 1000200, 1000100, 1000000, 1000000])
+    obj._read_page = lambda _: (100, next(balances))
+    with caplog.at_level(logging.INFO, logger=module.logger.name):
+        result = obj._run()
+    assert result["count"] == 3 and len(session.posts) == 3
+    assert "魔力不足" in result["message"] and obj.get_data("pending") is None
+    assert all(url.endswith("/lucky-draw") for url, _ in session.posts)
+    assert "进度=0/3" in caplog.text and "进度=2/3" in caplog.text
+
+
+@pytest.mark.parametrize("balance", [999999, 1000000, 1000099])
+def test_maximum_below_single_draw_budget_does_not_submit(balance):
+    obj, session = plugin([], maximum=True, reserve=1000000)
+    obj._read_page = lambda _: (100, balance)
+    result = obj._run()
+    assert not result["success"] and result["count"] == 0
+    assert "魔力不足" in result["message"] and not session.posts
+    assert obj.get_data("pending") is None
+
+
+@pytest.mark.parametrize("continuous", [False, True])
+def test_maximum_keeps_round_safety_cap_when_balance_is_replenished(continuous):
+    success = Response(payload={"ret": 0, "data": {"prize_text": "10次 魔力 100"}})
+    obj, session = plugin([success] * 500, maximum=True, continuous=continuous, reserve=1000000)
+    obj._read_page = lambda _: (100, 1001000)
+    result = obj._run()
+    assert result["count"] == 5000 and len(session.posts) == 500
+    assert result["message"] == "达到本轮安全上限 5000 次"
+    assert all(url.endswith("/lucky-draw-bulk") for url, _ in session.posts)
+    assert obj.get_data("pending") is None
+
+
+def test_maximum_manual_stop_after_initial_estimate():
+    success = Response(payload={"ret": 0, "data": {"prize_text": "魔力 100"}})
+    obj, session = plugin([success], maximum=True, mode="single", reserve=2100)
+    waits = []
+
+    def wait(seconds):
+        waits.append(seconds)
+        if len(waits) == 2:
+            obj._stop_requested.set()
+        return False
+
+    obj._stop_requested.wait = wait
+    result = obj._run()
+    assert result["count"] == 1 and len(session.posts) == 1
+    assert result["message"] == "用户手动停止抽奖"
+    assert obj.get_data("pending") is None
+
+
+def test_maximum_unknown_result_stops_after_reinvesting():
+    obj, session = plugin([
+        Response(payload={"ret": 0, "data": {"prize_text": "魔力 100"}}),
+        Response(payload=TimeoutError()),
+    ], maximum=True, mode="single", reserve=2100)
+    result = obj._run()
+    assert not result["success"] and result["count"] == 1
+    assert "待核对" in result["message"] and len(session.posts) == 2
+    assert obj.get_data("pending") and len(obj.get_data("history")) == 1
+
+
+def test_fixed_count_does_not_reinvest_prize():
+    obj, session = plugin([
+        Response(payload={"ret": 0, "data": {"prize_text": "魔力 100000"}}),
+    ], count=1, mode="single", reserve=2100)
+    result = obj._run()
+    assert result == {"success": True, "message": "已完成", "count": 1}
+    assert len(session.posts) == 1 and obj.get_data("pending") is None
 
 
 def test_continuous_reinvests_prize_and_stops_at_reserve():
@@ -554,3 +938,734 @@ def test_cookie_source_and_grouped_form():
         assert "站点管理" in str(exc)
     else:
         assert False, "missing site module must not fall back to manual cookie"
+
+
+# Temporary-invite regressions use mocked sessions, including mutating GETs.
+def _invite_response(count=2, *, text=None, status=200, path="/mybonus.php", location=""):
+    response = Response(text=f"<span>临时邀请：{count} 个</span>" if text is None else text, status=status)
+    response.url = module.BaoziLottery.BASE + path
+    response.headers = {"Location": location} if location else {}
+    return response
+
+
+def _invite_plugin(**config):
+    obj, _ = plugin([], **{"auto_reclaim": True, **config})
+    session = MagicMock(spec=["get", "post", "close"])
+    session.get.side_effect = AssertionError("unexpected mocked GET")
+    session.post.side_effect = AssertionError("unexpected paid request")
+    obj._session = MagicMock(return_value=session)
+    obj._stop_requested.wait = MagicMock(return_value=False)
+    return obj, session
+
+
+def _invite_nodes(value):
+    if isinstance(value, dict):
+        yield value
+        for child in value.values():
+            yield from _invite_nodes(child)
+    elif isinstance(value, (list, tuple)):
+        for child in value:
+            yield from _invite_nodes(child)
+
+
+def _invite_card(page):
+    cards = [node for node in _invite_nodes(page)
+             if any(isinstance(child, dict) and child.get("text") == "当前临时邀请（实时）"
+                    for child in node.get("content", []))]
+    assert len(cards) == 1
+    return cards[0]
+
+
+def _invite_site(initial, changes, **config):
+    obj, session = _invite_plugin(**config)
+    current = [initial]
+    changes = iter(changes)
+    events = []
+
+    def get(url, **kwargs):
+        assert kwargs.get("timeout")
+        assert kwargs["allow_redirects"] is False
+        if url == obj.BASE + "/mybonus.php":
+            events.append(("inventory", current[0]))
+            return _invite_response(current[0])
+        assert url == obj.BASE + "/mybonus.php?do=reclaim_invite&type=temporary"
+        events.append(("reclaim", current[0], module.time.monotonic()))
+        change = next(changes)
+        if isinstance(change, Exception):
+            raise change
+        if isinstance(change, Response):
+            return change
+        current[0] = change
+        return _invite_response(text="", path="/mybonus.php?do=reclaim_invite&type=temporary")
+
+    session.get.side_effect = get
+    return obj, session, events
+
+
+@pytest.mark.parametrize("html, expected", [
+    ("<span>临时邀请：0 个</span>", 0),
+    ("<span>临时邀请：2 个</span>", 2),
+    ("<span>拥有2个临时邀请</span>", 2),
+    ("<span>临时邀请：1,234 个</span>", 1234),
+    (('<tr><td>已有邀请数：2</td><td><a href="mybonus.php?do=reclaim_invite&amp;type=temporary">'
+      '回收1个邀请</a></td><td>价格：8000 魔力</td></tr>'), 2),
+    (('<span>永久邀请：99 个</span><span>临时邀请：2 个</span>'
+      '<a href="mybonus.php?do=reclaim_invite&amp;type=temporary">回收1个邀请</a>'
+      '<span>价格：8000 魔力</span>'), 2),
+    ("<span>临时邀请：2 个</span><span>拥有2个临时邀请</span>", 2),
+])
+def test_parse_invites_reads_only_explicit_temporary_inventory(html, expected):
+    count = module.parse_invites(html)
+    assert type(count) is int and count == expected and count >= 0
+
+
+@pytest.mark.parametrize("html", [
+    "", "<html>login</html>", "<span>永久邀请：2 个</span>",
+    ('<a href="mybonus.php?do=reclaim_invite&amp;type=temporary">回收1个邀请</a>'
+     '<span>价格：8000 魔力</span>'),
+    ('<tr><td>已有邀请数：2</td><td><a href="mybonus.php?do=reclaim_invite&amp;type=permanent">'
+     '回收1个邀请</a></td></tr>'),
+    "<span>临时邀请：-1 个</span>", "<span>临时邀请：2.5 个</span>",
+    "<span>临时邀请：2 个</span><span>临时邀请：3 个</span>",
+    ('<span>临时邀请：2 个</span><tr><td>已有邀请数：3</td>'
+     '<td><a href="mybonus.php?do=reclaim_invite&amp;type=temporary">回收1个邀请</a></td></tr>'),
+    "<script>临时邀请：2 个</script><style>临时邀请：3 个</style>",
+])
+def test_parse_invites_rejects_unknown_negative_fractional_or_conflicting_counts(html):
+    with pytest.raises(ValueError):
+        module.parse_invites(html)
+
+
+def test_auto_reclaim_defaults_off_and_has_one_saved_form_model():
+    obj, _ = plugin([])
+    assert obj._auto_reclaim is False
+    form, defaults = obj.get_form()
+    assert defaults["auto_reclaim"] is False
+    assert sum(node.get("props", {}).get("model") == "auto_reclaim"
+               for node in _invite_nodes(form)) == 1
+    assert obj.get_state() is False and obj.get_service() == []
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_auto_reclaim_configuration_survives_save_and_reload(enabled):
+    obj, _ = _invite_plugin()
+    obj.init_plugin({"cookie": "test=value", "auto_reclaim": enabled, "stop_current": True})
+    assert obj._auto_reclaim is enabled
+    assert obj.config["auto_reclaim"] is enabled
+    assert obj.config["stop_current"] is False
+    restored = module.BaoziLottery()
+    restored.init_plugin(dict(obj.config))
+    assert restored._auto_reclaim is enabled
+    assert restored._enabled is False
+
+
+@pytest.mark.parametrize("draw_enabled", [True, False])
+def test_auto_reclaim_schedule_is_minutely_and_independent_of_draw(draw_enabled):
+    obj, _ = _invite_plugin(enabled=draw_enabled, cron="15 10 * * *")
+    assert obj.get_state() is True
+    services = {service["id"]: service for service in obj.get_service()}
+    assert "BaoziInviteReclaim" in services
+    reclaim = services["BaoziInviteReclaim"]
+    assert reclaim["trigger"] == "* * * * *"
+    assert reclaim["func"] == obj._run_reclaim_scheduled and reclaim["kwargs"] == {}
+    assert ("BaoziLottery" in services) is draw_enabled
+    if draw_enabled:
+        assert services["BaoziLottery"]["trigger"] == "15 10 * * *"
+    assert obj._enabled is draw_enabled
+
+
+@pytest.mark.parametrize("bare_response", [True, False])
+def test_read_invites_is_readonly_bounded_and_does_not_follow_redirects(bare_response):
+    obj, session = _invite_plugin(auto_reclaim=False)
+    session.get.side_effect = None
+    session.get.return_value = Response(text="<span>临时邀请：2 个</span>") if bare_response else _invite_response()
+    assert obj._read_invites(session) == 2
+    session.get.assert_called_once()
+    args, kwargs = session.get.call_args
+    assert args == (obj.BASE + "/mybonus.php",)
+    assert kwargs.get("timeout") and kwargs["allow_redirects"] is False
+    session.post.assert_not_called()
+
+
+@pytest.mark.parametrize("response", [
+    _invite_response(text="<html>login</html>"),
+    _invite_response(text="<span>永久邀请：2 个</span>"),
+    _invite_response(text="<span>临时邀请：2 个</span><span>临时邀请：3 个</span>"),
+    _invite_response(status=500),
+    _invite_response(status=302, location="login.php"),
+    _invite_response(path="/login.php"),
+    TimeoutError("offline timeout"),
+])
+def test_read_invites_wraps_parse_login_http_and_network_failures(response):
+    obj, session = _invite_plugin()
+    session.get.side_effect = [response]
+    with pytest.raises(RuntimeError):
+        obj._read_invites(session)
+    session.get.assert_called_once()
+    session.post.assert_not_called()
+
+
+@pytest.mark.parametrize("auto_reclaim", [True, False])
+def test_page_shows_live_invites_with_switch_on_or_off_without_reclaim(auto_reclaim):
+    obj, session = _invite_plugin(auto_reclaim=auto_reclaim)
+    session.get.side_effect = [_invite_response(2)]
+    with patch.object(obj, "_read_page", return_value=(100, 2200.0)), \
+         patch.object(obj, "_reclaim_invites") as reclaim:
+        card = _invite_card(obj.get_page())
+    assert any(child.get("text") == "2" for child in card["content"])
+    reclaim.assert_not_called()
+    session.post.assert_not_called()
+    assert [call.args[0] for call in session.get.call_args_list] == [obj.BASE + "/mybonus.php"]
+    session.close.assert_called_once()
+
+
+def test_page_invite_failure_is_displayed_without_mutation_or_history_loss():
+    obj, session = _invite_plugin(auto_reclaim=False)
+    obj.save_data("history", [{"time": "confirmed", "count": 1, "cost": 100,
+                               "magic": 0, "prizes": [["谢谢参与", 1]]}])
+    before = dict(obj.data)
+    session.get.side_effect = [_invite_response(text="<html>login</html>")]
+    with patch.object(obj, "_read_page", return_value=(100, 2200.0)), \
+         patch.object(obj, "_reclaim_invites") as reclaim:
+        page = obj.get_page()
+    assert any(child.get("text") == "获取失败" for child in _invite_card(page)["content"])
+    assert "2,200" in str(page) and obj.data == before
+    reclaim.assert_not_called()
+    session.post.assert_not_called()
+    session.close.assert_called_once()
+
+
+def test_page_invites_still_load_when_balance_fails_and_skip_network_without_cookie():
+    obj, session = _invite_plugin(auto_reclaim=False)
+    session.get.side_effect = [_invite_response(2)]
+    with patch.object(obj, "_read_page", side_effect=RuntimeError("balance unavailable")):
+        assert any(child.get("text") == "2" for child in _invite_card(obj.get_page())["content"])
+    obj.init_plugin({"auto_reclaim": False})
+    obj._session.reset_mock()
+    page = obj.get_page()
+    obj._session.assert_not_called()
+    assert any(child.get("text") == "获取失败" for child in _invite_card(page)["content"])
+
+
+def test_reclaim_zero_inventory_sends_no_mutating_request_or_wait():
+    obj, session, events = _invite_site(0, [])
+    result = obj._reclaim_invites(session, obj._run_generation)
+    assert type(result) is int and result == 0
+    assert events == [("inventory", 0)]
+    obj._stop_requested.wait.assert_not_called()
+    session.post.assert_not_called()
+
+
+def test_reclaim_multiple_invites_refreshes_each_result_and_waits_at_least_three_seconds():
+    obj, session, events = _invite_site(3, [2, 1, 0], interval=3)
+    clock = [0.0]
+
+    def wait(seconds):
+        assert seconds >= 3
+        clock[0] += seconds
+        return False
+
+    obj._stop_requested.wait.side_effect = wait
+    with patch.object(module.time, "monotonic", side_effect=lambda: clock[0]), \
+         patch.object(module.time, "sleep", side_effect=AssertionError("use stop_event.wait")):
+        result = obj._reclaim_invites(session, obj._run_generation)
+    assert type(result) is int and result == 3
+    assert [event[:2] for event in events] == [
+        ("inventory", 3), ("reclaim", 3), ("inventory", 2),
+        ("reclaim", 2), ("inventory", 1), ("reclaim", 1), ("inventory", 0)]
+    sends = [event[2] for event in events if event[0] == "reclaim"]
+    assert all(sends[index] - sends[index - 1] >= 3 for index in range(1, len(sends)))
+    assert obj._stop_requested.wait.call_count == 2
+    session.post.assert_not_called()
+    assert obj.get_data("history") is None and obj.get_data("pending") is None
+
+
+@pytest.mark.parametrize("before, after", [(2, 2), (2, 3), (3, 1), (3, 0)])
+def test_reclaim_rejects_no_drop_increase_or_drop_larger_than_one(before, after):
+    obj, session, events = _invite_site(before, [after])
+    with pytest.raises(RuntimeError):
+        obj._reclaim_invites(session, obj._run_generation)
+    assert [event[0] for event in events] == ["inventory", "reclaim", "inventory"]
+    assert events[-1] == ("inventory", after)
+    session.post.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", [
+    TimeoutError("mutating GET response unknown"),
+    _invite_response(status=500),
+    _invite_response(status=302, location="login.php"),
+    _invite_response(status=200, path="/login.php"),
+])
+def test_reclaim_failed_or_login_mutation_is_never_retried(failure):
+    obj, session, events = _invite_site(2, [failure])
+    with pytest.raises(RuntimeError):
+        obj._reclaim_invites(session, obj._run_generation)
+    assert [event[0] for event in events] == ["inventory", "reclaim"]
+    session.post.assert_not_called()
+
+
+@pytest.mark.parametrize("phase", ["initial", "verification"])
+def test_reclaim_inventory_read_failure_stops_without_retry(phase):
+    obj, session = _invite_plugin()
+    session.get.side_effect = ([_invite_response(text="unrecognized inventory")] if phase == "initial" else [
+        _invite_response(2), _invite_response(text=""), TimeoutError("verification timeout")])
+    with pytest.raises(RuntimeError):
+        obj._reclaim_invites(session, obj._run_generation)
+    actions = [call for call in session.get.call_args_list if "do=reclaim_invite" in call.args[0]]
+    assert len(actions) == int(phase == "verification")
+    assert session.get.call_count == (1 if phase == "initial" else 3)
+    session.post.assert_not_called()
+
+
+def test_reclaim_stops_after_later_failure_without_retrying_confirmed_invite():
+    obj, session, events = _invite_site(3, [2, 2])
+    with pytest.raises(RuntimeError):
+        obj._reclaim_invites(session, obj._run_generation)
+    assert [event[:2] for event in events] == [
+        ("inventory", 3), ("reclaim", 3), ("inventory", 2), ("reclaim", 2), ("inventory", 2)]
+    session.post.assert_not_called()
+
+
+def test_reclaim_safety_cap_returns_only_confirmed_count():
+    obj, session, events = _invite_site(4, [3, 2, 1, 0])
+    assert obj.MAX_RECLAIM == 100
+    obj.MAX_RECLAIM = 2
+    result = obj._reclaim_invites(session, obj._run_generation)
+    assert type(result) is int and result == 2
+    assert len([event for event in events if event[0] == "reclaim"]) == 2
+    assert events[-1] == ("inventory", 2)
+    session.post.assert_not_called()
+
+
+def _invite_control(obj, action):
+    if action == "stop":
+        assert obj._stop_run()["success"]
+    elif action == "reload":
+        obj.init_plugin({"cookie": "test=value", "auto_reclaim": True})
+    elif action == "generation":
+        obj._run_generation += 1
+    elif action == "disable":
+        obj._auto_reclaim = False
+    else:
+        assert action == "stop_service"
+        obj.stop_service()
+
+
+@pytest.mark.parametrize("action", ["stop", "reload", "generation", "disable", "stop_service"])
+@pytest.mark.parametrize("boundary", ["before_read", "after_read", "wait"])
+def test_reclaim_control_boundaries_prevent_next_mutating_get(action, boundary):
+    obj, session, events = _invite_site(2, [1, 0])
+    generation = obj._run_generation
+    original_get = session.get.side_effect
+
+    def get(url, **kwargs):
+        response = original_get(url, **kwargs)
+        if boundary == "after_read" and events == [("inventory", 2)]:
+            _invite_control(obj, action)
+        return response
+
+    def wait(seconds):
+        assert seconds >= 3
+        _invite_control(obj, action)
+        return obj._stop_requested.is_set()
+
+    session.get.side_effect = get
+    obj._stop_requested.wait.side_effect = wait
+    obj._lock.acquire()
+    try:
+        if boundary == "before_read":
+            _invite_control(obj, action)
+        result = obj._reclaim_invites(session, generation)
+    finally:
+        obj._lock.release()
+    assert type(result) is int and result == int(boundary == "wait")
+    assert len([event for event in events if event[0] == "reclaim"]) == int(boundary == "wait")
+    if boundary == "before_read":
+        session.get.assert_not_called()
+    session.post.assert_not_called()
+
+
+@pytest.mark.parametrize("action", ["stop", "reload", "disable", "stop_service"])
+def test_reclaim_submission_lock_serializes_inflight_get_with_control(action):
+    obj, session, events = _invite_site(1, [0])
+    generation = obj._run_generation
+    entered, release, requested, finished = (threading.Event() for _ in range(4))
+    original_get = session.get.side_effect
+
+    def get(url, **kwargs):
+        if "do=reclaim_invite" in url:
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("test reclaim was not released")
+        return original_get(url, **kwargs)
+
+    def control():
+        requested.set()
+        try:
+            if action == "disable":
+                obj.init_plugin({"cookie": "test=value", "auto_reclaim": False})
+            else:
+                _invite_control(obj, action)
+        finally:
+            finished.set()
+
+    session.get.side_effect = get
+    obj._lock.acquire()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        submitter = pool.submit(obj._reclaim_invites, session, generation)
+        controller = None
+        try:
+            assert entered.wait(5)
+            controller = pool.submit(control)
+            assert requested.wait(5)
+            assert not finished.wait(0.05)
+        finally:
+            release.set()
+            try:
+                result = submitter.result(timeout=5)
+                if controller is not None:
+                    controller.result(timeout=5)
+            finally:
+                obj._lock.release()
+    assert result == 1 and finished.is_set()
+    assert len([event for event in events if event[0] == "reclaim"]) == 1
+    assert obj._reclaim_invites(session, generation) == 0
+    assert len([event for event in events if event[0] == "reclaim"]) == 1
+
+
+@pytest.mark.parametrize("stopped", [True, False])
+def test_reclaim_scheduler_disabled_or_stopped_creates_no_session(stopped):
+    obj, session = _invite_plugin(auto_reclaim=stopped)
+    if stopped:
+        obj._stop_requested.set()
+    result = obj._run_reclaim_scheduled()
+    assert isinstance(result, tuple) and len(result) == 2
+    assert result[0] is False and isinstance(result[1], str) and result[1]
+    obj._session.assert_not_called()
+    session.get.assert_not_called()
+    session.post.assert_not_called()
+    assert not obj._lock.locked()
+
+
+def test_reclaim_scheduler_runs_without_draw_and_returns_host_tuple():
+    obj, session, events = _invite_site(1, [0], enabled=False)
+    with patch.object(obj, "_run") as draw, patch.object(obj, "_read_page") as balance:
+        result = obj._run_reclaim_scheduled()
+    assert isinstance(result, tuple) and len(result) == 2 and result[0] is True
+    assert isinstance(result[1], str) and "1" in result[1]
+    assert events[-1] == ("inventory", 0)
+    draw.assert_not_called()
+    balance.assert_not_called()
+    session.post.assert_not_called()
+    session.close.assert_called_once()
+    assert not obj._lock.locked() and not obj._stop_requested.is_set()
+
+
+def test_reclaim_scheduler_failure_releases_session_and_shared_lock():
+    obj, session, _ = _invite_site(2, [2])
+    result = obj._run_reclaim_scheduled()
+    assert isinstance(result, tuple) and result[0] is False and isinstance(result[1], str) and result[1]
+    session.close.assert_called_once()
+    assert not obj._lock.locked() and not obj._stop_requested.is_set()
+    session.post.assert_not_called()
+
+
+def test_reclaim_scheduler_skips_when_shared_draw_lock_is_busy():
+    obj, session = _invite_plugin()
+    obj._lock.acquire()
+    try:
+        result = obj._run_reclaim_scheduled()
+        assert isinstance(result, tuple) and result[0] is False and result[1]
+        assert obj._lock.locked()
+        obj._session.assert_not_called()
+        session.get.assert_not_called()
+        session.post.assert_not_called()
+    finally:
+        obj._lock.release()
+
+
+def test_running_reclaim_holds_shared_lock_and_skips_concurrent_draw_or_reclaim():
+    obj, session = _invite_plugin()
+    nested = []
+
+    def reclaim(current_session, generation):
+        assert current_session is session and generation == obj._run_generation
+        assert obj._lock.locked()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            draw = pool.submit(obj._run)
+            again = pool.submit(obj._run_reclaim_scheduled)
+            nested.extend([draw.result(timeout=5), again.result(timeout=5)])
+        return 0
+
+    with patch.object(obj, "_reclaim_invites", side_effect=reclaim) as run:
+        result = obj._run_reclaim_scheduled()
+    assert result[0] is True and nested[0]["success"] is False and nested[1][0] is False
+    run.assert_called_once()
+    obj._session.assert_called_once()
+    session.get.assert_not_called()
+    session.post.assert_not_called()
+    session.close.assert_called_once()
+    assert not obj._lock.locked()
+
+
+def test_disabled_auto_reclaim_does_not_run_during_confirmed_draw():
+    obj, session = _invite_plugin(auto_reclaim=False)
+    session.post.side_effect = [Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}})]
+    with patch.object(obj, "_read_page", return_value=(100, 2200.0)), \
+         patch.object(obj, "_reclaim_invites") as reclaim:
+        result = obj._run()
+    assert result["success"] and result["count"] == 1
+    reclaim.assert_not_called()
+    assert session.post.call_count == 1
+    session.get.assert_not_called()
+
+
+def test_run_reclaims_before_balance_and_after_each_confirmed_ledger():
+    obj, session = _invite_plugin(count=2, mode="single")
+    session.post.side_effect = [Response(payload={"ret": 0, "data": {"prize_text": "临时邀请"}})] * 2
+    events = []
+
+    def balance(_):
+        events.append("balance")
+        return 100, 2200.0
+
+    def reclaim(current_session, generation):
+        assert current_session is session and generation == obj._run_generation
+        assert obj._lock.locked() and obj.get_data("pending") is None
+        confirmed = sum(row["count"] for row in obj.get_data("history") or [])
+        assert session.post.call_count == confirmed
+        events.append(("reclaim", confirmed))
+        return int(confirmed > 0)
+
+    with patch.object(obj, "_read_page", side_effect=balance), \
+         patch.object(obj, "_reclaim_invites", side_effect=reclaim):
+        result = obj._run()
+    assert result["success"] and result["count"] == 2
+    assert events[:2] == [("reclaim", 0), "balance"]
+    assert [event for event in events if isinstance(event, tuple)] == [
+        ("reclaim", 0), ("reclaim", 1), ("reclaim", 2)]
+    assert sum(row["cost"] for row in obj.get_data("history")) == 200
+    assert obj.get_data("pending") is None
+    assert session.post.call_count == 2
+
+
+def test_run_reclaims_confirmed_invite_prize_before_grand_prize_stop():
+    obj, session = _invite_plugin(count=2, mode="single", grand_stop=True, big_prize_keywords="临时邀请")
+    session.post.side_effect = [Response(payload={"ret": 0, "data": {"prize_text": "临时邀请"}})]
+    confirmed_at_reclaim = []
+
+    def reclaim(current_session, generation):
+        assert current_session is session and generation == obj._run_generation
+        assert obj.get_data("pending") is None
+        history = obj.get_data("history") or []
+        confirmed_at_reclaim.append(sum(row["count"] for row in history))
+        if history:
+            assert history[0]["prizes"] == [["临时邀请", 1]]
+            assert not any("命中大奖" in message["title"] for message in obj.messages)
+        return int(bool(history))
+
+    with patch.object(obj, "_read_page", return_value=(100, 2200.0)), \
+         patch.object(obj, "_reclaim_invites", side_effect=reclaim):
+        result = obj._run()
+    assert result["count"] == 1 and "大奖" in result["message"]
+    assert confirmed_at_reclaim == [0, 1]
+    assert session.post.call_count == 1 and obj.get_data("pending") is None
+    assert obj.get_data("history")[0]["cost"] == 100
+
+
+@pytest.mark.parametrize("failure_phase", ["initial", "after_confirmed_draw"])
+def test_run_reclaim_failure_disables_retry_for_round_and_preserves_draw_ledger(failure_phase):
+    obj, session = _invite_plugin(count=2, mode="single")
+    session.post.side_effect = [Response(payload={"ret": 0, "data": {"prize_text": "魔力 5"}})] * 2
+    calls = []
+
+    def reclaim(current_session, generation):
+        assert current_session is session and generation == obj._run_generation
+        assert obj.get_data("pending") is None
+        calls.append(sum(row["count"] for row in obj.get_data("history") or []))
+        if failure_phase == "initial" or calls[-1] == 1:
+            raise RuntimeError("offline reclaim failed")
+        return 0
+
+    with patch.object(obj, "_read_page", return_value=(100, 2200.0)), \
+         patch.object(obj, "_reclaim_invites", side_effect=reclaim):
+        result = obj._run()
+    assert result["success"] and result["count"] == 2
+    assert calls == ([0] if failure_phase == "initial" else [0, 1])
+    assert session.post.call_count == 2 and obj.get_data("pending") is None
+    history = obj.get_data("history")
+    assert len(history) == 2 and sum(row["cost"] for row in history) == 200
+    assert sum(row["magic"] for row in history) == 10
+    assert "本轮消耗：200 魔力" in obj.messages[-1]["text"]
+    assert "本轮盈亏：-190 魔力" in obj.messages[-1]["text"]
+
+
+@pytest.mark.parametrize("failure_key", ["history", "pending"])
+def test_run_does_not_reclaim_after_uncommitted_draw_ledger(failure_key):
+    obj, session = _invite_plugin(count=2, mode="single")
+    session.post.side_effect = [Response(payload={"ret": 0, "data": {"prize_text": "临时邀请"}})]
+    original_write = obj._write
+
+    def write(key, value):
+        if key == failure_key and (key == "history" or value is None):
+            raise RuntimeError("offline storage failure")
+        original_write(key, value)
+
+    obj._write = write
+    with patch.object(obj, "_read_page", return_value=(100, 2200.0)), \
+         patch.object(obj, "_reclaim_invites", return_value=0) as reclaim:
+        result = obj._run()
+    assert not result["success"] and result["count"] == 1
+    assert "保存失败" in result["message"] and obj.get_data("pending")
+    reclaim.assert_called_once()
+    assert session.post.call_count == 1
+
+
+def _page_section(page, title):
+    return next(node for node in _invite_nodes(page)
+                if node.get("component") == "VCard"
+                and any(child.get("component") == "VCardTitle" and child.get("text") == title
+                        for child in node.get("content", [])))
+
+
+def _page_table_rows(card):
+    table = next(node for node in _invite_nodes(card) if node.get("component") == "VTable")
+    return [[cell.get("text") for cell in row["content"]]
+            for row in table["content"][1]["content"]]
+
+
+def test_page_empty_state_is_serializable_and_makes_no_site_request():
+    obj, session = _invite_plugin()
+    obj.init_plugin({})
+    before = dict(obj.data)
+    page = obj.get_page()
+    assert obj.data == before
+    obj._session.assert_not_called()
+    session.get.assert_not_called()
+    session.post.assert_not_called()
+    titles = [node["text"] for node in _invite_nodes(page) if node.get("component") == "VCardTitle"]
+    assert titles == ["🎰 我的抽奖信息", "🏆 奖品总览", "🎯 今日抽奖命中明细",
+                      "🎯 历史抽奖命中明细", "📋 运行记录（最近 20 条）"]
+    assert "最近最多 200 轮" in json.dumps(page, ensure_ascii=False)
+    assert "状态：就绪" in str(page)
+    assert not any(node.get("component") == "VApexChart" for node in _invite_nodes(page))
+    for title in ("🎯 今日抽奖命中明细", "🎯 历史抽奖命中明细"):
+        card = _page_section(page, title)
+        assert "暂无中奖记录" in str(card) and "盈亏率 +0.0%" in str(card)
+        assert _page_table_rows(card) == [["暂无记录"]]
+    assert _page_table_rows(_page_section(page, "📋 运行记录（最近 20 条）")) == [["暂无记录"]]
+
+
+def test_page_separates_today_from_saved_history_and_excludes_unknown_results():
+    obj, session = _invite_plugin()
+    now = module.datetime(2026, 12, 1, 12, 0)
+    obj.save_data("history", [
+        {"time": "2026-11-30T23:59:59", "count": 4, "cost": 400, "magic": 50,
+         "prizes": [["魔力 50", 1], ["临时邀请", 1], ["谢谢参与", 2]]},
+        {"time": "2026-12-01T00:00:00", "count": 4, "cost": 400, "magic": 300,
+         "prizes": [["魔力 100", 3], ["谢谢参与", 1]]},
+        {"time": "2026-12-01T11:00:00", "count": 2, "cost": 0, "magic": 0,
+         "prizes": [["临时邀请", 1], ["限量纪念勋章", 1]]},
+    ])
+    obj.save_data("pending", {"time": "2026-12-01T11:59:00", "count": 10, "cost": 100})
+    obj.save_data("unknown_history", [{"time": "2026-12-01T11:58:00", "count": 10, "cost": 100}])
+    before = dict(obj.data)
+    with patch.object(module, "datetime", wraps=module.datetime) as clock, \
+         patch.object(obj, "_read_page", return_value=(100, 1493810.25)), \
+         patch.object(obj, "_read_invites", return_value=7), \
+         patch.object(obj, "_reclaim_invites") as reclaim:
+        clock.now.return_value = now
+        page = obj.get_page()
+    assert obj.data == before
+    reclaim.assert_not_called()
+    session.get.assert_not_called()
+    session.post.assert_not_called()
+    session.close.assert_called_once()
+    assert page[0]["component"] == "VAlert" and "待核对请求" in page[0]["props"]["text"]
+    assert "未知奖品不计入统计" in page[0]["props"]["text"]
+    info = _page_section(page, "🎰 我的抽奖信息")
+    assert "1,493,810.25" in str(info) and "状态：结果待核对" in str(info)
+    assert "盈亏率 -25.0%" in str(info) and "-450" in str(info)
+    assert any(child.get("text") == "7" for child in _invite_card(page)["content"])
+    for title, expected, pnl in [
+        ("🎯 今日抽奖命中明细", {"魔力 100": 3, "临时邀请": 1, "限量纪念勋章": 1}, "-100"),
+        ("🎯 历史抽奖命中明细", {"魔力 50": 1, "临时邀请": 2, "魔力 100": 3, "限量纪念勋章": 1}, "-450"),
+    ]:
+        card = _page_section(page, title)
+        chart = next(node["props"] for node in _invite_nodes(card) if node.get("component") == "VApexChart")
+        assert dict(zip(chart["options"]["labels"], chart["series"])) == expected
+        assert chart["options"]["chart"]["type"] == "donut"
+        assert any(node.get("text") == pnl and "text-error" in node.get("props", {}).get("class", "")
+                   for node in _invite_nodes(card))
+        expected_wins = sum(expected.values())
+        assert _page_table_rows(card) == [[name, str(count), f"{count / expected_wins * 100:.1f}%"]
+                                          for name, count in expected.items()]
+    assert "60.0%" in str(_page_section(page, "🎯 今日抽奖命中明细"))
+    assert "谢谢参与 3 次" in str(_page_section(page, "🎯 历史抽奖命中明细"))
+
+
+def test_page_overview_keeps_baozi_prize_categories_and_units():
+    obj, _ = plugin([], cookie="")
+    obj.save_data("history", [{"count": 12, "cost": 1200, "magic": 0, "prizes": [
+        ["临时邀请", 2], ["永久邀请", 1], ["彩虹ID 7天", 2], ["VIP 30天", 1],
+        ["勋章", 1], ["改名卡", 1], ["补签卡", 1], ["上传量 1.5 GB", 1],
+        ["上传量奖励", 1], ["神秘奖品", 1],
+    ]}])
+    page = obj.get_page()
+    overview = _page_section(page, "🏆 奖品总览")
+    values = {}
+    for node in _invite_nodes(overview):
+        if node.get("component") != "VCardText":
+            continue
+        spans = [child["text"] for child in node.get("content", []) if child.get("component") == "span"]
+        if len(spans) == 2:
+            values[spans[1]] = spans[0]
+    assert values == {"临时邀请": "2 次", "其他邀请": "1 次", "彩虹 ID": "14 天", "VIP": "1 次",
+                      "勋章": "1 次", "改名卡": "1 次", "补签卡": "1 次", "上传量": "1.5 GB", "其他奖品": "1 次"}
+    assert "另有 1 次未识别容量" in str(overview)
+    assert "神秘奖品" in str(_page_section(page, "🎯 历史抽奖命中明细"))
+
+
+@pytest.mark.parametrize("cost,magic,expected,color", [
+    (100, 1000.25, "+900.25 / +900.2%", "success"),
+    (100, 0, "-100 / -100.0%", "error"),
+    (0, 50, "+50 / +0.0%", "success"),
+])
+def test_page_run_records_show_signed_profit_and_safe_zero_cost_rate(cost, magic, expected, color):
+    obj, _ = plugin([], cookie="")
+    obj.save_data("history", [{"time": "record", "count": 1, "cost": cost, "magic": magic,
+                               "prizes": [["魔力 50", 1]]}])
+    card = _page_section(obj.get_page(), "📋 运行记录（最近 20 条）")
+    assert _page_table_rows(card) == [["record", "1", module.format_magic(cost),
+                                     module.format_magic(magic), expected, "魔力 50 ×1"]]
+    assert any(node.get("text") == expected and f"text-{color}" in node.get("props", {}).get("class", "")
+               for node in _invite_nodes(card))
+
+
+def test_page_run_records_keep_latest_twenty_and_wrap_long_prize_names():
+    obj, _ = plugin([], cookie="")
+    long_name = "限量纪念勋章" * 30
+    obj.save_data("history", [{"time": f"record-{index:02}", "count": 1, "cost": 100, "magic": 0,
+                               "prizes": [[long_name, 1]]} for index in range(25)])
+    page = obj.get_page()
+    card = _page_section(page, "📋 运行记录（最近 20 条）")
+    rows = _page_table_rows(card)
+    assert [row[0] for row in rows] == [f"record-{index:02}" for index in range(24, 4, -1)]
+    assert all(row[-1] == long_name + " ×1" for row in rows)
+    assert any(node.get("props", {}).get("style") == "overflow-x:auto" for node in _invite_nodes(card))
+    assert all("text-wrap" in node["props"]["class"] for node in _invite_nodes(card)
+               if node.get("component") == "td" and node.get("text") == long_name + " ×1")
+    details = [node for node in _invite_nodes(page)
+               if node.get("component") == "VCol" and node.get("props", {}).get("md") == 6]
+    assert len(details) == 2 and all(node["props"]["cols"] == 12 for node in details)
+
+
+def test_page_nonwinning_rounds_keep_costs_without_fabricating_prize_chart():
+    obj, _ = plugin([], cookie="")
+    obj.save_data("history", [{"time": "record", "count": 10, "cost": 1000,
+                               "magic": 0, "prizes": [["谢谢参与", 10]]}])
+    page = obj.get_page()
+    card = _page_section(page, "🎯 历史抽奖命中明细")
+    assert "谢谢参与 10 次" in str(card) and "-1,000" in str(card)
+    assert not any(node.get("component") == "VApexChart" for node in _invite_nodes(page))
+    assert _page_table_rows(card) == [["暂无记录"]]
