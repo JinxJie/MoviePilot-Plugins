@@ -298,7 +298,10 @@ class BaoziLottery(_PluginBase):
         return value if isinstance(value, type(default)) else default
 
     def _write(self, key, value):
-        self.save_data(key, value)
+        if value is None:
+            self.del_data(key)
+        else:
+            self.save_data(key, value)
         if self.get_data(key) != value:
             raise RuntimeError("抽奖状态保存失败")
 
