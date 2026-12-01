@@ -5,6 +5,7 @@ import re
 import threading
 import time
 from collections import Counter
+from contextvars import copy_context
 from datetime import datetime
 from decimal import Decimal
 from html.parser import HTMLParser
@@ -21,7 +22,7 @@ try:
 except ImportError:
     curl_requests = None
 
-_REQUEST_ERRORS = (OSError, TimeoutError)
+_REQUEST_ERRORS: tuple[type[Exception], ...] = (OSError, TimeoutError)
 if curl_requests is not None:
     _REQUEST_ERRORS += (curl_requests.exceptions.RequestException,)
 
@@ -295,44 +296,38 @@ class _InvitePage(HTMLParser):
         self.text = []
         self.rows = []
         self._rows = []
-        self.forms = {}
-        self._select_form = None
+        self.forms = []
+        self.controls = []
+        self._form = None
+        self._select = None
+        self._button = None
         self._hidden = 0
+        self._disabled = 0
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
-        if tag in ("script", "style"):
+        if tag in ("script", "style", "template"):
             self._hidden += 1
         if self._hidden:
             return
-        if tag == "form" and attrs.get("id"):
-            if attrs["id"] in self.forms:
-                self.forms[attrs["id"]]["ambiguous"] = True
-            else:
-                self.forms[attrs["id"]] = {
-                    "action": attrs.get("action", ""),
-                    "method": attrs.get("method", "get").lower(),
-                    "fields": {},
-                    "submit": [],
-                    "invite_types": [],
-                    "invite_selects": 0,
-                    "ambiguous": False,
-                }
-        form = self.forms.get(attrs.get("form"))
-        if tag == "input" and form and "disabled" not in attrs:
-            name = attrs.get("name")
-            if attrs.get("type", "text").lower() == "hidden" and name:
-                form["fields"].setdefault(name, []).append(attrs.get("value", ""))
-            elif attrs.get("type", "text").lower() == "submit" and name:
-                form["submit"].append((name, attrs.get("value", "")))
-        if tag == "select" and attrs.get("name") == "invite_type":
-            self._select_form = attrs.get("form") if "disabled" not in attrs else None
-            if self._select_form in self.forms:
-                self.forms[self._select_form]["invite_selects"] += 1
-        elif tag == "option" and self._select_form and attrs.get("value") and "disabled" not in attrs:
-            form = self.forms.get(self._select_form)
-            if form:
-                form["invite_types"].append(attrs["value"])
+        if tag == "fieldset" and (self._disabled or "disabled" in attrs):
+            self._disabled += 1
+        if tag == "form":
+            nested = self._form is not None
+            if nested:
+                self._form["ambiguous"] = True
+            self._form = {"attrs": attrs, "controls": [], "ambiguous": nested}
+            self.forms.append(self._form)
+        elif tag in ("input", "select", "button"):
+            control = {"attrs": attrs, "tag": tag, "options": [], "text": []}
+            if "disabled" not in attrs and not self._disabled:
+                self.controls.append((attrs.get("form"), self._form, control))
+            if tag == "select":
+                self._select = control
+            elif tag == "button":
+                self._button = control
+        elif tag == "option" and self._select is not None and "disabled" not in attrs:
+            self._select["options"].append(attrs.get("value", ""))
         if tag == "tr":
             self._rows.append({"text": [], "temporary": False})
         href = attrs.get("href", "")
@@ -341,17 +336,26 @@ class _InvitePage(HTMLParser):
                 row["temporary"] = True
 
     def handle_endtag(self, tag):
-        if tag in ("script", "style") and self._hidden:
+        if tag in ("script", "style", "template") and self._hidden:
             self._hidden -= 1
-        elif tag == "select":
-            self._select_form = None
-        elif tag == "tr" and self._rows:
-            self.rows.append(self._rows.pop())
+        elif not self._hidden:
+            if tag == "form":
+                self._form = None
+            elif tag == "select":
+                self._select = None
+            elif tag == "button":
+                self._button = None
+            elif tag == "fieldset" and self._disabled:
+                self._disabled -= 1
+            elif tag == "tr" and self._rows:
+                self.rows.append(self._rows.pop())
 
     def handle_data(self, data):
         if self._hidden:
             return
         self.text.append(data)
+        if self._button is not None:
+            self._button["text"].append(data)
         for row in self._rows:
             row["text"].append(data)
 
@@ -383,24 +387,48 @@ def parse_invites(html):
 def parse_invite_reclaim_form(html):
     page = _InvitePage()
     page.feed(html)
+    for form_id, parent, control in page.controls:
+        owners = ([form for form in page.forms if form["attrs"].get("id") == form_id]
+                  if form_id is not None else [parent] if parent is not None else [])
+        if len(owners) == 1:
+            owners[0]["controls"].append(control)
+        elif len(owners) > 1:
+            for form in owners:
+                form["ambiguous"] = True
     candidates = []
-    for form in page.forms.values():
-        options = form["fields"].get("option", [])
-        submits = form["submit"]
-        fields = form["fields"]
-        if (not form["ambiguous"] and form["method"] == "post" and form["action"]
-                and form["invite_selects"] == 1
-                and form["invite_types"].count("temporary") == 1
+    ids = Counter(form["attrs"].get("id") for form in page.forms if form["attrs"].get("id"))
+    for form in page.forms:
+        attrs = form["attrs"]
+        if ids[attrs.get("id")] > 1:
+            form["ambiguous"] = True
+        fields, submits, selects = {}, [], []
+        for control in form["controls"]:
+            attr = control["attrs"]
+            name = attr.get("name", "")
+            kind = attr.get("type", "submit" if control["tag"] == "button" else "text").lower()
+            if control["tag"] == "select" and name == "invite_type":
+                selects.append(control["options"])
+            elif kind == "hidden" and name:
+                fields.setdefault(name, []).append(attr.get("value", ""))
+            elif kind == "submit" and name:
+                label = " ".join(("".join(control["text"]) if control["tag"] == "button"
+                                  else attr.get("value", "")).split())
+                if any(key in attr for key in ("formaction", "formmethod", "formenctype")):
+                    form["ambiguous"] = True
+                submits.append((name, attr.get("value", ""), label))
+        options = fields.get("option", [])
+        if (not form["ambiguous"] and attrs.get("method", "get").lower() == "post" and attrs.get("action")
+                and len(selects) == 1 and selects[0].count("temporary") == 1
                 and len(options) == 1 and options[0] and len(submits) == 1
-                and submits[0] == ("submit", "回收")
+                and submits[0] == ("submit", "回收", "回收")
                 and "invite_type" not in fields and "submit" not in fields
                 and all(len(values) == 1 for values in fields.values())):
             data = {name: values[0] for name, values in fields.items()}
             data["invite_type"] = "temporary"
             data["submit"] = submits[0][1]
             candidates.append({
-                "action": form["action"],
-                "method": form["method"],
+                "action": attrs["action"],
+                "method": "post",
                 "data": data,
             })
     if len(candidates) != 1:
@@ -510,7 +538,7 @@ class BaoziLottery(_PluginBase):
     plugin_name = "包子 幸运大转盘"
     plugin_desc = "包子 幸运大转盘单抽/十连抽、魔力护栏、统计与结果通知；可选自动回收临时邀请"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/baozilottery.png"
-    plugin_version = "3.0.5"
+    plugin_version = "3.0.6"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "baozilottery_"
@@ -590,7 +618,8 @@ class BaoziLottery(_PluginBase):
                                     "use_system_proxy": self._use_system_proxy,
                                     "proxy": self._proxy, "onlyonce": False})
                 if config.get("onlyonce") and not config.get("stop_current"):
-                    threading.Thread(target=self._run, daemon=True, name="baozi-lottery-once").start()
+                    threading.Thread(target=copy_context().run, args=(self._run,),
+                                     daemon=True, name="baozi-lottery-once").start()
 
     def _proxy_value(self):
         if not self._use_system_proxy:
@@ -721,6 +750,7 @@ class BaoziLottery(_PluginBase):
                         or parsed_target.path != "/mybonus.php"):
                     raise _InviteReclaimIncomplete("临时邀请回收表单提交地址不安全，已停止本轮回收", reclaimed)
                 try:
+                    logger.info("包子临时邀请回收提交：当前库存=%s 个，本次仅回收 1 个", count)
                     response = session.post(target, data=form["data"],
                                             headers={"Referer": self.BASE + "/mybonus.php"},
                                             timeout=(8, 20), allow_redirects=False)
@@ -735,6 +765,7 @@ class BaoziLottery(_PluginBase):
             location = str((getattr(response, "headers", None) or {}).get("Location", ""))
             if "login.php" in location or "login.php" in str(getattr(response, "url", "")):
                 raise _InviteReclaimIncomplete("临时邀请回收登录失效，已停止本轮回收", reclaimed)
+            logger.info("包子临时邀请回收核验：重新读取库存，期望剩余 %s 个", count - 1)
             try:
                 after, next_form = self._read_invite_snapshot(session)
             except RuntimeError as exc:
@@ -1006,11 +1037,13 @@ class BaoziLottery(_PluginBase):
         reclaimed_invites = 0
         reclaim_status = "尚未完成库存检查" if reclaim_active else "未启用"
 
-        def reclaim_if_enabled(force=False):
+        def reclaim_if_enabled(trigger, force=False):
             nonlocal reclaim_active, reclaim_retry_at, reclaimed_invites, reclaim_status
             if not self._auto_reclaim or self._stop_requested.is_set() or generation != self._run_generation:
                 return
             if reclaim_active and (force or time.monotonic() >= reclaim_retry_at):
+                logger.info("包子邀请回收检查开始：触发=%s，已确认抽奖=%s 次，累计回收=%s 个",
+                            trigger, completed, reclaimed_invites)
                 try:
                     reclaimed_invites += self._reclaim_invites(session, generation)
                     reclaim_status = f"已确认回收 {reclaimed_invites} 个临时邀请"
@@ -1034,7 +1067,8 @@ class BaoziLottery(_PluginBase):
                     logger.warning("包子本轮自动回收已暂停：%s；本轮不再发送回收请求，请核对站点", exc)
 
         try:
-            logger.info("包子抽奖自动回收：%s", "开启" if reclaim_active else "关闭")
+            logger.info("包子抽奖自动回收：%s，插件版本=%s，检查时机=开始前及每次抽奖确认后",
+                        "开启" if reclaim_active else "关闭", self.plugin_version)
             if self._stop_requested.is_set():
                 raise RuntimeError("用户手动停止抽奖")
             history = self._stored("history", [])
@@ -1042,7 +1076,7 @@ class BaoziLottery(_PluginBase):
             if self.get_data("statistics") != statistics:
                 self._write("statistics", statistics)
             session = self._session()
-            reclaim_if_enabled()
+            reclaim_if_enabled("抽奖开始")
             cost, balance = self._read_page(session)
             last_balance = balance
             logger.info("包子抽奖预检：余额=%s 魔力，单抽成本=%s，保留=%s，模式=%s，兜底间隔=%s秒",
@@ -1073,7 +1107,7 @@ class BaoziLottery(_PluginBase):
                     reason = "用户手动停止抽奖" if self._stop_requested.is_set() else "配置已变更，停止当前抽奖"
                     break
                 if reclaim_retry_at:
-                    reclaim_if_enabled()
+                    reclaim_if_enabled("库存读取重试")
                 fresh_cost, fresh_balance = self._read_page(session)
                 last_balance = fresh_balance
                 if fresh_cost != cost:
@@ -1140,18 +1174,17 @@ class BaoziLottery(_PluginBase):
                 except Exception as exc:
                     raise RuntimeError("站点已确认抽奖，但本地状态保存失败；已停止，请核对站点记录") from exc
                 invite_hit = any(number > 0 and "临时邀请" in name for name, number in prizes)
-                ten_draw_boundary = completed // 10 > (completed - count) // 10
-                if invite_hit or ten_draw_boundary:
-                    reclaim_if_enabled(force=True)
+                reclaim_if_enabled("抽中临时邀请" if invite_hit else "抽奖确认", force=invite_hit)
                 if self._notify_interval and completed // self._notify_interval > (completed - count) // self._notify_interval:
                     self._notify_result("包子 幸运大转盘 · 运行状态",
-                                        [f"📡 已抽：{completed} 次", "🎁 本区间奖品：",
+                                        [f"📡 已抽：{completed} 次", f"📨 临时邀请回收：{reclaim_status}",
+                                         "🎁 本区间奖品：",
                                          *(f"• {name} ×{n}" for name, n in segment.items())])
                     segment.clear()
-                logger.info("包子抽奖确认：%s/%s 次，本笔奖品=%s，本笔消耗=%s，本笔获魔力=%s，累计消耗=%s，累计获魔力=%s",
+                logger.info("包子抽奖确认：%s/%s 次，本笔奖品=%s，本笔消耗=%s，本笔获魔力=%s，累计消耗=%s，累计获魔力=%s，邀请回收=%s",
                             completed, progress_target,
                             "、".join(f"{name}×{n}" for name, n in prizes),
-                            count * cost, format_magic(magic), format_magic(spent), format_magic(won))
+                            count * cost, format_magic(magic), format_magic(spent), format_magic(won), reclaim_status)
                 hits = [name for name, _ in prizes if any(kw in name for kw in
                         (part.strip() for part in self._big_prize_keywords.split(",")) if kw)]
                 if hits:
@@ -1333,7 +1366,7 @@ class BaoziLottery(_PluginBase):
                  (6, field("VSwitch", "clean_mail", "自动清理中奖站内信",
                            "默认关闭；结束或手动停止后清理收件箱各页标题完全等于「幸运大转盘 中奖通知」的邮件，清理结果汇入结算通知；有待核对结果时保留"))],
                 [(6, field("VSwitch", "auto_reclaim", "自动回收临时邀请",
-                           "默认关闭；抽奖开始前检查一次，抽中临时邀请立即回收，每累计 10 抽复核库存；实时库存大于 0 时逐个回收为魔力，不处理永久邀请")),
+                           "默认关闭；抽奖开始前及每次抽奖确认后检查实时库存，大于 0 时逐个回收为魔力，不依赖奖品名称；不处理永久邀请")),
                  (6, field("VTextField", "big_prize_keywords", "大奖关键词", "逗号分隔，按奖品名称匹配", placeholder="1000000,勋章"))]]),
             section("说明", "mdi-information", "info", [
                 [(12, {"component": "VAlert", "props": {"type": "warning", "variant": "tonal", "text":
