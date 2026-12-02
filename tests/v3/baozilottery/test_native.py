@@ -1904,12 +1904,13 @@ def test_reclaim_zero_inventory_sends_no_mutating_request_or_wait():
     session.post.assert_not_called()
 
 
-def test_reclaim_multiple_invites_refreshes_each_result_and_waits_at_least_three_seconds():
-    obj, session, events = _invite_site(3, [2, 1, 0], interval=3)
+@pytest.mark.parametrize("interval, expected_wait", [(3, 10), (12, 12)])
+def test_reclaim_multiple_invites_respects_site_rate_limit_and_configured_interval(interval, expected_wait):
+    obj, session, events = _invite_site(3, [2, 1, 0], interval=interval)
     clock = [0.0]
 
     def wait(seconds):
-        assert seconds >= 3
+        assert seconds == expected_wait
         clock[0] += seconds
         return False
 
@@ -1922,7 +1923,7 @@ def test_reclaim_multiple_invites_refreshes_each_result_and_waits_at_least_three
         ("inventory", 3), ("reclaim", 3), ("inventory", 2),
         ("reclaim", 2), ("inventory", 1), ("reclaim", 1), ("inventory", 0)]
     sends = [event[2] for event in events if event[0] == "reclaim"]
-    assert all(sends[index] - sends[index - 1] >= 3 for index in range(1, len(sends)))
+    assert all(sends[index] - sends[index - 1] >= expected_wait for index in range(1, len(sends)))
     assert obj._stop_requested.wait.call_count == 2
     assert session.post.call_count == 3
     assert obj.get_data("history") is None and obj.get_data("pending") is None
@@ -1931,10 +1932,60 @@ def test_reclaim_multiple_invites_refreshes_each_result_and_waits_at_least_three
 @pytest.mark.parametrize("before, after", [(2, 2), (2, 3), (3, 1), (3, 0)])
 def test_reclaim_rejects_no_drop_increase_or_drop_larger_than_one(before, after):
     obj, session, events = _invite_site(before, [after])
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="只读复核 3 次"):
         obj._reclaim_invites(session, obj._run_generation)
+    assert [event[0] for event in events] == ["inventory", "reclaim", "inventory", "inventory", "inventory"]
+    assert [event[1] for event in events if event[0] == "inventory"] == [before, after, after, after]
+    assert session.get.call_count == 4
+    assert obj._stop_requested.wait.call_count == 2
+    session.post.assert_called_once()
+
+
+def test_reclaim_retries_only_read_when_inventory_snapshot_is_stale():
+    obj, session = _invite_plugin()
+    snapshots = iter([1, 1, 0])
+    events = []
+
+    def get(url, **kwargs):
+        assert url == obj.BASE + "/mybonus.php"
+        assert kwargs["allow_redirects"] is False and kwargs.get("timeout")
+        count = next(snapshots)
+        events.append(("inventory", count))
+        return _invite_response(count)
+
+    def post(url, **kwargs):
+        assert url == obj.BASE + "/mybonus.php?action=exchange"
+        assert kwargs["data"] == {"option": "15", "invite_type": "temporary", "submit": "回收"}
+        events.append(("reclaim", None))
+        return _invite_response(text="")
+
+    session.get.side_effect = get
+    session.post.side_effect = post
+    assert obj._reclaim_invites(session, obj._run_generation) == 1
+    assert events == [("inventory", 1), ("reclaim", None), ("inventory", 1), ("inventory", 0)]
+    assert session.post.call_count == 1
+    assert obj._stop_requested.wait.call_count == 1
+    assert obj._stop_requested.wait.call_args.args == (obj.RECLAIM_VERIFY_DELAY,)
+
+
+@pytest.mark.parametrize("action", ["stop", "generation", "disable"])
+def test_reclaim_verification_retry_respects_control_changes(action):
+    obj, session, events = _invite_site(2, [2])
+
+    def stop_during_retry(seconds):
+        assert seconds == obj.RECLAIM_VERIFY_DELAY
+        _invite_control(obj, action)
+        return False
+
+    obj._stop_requested.wait.side_effect = stop_during_retry
+    obj._lock.acquire()
+    try:
+        with pytest.raises(RuntimeError, match="库存复核已中止"):
+            obj._reclaim_invites(session, obj._run_generation)
+    finally:
+        obj._lock.release()
     assert [event[0] for event in events] == ["inventory", "reclaim", "inventory"]
-    assert events[-1] == ("inventory", after)
+    assert session.get.call_count == 2
     session.post.assert_called_once()
 
 
@@ -1953,16 +2004,17 @@ def test_reclaim_failed_or_login_mutation_is_never_retried(failure):
 
 
 @pytest.mark.parametrize("phase", ["initial", "verification"])
-def test_reclaim_inventory_read_failure_stops_without_retry(phase):
+def test_reclaim_inventory_read_failure_retries_only_verification_without_post(phase):
     obj, session = _invite_plugin()
     session.get.side_effect = ([_invite_response(text="unrecognized inventory")] if phase == "initial" else [
-        _invite_response(2), TimeoutError("verification timeout")])
+        _invite_response(2), *[TimeoutError("verification timeout")] * (obj.RECLAIM_VERIFY_RETRIES + 1)])
     session.post.side_effect = None
     session.post.return_value = _invite_response(text="")
     with pytest.raises(RuntimeError):
         obj._reclaim_invites(session, obj._run_generation)
     assert session.post.call_count == int(phase == "verification")
-    assert session.get.call_count == (1 if phase == "initial" else 2)
+    expected_gets = 1 if phase == "initial" else 2 + obj.RECLAIM_VERIFY_RETRIES
+    assert session.get.call_count == expected_gets
     assert all(call.args[0] == obj.BASE + "/mybonus.php" for call in session.get.call_args_list)
 
 
@@ -1971,7 +2023,8 @@ def test_reclaim_stops_after_later_failure_without_retrying_confirmed_invite():
     with pytest.raises(RuntimeError):
         obj._reclaim_invites(session, obj._run_generation)
     assert [event[:2] for event in events] == [
-        ("inventory", 3), ("reclaim", 3), ("inventory", 2), ("reclaim", 2), ("inventory", 2)]
+        ("inventory", 3), ("reclaim", 3), ("inventory", 2),
+        ("reclaim", 2), ("inventory", 2), ("inventory", 2), ("inventory", 2)]
     assert session.post.call_count == 2
 
 
@@ -2351,7 +2404,10 @@ def test_reclaim_only_initial_inventory_failure_is_recoverable(failure_phase):
     obj, session = _invite_plugin()
     responses = [TimeoutError("offline")]
     if failure_phase == "verification":
-        responses = [_invite_response(1), *responses]
+        responses = [
+            _invite_response(1),
+            *[TimeoutError("verification failed")] * (obj.RECLAIM_VERIFY_RETRIES + 1),
+        ]
     session.get.side_effect = responses
     session.post.side_effect = None
     session.post.return_value = _invite_response(text="")
@@ -2359,6 +2415,8 @@ def test_reclaim_only_initial_inventory_failure_is_recoverable(failure_phase):
         obj._reclaim_invites(session, obj._run_generation)
     assert isinstance(caught.value, module._InviteInventoryUnavailable) is (failure_phase == "initial")
     assert session.post.call_count == int(failure_phase == "verification")
+    expected_gets = 1 if failure_phase == "initial" else 2 + obj.RECLAIM_VERIFY_RETRIES
+    assert session.get.call_count == expected_gets
     assert all(call.args[0] == obj.BASE + "/mybonus.php" for call in session.get.call_args_list)
 
 
