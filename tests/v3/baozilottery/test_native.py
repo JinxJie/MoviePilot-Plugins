@@ -1195,7 +1195,7 @@ def test_continuous_reinvests_prize_and_stops_at_reserve():
     obj, session = plugin([Response(payload={"ret": 0, "data": {"prize_text": "魔力 100"}}),
                            Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}})],
                           continuous=True, mode="single", reserve=2100, notify_interval=1)
-    balances = iter([2200, 2200, 2200, 2100, 2100])
+    balances = iter([2200, 2200, 2200, 2200, 2100, 2100, 2100])
     obj._read_page = lambda _: (100, next(balances))
     with patch.object(obj._stop_requested, "wait", return_value=False):
         result = obj._run()
@@ -1225,18 +1225,126 @@ def test_continuous_stop_and_unknown_result():
     assert not other._stop_requested.is_set()
 
 
-def test_bulk_progress_grand_prize_and_template():
+@pytest.mark.parametrize("balance, displayed", [(0, "0"), (1234567.25, "1,234,567.25")])
+def test_bulk_progress_grand_prize_and_template(balance, displayed):
     obj, session = plugin([Response(payload={"ret": 0, "data": {"prize_text": "1次 VIP 7天<br>9次 魔力 5"}})],
                           continuous=True, grand_stop=True, notify_interval=7,
                           big_prize_keywords="VIP")
-    result = obj._run()
+    with patch.object(obj, "_read_page", side_effect=[(100, 2200), (100, 2200),
+                                                    (100, balance), (100, balance)]) as read_page:
+        result = obj._run()
     assert result["count"] == 10 and len(session.posts) == 1
     assert "大奖" in result["message"]
-    titles = [m["title"] for m in obj.messages]
-    assert any("运行状态" in t for t in titles)
-    assert any("命中大奖" in t for t in titles)
-    assert "本轮盈亏" in obj.messages[-1]["text"]
-    assert "当前余额：2,200" in obj.messages[-1]["text"]
+    assert read_page.call_count == 4
+    progress, jackpot, settlement = obj.messages
+    assert "运行状态" in progress["title"] and "已抽：10 次" in progress["text"]
+    assert "本区间奖品" in progress["text"]
+    assert jackpot["title"] == "🎉 包子 幸运大转盘 · 命中大奖！"
+    assert "欧气拉满，大奖到手！" in jackpot["text"]
+    assert "🏆 恭喜抽中：VIP 7天 ×1" in jackpot["text"]
+    assert "本轮已抽：10 次" in jackpot["text"]
+    assert "已按设置停止本轮抽奖" in jackpot["text"]
+    assert result["message"] == "命中大奖，已按设置停止"
+    assert "命中大奖，已按设置停止" in settlement["text"]
+    assert "止损" not in jackpot["text"] + settlement["text"]
+    assert "本轮盈亏" in settlement["text"]
+    for message in obj.messages:
+        assert message["text"].startswith("🕒 ")
+        assert f"当前余额：{displayed} 魔力" in message["text"]
+        assert "当前余额：2,200" not in message["text"]
+    assert obj.get_data("pending") is None
+
+
+def test_progress_notification_reads_post_draw_balance_without_grand_prize():
+    obj, session = plugin([Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}})],
+                          count=1, mode="single", notify_interval=1)
+    with patch.object(obj, "_read_page", side_effect=[(100, 2200), (100, 2200),
+                                                    (100, 2100), (100, 2100)]) as read_page:
+        result = obj._run()
+    assert result["success"] and result["count"] == 1 and len(session.posts) == 1
+    assert read_page.call_count == 4
+    progress, settlement = obj.messages
+    assert "运行状态" in progress["title"] and "抽奖结束" in settlement["title"]
+    assert "当前余额：2,100 魔力" in progress["text"]
+    assert "谢谢参与 ×1" in progress["text"]
+
+
+@pytest.mark.parametrize("grand_stop", [True, False])
+def test_grand_prize_notification_without_progress_uses_live_balance(grand_stop):
+    obj, session = plugin([Response(payload={"ret": 0, "data": {"prize_text": "VIP 7天 ×2"}}),
+                           Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}})],
+                          count=2, mode="single", notify_interval=0, grand_stop=grand_stop,
+                          big_prize_keywords=" , VIP, 7天 , ")
+    balances = [2200, 2200, 2100, 2100] if grand_stop else [2200, 2200, 2100, 2100, 2000]
+    with patch.object(obj, "_read_page", side_effect=[(100, value) for value in balances]) as read_page:
+        result = obj._run()
+    assert result["count"] == (1 if grand_stop else 2)
+    assert result["success"] is not grand_stop
+    assert len(session.posts) == result["count"]
+    assert read_page.call_count == len(balances)
+    jackpot, settlement = obj.messages
+    assert "命中大奖" in jackpot["title"] and "抽奖结束" in settlement["title"]
+    assert jackpot["text"].count("🏆 恭喜抽中：VIP 7天 ×2") == 1
+    assert "当前余额：2,100 魔力" in jackpot["text"]
+    if grand_stop:
+        assert "已按设置停止本轮抽奖" in jackpot["text"]
+    else:
+        assert "这一刻，值得好好庆祝！" in jackpot["text"]
+        assert "已按设置停止" not in jackpot["text"]
+    assert obj.get_data("pending") is None
+
+
+@pytest.mark.parametrize("grand_stop", [True, False])
+def test_disabled_notifications_do_not_read_extra_balance_or_change_grand_stop(grand_stop):
+    obj, session = plugin([Response(payload={"ret": 0, "data": {"prize_text": "VIP 7天"}}),
+                           Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}})],
+                          count=2, mode="single", notify=False, notify_interval=1,
+                          grand_stop=grand_stop, big_prize_keywords="VIP")
+    with patch.object(obj, "_read_page", return_value=(100, 2200)) as read_page:
+        result = obj._run()
+    assert result["count"] == (1 if grand_stop else 2)
+    assert result["success"] is not grand_stop
+    assert len(session.posts) == result["count"]
+    assert read_page.call_count == result["count"] + 2
+    assert not obj.messages
+
+
+def test_no_progress_or_grand_prize_skips_notification_balance_read():
+    obj, session = plugin([Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}})],
+                          count=1, mode="single", notify_interval=7)
+    with patch.object(obj, "_read_page", return_value=(100, 2200)) as read_page:
+        result = obj._run()
+    assert result["success"] and len(session.posts) == 1
+    assert read_page.call_count == 3
+    assert len(obj.messages) == 1 and "抽奖结束" in obj.messages[0]["title"]
+
+
+@pytest.mark.parametrize("grand_stop", [True, False])
+def test_notification_balance_failure_preserves_messages_and_draw_result(grand_stop, caplog):
+    obj, session = plugin([Response(payload={"ret": 0, "data": {"prize_text": "VIP 7天"}}),
+                           Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}})],
+                          count=2, mode="single", notify_interval=1,
+                          grand_stop=grand_stop, big_prize_keywords="VIP")
+    reads = [(100, 2200), (100, 2200), RuntimeError("offline balance read")]
+    reads += [(100, 2100)] if grand_stop else [(100, 2100), (100, 2000), (100, 2000)]
+    with patch.object(obj, "_read_page", side_effect=reads) as read_page:
+        result = obj._run()
+    assert result["count"] == (1 if grand_stop else 2)
+    assert result["success"] is not grand_stop
+    assert len(session.posts) == result["count"]
+    assert read_page.call_count == len(reads)
+    progress, jackpot = obj.messages[:2]
+    assert "运行状态" in progress["title"] and "命中大奖" in jackpot["title"]
+    for message in (progress, jackpot):
+        assert "当前余额：获取失败" in message["text"]
+        assert "2,200" not in message["text"]
+    assert "VIP 7天 ×1" in jackpot["text"]
+    if not grand_stop:
+        assert "当前余额：2,000 魔力" in obj.messages[2]["text"]
+    assert "通知余额读取失败：RuntimeError" in caplog.text
+    assert "获取失败" not in obj.messages[-1]["text"]
+    assert obj.get_data("pending") is None
+    assert sum(row["count"] for row in obj.get_data("history")) == result["count"]
 
 
 def test_lifecycle_and_proxy():
@@ -1350,6 +1458,21 @@ def test_cookie_source_and_grouped_form():
 
 
 # Temporary-invite regressions use mocked sessions, including mutating POSTs.
+EMPTY_INVITE_ROW = (
+    '<tr class="mybonus-exchange-row"><td class="rowhead_center mybonus-exchange-row__number">'
+    '<form id="bonus-exchange-15" action="?action=exchange" method="post">'
+    '<input form="bonus-exchange-15" type="hidden" name="option" value="15"></form><b>16</b></td>'
+    '<td class="rowfollow" align="left"><h1>回收1个邀请</h1>选择要回收的邀请类型。'
+    '每次回收 1 个未使用的邀请，返还第 7 项兑换价格的 50%；临时邀请会回收最早到期的 1 个。'
+    '<div class="mybonus-reclaim-options"><select form="bonus-exchange-15" '
+    'id="reclaim-invite-type-15" disabled="disabled"><option>暂无可回收邀请</option></select></div></td>'
+    '<td class="rowfollow mybonus-reclaim-reward" align="center">'
+    '<strong>+25,000.0</strong><small>返还</small></td><td class="rowfollow" align="center">'
+    '<input form="bonus-exchange-15" type="submit" name="submit" '
+    'value="暂无可回收邀请" disabled="disabled"></td></tr>'
+)
+
+
 def _invite_response(count=2, *, text=None, status=200, path="/mybonus.php", location=""):
     if text is None:
         text = (f'<form id="bonus-exchange-15" action="?action=exchange" method="post">'
@@ -1383,12 +1506,20 @@ def _invite_nodes(value):
             yield from _invite_nodes(child)
 
 
-def _invite_card(page):
-    cards = [node for node in _invite_nodes(page)
-             if any(isinstance(child, dict) and child.get("text") == "当前临时邀请（实时）"
-                    for child in node.get("content", []))]
-    assert len(cards) == 1
-    return cards[0]
+def _assert_info_kpis(page):
+    info = _page_section(page, "🎰 我的抽奖信息")
+    labels = [node["text"] for node in _invite_nodes(info)
+              if node.get("component") == "span"
+              and node.get("props", {}).get("class") == "text-caption text-medium-emphasis d-block mt-1"]
+    assert labels == ["当前魔力（实时）", "累计抽奖", "今日盈亏", "累计总盈亏"]
+    columns = [node for node in _invite_nodes(info)
+               if node.get("component") == "VCol"
+               and node.get("props", {}).get("cols") == 6
+               and node.get("props", {}).get("md") == 3
+               and node.get("props", {}).get("lg") == 3]
+    assert len(columns) == 4
+    assert "不含谢谢参与" not in [node.get("text") for node in _invite_nodes(info)]
+    return info
 
 
 def _invite_site(initial, changes, **config):
@@ -1423,6 +1554,8 @@ def _invite_site(initial, changes, **config):
 
 
 @pytest.mark.parametrize("html, expected", [
+    (EMPTY_INVITE_ROW, 0),
+    (EMPTY_INVITE_ROW + "<span>临时邀请：0 个</span>", 0),
     ("<span>临时邀请：0 个</span>", 0),
     ("<span>临时邀请：2 个</span>", 2),
     ("<span>拥有2个临时邀请</span>", 2),
@@ -1454,6 +1587,24 @@ def test_parse_invites_reads_only_explicit_temporary_inventory(html, expected):
     "<script>临时邀请：2 个</script><style>临时邀请：3 个</style>",
 ])
 def test_parse_invites_rejects_unknown_negative_fractional_or_conflicting_counts(html):
+    with pytest.raises(ValueError):
+        module.parse_invites(html)
+
+
+@pytest.mark.parametrize("html", [
+    EMPTY_INVITE_ROW.replace('disabled="disabled"', '', 1),
+    EMPTY_INVITE_ROW.replace('value="暂无可回收邀请" disabled="disabled"', 'value="暂无可回收邀请"'),
+    EMPTY_INVITE_ROW.replace('<option>暂无可回收邀请</option>', '<option>暂不可用</option>'),
+    EMPTY_INVITE_ROW.replace('value="暂无可回收邀请"', 'value="回收"'),
+    EMPTY_INVITE_ROW.replace('回收1个邀请', '兑换1个邀请'),
+    EMPTY_INVITE_ROW.replace('form="bonus-exchange-15" type="submit"', 'form="other" type="submit"'),
+    EMPTY_INVITE_ROW.replace('<option>暂无可回收邀请</option>',
+                             '<option>暂无可回收邀请</option><option value="temporary">临时邀请</option>'),
+    EMPTY_INVITE_ROW.replace('</div></td>', '</div></td></tr><tr><td>'),
+    EMPTY_INVITE_ROW + '<span>临时邀请：1 个</span>',
+    '<span>暂无可回收邀请</span>',
+])
+def test_parse_invites_requires_matching_disabled_empty_inventory_controls(html):
     with pytest.raises(ValueError):
         module.parse_invites(html)
 
@@ -1583,6 +1734,36 @@ def test_reclaim_rejects_form_target_outside_bonus_page_without_post(action):
 
 
 @pytest.mark.parametrize("status", [200, 302, 303])
+def test_run_confirms_last_reclaim_when_site_disables_empty_inventory_controls(status):
+    obj, session = _invite_plugin(count=1, mode="single")
+    session.get.side_effect = [_invite_response(1), _invite_response(text=EMPTY_INVITE_ROW),
+                               _invite_response(text=EMPTY_INVITE_ROW)]
+    session.post.side_effect = [
+        _invite_response(text="", status=status, location="mybonus.php"),
+        Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}}),
+    ]
+    with patch.object(obj, "_read_page", return_value=(100, 2200.0)):
+        result = obj._run()
+    assert result["success"] and result["count"] == 1
+    assert session.get.call_count == 3
+    reclaim_posts = [call for call in session.post.call_args_list if "mybonus.php" in call.args[0]]
+    assert len(reclaim_posts) == 1
+    assert reclaim_posts[0].kwargs["data"]["invite_type"] == "temporary"
+    settlement = obj.messages[-1]["text"]
+    assert "临时邀请回收：已确认回收 1 个临时邀请" in settlement
+    assert "回收已暂停" not in settlement
+
+
+def test_reclaim_disabled_empty_inventory_sends_no_mutating_request():
+    obj, session = _invite_plugin()
+    session.get.side_effect = [_invite_response(text=EMPTY_INVITE_ROW)]
+    assert obj._reclaim_invites(session, obj._run_generation) == 0
+    session.get.assert_called_once()
+    session.post.assert_not_called()
+    obj._stop_requested.wait.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [200, 302, 303])
 def test_reclaim_refreshes_form_fields_after_each_verified_post(status):
     obj, session = _invite_plugin()
 
@@ -1668,45 +1849,50 @@ def test_read_invites_wraps_parse_login_http_and_network_failures(response):
 
 
 @pytest.mark.parametrize("auto_reclaim", [True, False])
-def test_page_shows_live_invites_with_switch_on_or_off_without_reclaim(auto_reclaim):
+def test_page_shows_only_four_kpis_without_reading_invites(auto_reclaim):
     obj, session = _invite_plugin(auto_reclaim=auto_reclaim)
-    session.get.side_effect = [_invite_response(2)]
     with patch.object(obj, "_read_page", return_value=(100, 2200.0)), \
+         patch.object(obj, "_read_invites") as read_invites, \
          patch.object(obj, "_reclaim_invites") as reclaim:
-        card = _invite_card(obj.get_page())
-    assert any(child.get("text") == "2" for child in card["content"])
+        page = obj.get_page()
+    _assert_info_kpis(page)
+    read_invites.assert_not_called()
     reclaim.assert_not_called()
+    session.get.assert_not_called()
     session.post.assert_not_called()
-    assert [call.args[0] for call in session.get.call_args_list] == [obj.BASE + "/mybonus.php"]
     session.close.assert_called_once()
 
 
-def test_page_invite_failure_is_displayed_without_mutation_or_history_loss():
+def test_page_balance_failure_preserves_history_without_reading_invites():
     obj, session = _invite_plugin(auto_reclaim=False)
     obj.save_data("history", [{"time": "confirmed", "count": 1, "cost": 100,
                                "magic": 0, "prizes": [["谢谢参与", 1]]}])
     before = dict(obj.data)
-    session.get.side_effect = [_invite_response(text="<html>login</html>")]
-    with patch.object(obj, "_read_page", return_value=(100, 2200.0)), \
+    with patch.object(obj, "_read_page", side_effect=RuntimeError("balance unavailable")), \
+         patch.object(obj, "_read_invites") as read_invites, \
          patch.object(obj, "_reclaim_invites") as reclaim:
         page = obj.get_page()
-    assert any(child.get("text") == "获取失败" for child in _invite_card(page)["content"])
-    assert "2,200" in str(page) and obj.data == before
+    info = _assert_info_kpis(page)
+    assert "获取失败" in str(info)
+    assert obj.data == before
+    read_invites.assert_not_called()
     reclaim.assert_not_called()
+    session.get.assert_not_called()
     session.post.assert_not_called()
     session.close.assert_called_once()
 
 
-def test_page_invites_still_load_when_balance_fails_and_skip_network_without_cookie():
+def test_page_without_cookie_shows_only_four_kpis_and_skips_network():
     obj, session = _invite_plugin(auto_reclaim=False)
-    session.get.side_effect = [_invite_response(2)]
-    with patch.object(obj, "_read_page", side_effect=RuntimeError("balance unavailable")):
-        assert any(child.get("text") == "2" for child in _invite_card(obj.get_page())["content"])
     obj.init_plugin({"auto_reclaim": False})
     obj._session.reset_mock()
+    session.reset_mock()
     page = obj.get_page()
+    _assert_info_kpis(page)
     obj._session.assert_not_called()
-    assert any(child.get("text") == "获取失败" for child in _invite_card(page)["content"])
+    session.get.assert_not_called()
+    session.post.assert_not_called()
+    session.close.assert_not_called()
 
 
 def test_reclaim_zero_inventory_sends_no_mutating_request_or_wait():
@@ -2096,7 +2282,8 @@ def test_run_reclaims_before_balance_and_after_each_confirmed_ledger():
 
 
 def test_run_reclaims_confirmed_invite_prize_before_grand_prize_stop():
-    obj, session = _invite_plugin(count=2, mode="single", grand_stop=True, big_prize_keywords="临时邀请")
+    obj, session = _invite_plugin(count=2, mode="single", grand_stop=True, notify_interval=1,
+                                  big_prize_keywords="临时邀请")
     session.post.side_effect = [Response(payload={"ret": 0, "data": {"prize_text": "临时邀请"}})]
     confirmed_at_reclaim = []
 
@@ -2110,13 +2297,22 @@ def test_run_reclaims_confirmed_invite_prize_before_grand_prize_stop():
             assert not any("命中大奖" in message["title"] for message in obj.messages)
         return int(bool(history))
 
-    with patch.object(obj, "_read_page", return_value=(100, 2200.0)), \
+    def balance(_):
+        return 100, 27200.0 if confirmed_at_reclaim == [0, 1] else 2200.0
+
+    with patch.object(obj, "_read_page", side_effect=balance) as read_page, \
          patch.object(obj, "_reclaim_invites", side_effect=reclaim):
         result = obj._run()
     assert result["count"] == 1 and "大奖" in result["message"]
     assert confirmed_at_reclaim == [0, 1]
     assert session.post.call_count == 1 and obj.get_data("pending") is None
     assert obj.get_data("history")[0]["cost"] == 100
+    assert read_page.call_count == 4
+    progress, jackpot, settlement = obj.messages
+    assert "运行状态" in progress["title"] and "命中大奖" in jackpot["title"]
+    assert "临时邀请回收：已确认回收 1 个" in progress["text"]
+    for message in (progress, jackpot, settlement):
+        assert "当前余额：27,200 魔力" in message["text"]
 
 
 @pytest.mark.parametrize("failure_phase", ["initial", "after_confirmed_draw"])
@@ -2313,6 +2509,7 @@ def test_page_empty_state_is_serializable_and_makes_no_site_request():
     obj.init_plugin({})
     before = dict(obj.data)
     page = obj.get_page()
+    _assert_info_kpis(page)
     assert obj.data == before
     obj._session.assert_not_called()
     session.get.assert_not_called()
@@ -2347,21 +2544,22 @@ def test_page_separates_today_from_saved_history_and_excludes_unknown_results():
     before = dict(obj.data)
     with patch.object(module, "datetime", wraps=module.datetime) as clock, \
          patch.object(obj, "_read_page", return_value=(100, 1493810.25)), \
-         patch.object(obj, "_read_invites", return_value=7), \
+         patch.object(obj, "_read_invites", return_value=7) as read_invites, \
          patch.object(obj, "_reclaim_invites") as reclaim:
         clock.now.return_value = now
         page = obj.get_page()
     assert obj.data == before
     reclaim.assert_not_called()
+    read_invites.assert_not_called()
     session.get.assert_not_called()
     session.post.assert_not_called()
     session.close.assert_called_once()
     assert page[0]["component"] == "VAlert" and "待核对请求" in page[0]["props"]["text"]
     assert "未知奖品不计入统计" in page[0]["props"]["text"]
     info = _page_section(page, "🎰 我的抽奖信息")
+    _assert_info_kpis(page)
     assert "1,493,810.25" in str(info) and "状态：结果待核对" in str(info)
     assert "盈亏率 -25.0%" in str(info) and "-450" in str(info)
-    assert any(child.get("text") == "7" for child in _invite_card(page)["content"])
     for title, expected, pnl in [
         ("🎯 今日抽奖命中明细", {"魔力 100": 3, "临时邀请": 1, "限量纪念勋章": 1}, "-100"),
         ("🎯 历史抽奖命中明细", {"魔力 50": 1, "临时邀请": 2, "魔力 100": 3, "限量纪念勋章": 1}, "-450"),

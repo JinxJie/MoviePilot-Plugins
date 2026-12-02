@@ -326,10 +326,12 @@ class _InvitePage(HTMLParser):
                 self._select = control
             elif tag == "button":
                 self._button = control
+            for row in self._rows:
+                row["controls"].append(control)
         elif tag == "option" and self._select is not None and "disabled" not in attrs:
             self._select["options"].append(attrs.get("value", ""))
         if tag == "tr":
-            self._rows.append({"text": [], "temporary": False})
+            self._rows.append({"text": [], "temporary": False, "controls": []})
         href = attrs.get("href", "")
         if tag == "a" and "do=reclaim_invite" in href and "type=temporary" in href:
             for row in self._rows:
@@ -354,6 +356,8 @@ class _InvitePage(HTMLParser):
         if self._hidden:
             return
         self.text.append(data)
+        if self._select is not None:
+            self._select["text"].append(data)
         if self._button is not None:
             self._button["text"].append(data)
         for row in self._rows:
@@ -375,10 +379,26 @@ def parse_invites(html):
     )
     counts = {int(match.replace(",", "")) for pattern in patterns for match in re.findall(pattern, text)}
     for row in page.rows:
+        row_text = " ".join(" ".join(row["text"]).split())
         if row["temporary"]:
-            row_text = " ".join(" ".join(row["text"]).split())
             pattern = r"(?:当前|现有|已有|剩余|可用)(?:临时)?邀请(?:数量|数)?\s*[:：=]\s*" + number + r"(?![\d,.])"
             counts.update(int(value.replace(",", "")) for value in re.findall(pattern, row_text))
+        if re.search(r"回收\s*1\s*个邀请", row_text):
+            empty_selects = {
+                control["attrs"].get("form") for control in row["controls"]
+                if control["tag"] == "select" and "disabled" in control["attrs"]
+                and control["options"] == [""]
+                and " ".join("".join(control["text"]).split()) == "暂无可回收邀请"
+            }
+            empty_submits = {
+                control["attrs"].get("form") for control in row["controls"]
+                if control["tag"] == "input" and "disabled" in control["attrs"]
+                and control["attrs"].get("type", "").lower() == "submit"
+                and control["attrs"].get("name") == "submit"
+                and control["attrs"].get("value") == "暂无可回收邀请"
+            }
+            if (empty_selects & empty_submits) - {None, ""}:
+                counts.add(0)
     if len(counts) != 1:
         raise ValueError("无法唯一确认当前临时邀请数")
     return counts.pop()
@@ -536,9 +556,9 @@ class _InviteReclaimIncomplete(RuntimeError):
 
 class BaoziLottery(_PluginBase):
     plugin_name = "包子 幸运大转盘"
-    plugin_desc = "包子 幸运大转盘单抽/十连抽、魔力护栏、统计与结果通知；可选自动回收临时邀请"
+    plugin_desc = "包子幸运大转盘单抽/官方十连；支持定时或手动运行、魔力护栏、奖品统计、结果通知及自动清理中奖站内信；可选自动回收临时邀请（默认关闭）。抽奖消耗站点魔力。"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/baozilottery.png"
-    plugin_version = "3.0.6"
+    plugin_version = "3.0.7"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "baozilottery_"
@@ -1175,9 +1195,23 @@ class BaoziLottery(_PluginBase):
                     raise RuntimeError("站点已确认抽奖，但本地状态保存失败；已停止，请核对站点记录") from exc
                 invite_hit = any(number > 0 and "临时邀请" in name for name, number in prizes)
                 reclaim_if_enabled("抽中临时邀请" if invite_hit else "抽奖确认", force=invite_hit)
-                if self._notify_interval and completed // self._notify_interval > (completed - count) // self._notify_interval:
+                report_due = (self._notify_interval and
+                              completed // self._notify_interval > (completed - count) // self._notify_interval)
+                hits = [(name, number) for name, number in prizes if any(kw in name for kw in
+                        (part.strip() for part in self._big_prize_keywords.split(",")) if kw)]
+                notification_balance = "获取失败"
+                if self._notify and (report_due or hits):
+                    try:
+                        _, balance = self._read_page(session)
+                        notification_balance = format_magic(balance)
+                        last_balance = balance
+                    except (RuntimeError, *_REQUEST_ERRORS) as exc:
+                        logger.warning("包子抽奖通知余额读取失败：%s", type(exc).__name__)
+                if report_due:
                     self._notify_result("包子 幸运大转盘 · 运行状态",
-                                        [f"📡 已抽：{completed} 次", f"📨 临时邀请回收：{reclaim_status}",
+                                        [f"📡 已抽：{completed} 次",
+                                         f"💰 当前余额：{notification_balance} 魔力",
+                                         f"📨 临时邀请回收：{reclaim_status}",
                                          "🎁 本区间奖品：",
                                          *(f"• {name} ×{n}" for name, n in segment.items())])
                     segment.clear()
@@ -1185,13 +1219,16 @@ class BaoziLottery(_PluginBase):
                             completed, progress_target,
                             "、".join(f"{name}×{n}" for name, n in prizes),
                             count * cost, format_magic(magic), format_magic(spent), format_magic(won), reclaim_status)
-                hits = [name for name, _ in prizes if any(kw in name for kw in
-                        (part.strip() for part in self._big_prize_keywords.split(",")) if kw)]
                 if hits:
-                    self._notify_result("包子 幸运大转盘 · 命中大奖",
-                                        [f"🏆 {name}" for name in hits] + [f"🎲 本轮已抽：{completed} 次"])
+                    self._notify_result("🎉 包子 幸运大转盘 · 命中大奖！",
+                                        ["🎊 欧气拉满，大奖到手！", "",
+                                         *(f"🏆 恭喜抽中：{name} ×{number}" for name, number in hits), "",
+                                         f"🎲 本轮已抽：{completed} 次",
+                                         f"💰 当前余额：{notification_balance} 魔力", "",
+                                         "🛑 大奖到手，已按设置停止本轮抽奖。" if self._grand_stop else
+                                         "✨ 这一刻，值得好好庆祝！"])
                     if self._grand_stop:
-                        reason = "命中大奖，已止损"
+                        reason = "命中大奖，已按设置停止"
                         break
                 if self._continuous or completed < limit:
                     gap_seconds = duration_ms / 1000 if duration_ms is not None else self._interval
@@ -1384,7 +1421,6 @@ class BaoziLottery(_PluginBase):
 
     def get_page(self):
         balance = "获取失败"
-        invites = "获取失败"
         if self._cookie_source == "site" or self._cookie:
             session = None
             try:
@@ -1394,10 +1430,6 @@ class BaoziLottery(_PluginBase):
                     balance = format_magic(balance)
                 except RuntimeError:
                     logger.warning("包子首页读取实时魔力失败")
-                try:
-                    invites = self._read_invites(session)
-                except RuntimeError:
-                    logger.warning("包子首页读取实时临时邀请失败")
             except Exception:
                 logger.warning("包子首页创建站点会话失败")
             finally:
@@ -1526,13 +1558,11 @@ class BaoziLottery(_PluginBase):
 
         kpis = [
             ("💰", "当前魔力（实时）", balance, "info", "打开首页时读取"),
-            ("📨", "当前临时邀请（实时）", invites, "info", "站点当前库存"),
             ("🎲", "累计抽奖", format_magic(summary["count"]), "", "已确认结果累计"),
             ("📈", "今日盈亏", signed_magic(today_summary["pnl"]), pnl_color(today_summary["pnl"]),
              "盈亏率 " + pnl_rate(today_summary["pnl"], today_summary["cost"])),
             ("📊", "累计总盈亏", signed_magic(summary["pnl"]), pnl_color(summary["pnl"]),
              "盈亏率 " + pnl_rate(summary["pnl"], summary["cost"])),
-            ("🎯", "中奖次数", format_magic(stats["中奖次数"]), "", "不含谢谢参与"),
         ]
         run_rows = []
         for item in reversed(history[-20:]):
@@ -1555,7 +1585,7 @@ class BaoziLottery(_PluginBase):
             {"component": "VRow", "content": [{"component": "VCol", "props": {"cols": 12}, "content": [
                 section("🎰 我的抽奖信息", "primary", [
                     {"component": "VRow", "props": {"dense": True}, "content": [
-                        {"component": "VCol", "props": {"cols": 6, "md": 4, "lg": 2},
+                        {"component": "VCol", "props": {"cols": 6, "md": 3, "lg": 3},
                          "content": [kpi_card(*item)]} for item in kpis]},
                     {"component": "div", "props": {"class": "text-caption text-medium-emphasis mt-2", "style": "overflow-wrap:anywhere"},
                      "text": f"🕐 最近记录：{last_time} · 状态：{status}"},
