@@ -788,6 +788,17 @@ def test_site_prize_rules_report_hits_not_inventory():
     assert "邀请" not in totals and "VIP天数" not in totals and "改名卡" not in totals
 
 
+@pytest.mark.parametrize("duration,days", [
+    ("7天", 7), ("7 天", 7), ("7 Day(s)", 7), ("7 Day", 7),
+    ("7 Days", 7), ("7 day(s)", 7), ("1.5 DAYS", 1.5),
+    ("", 0), ("7 daylight", 0),
+])
+def test_rainbow_id_duration_formats(duration, days):
+    totals = module.prize_stats([(f"彩虹 ID {duration}", 5)])
+    assert totals["彩虹ID中奖次数"] == 5
+    assert totals["彩虹ID天数"] == days * 5
+
+
 def test_conversion_requires_explicit_magic_in_response():
     prizes, magic = module.parse_prizes("5次 邀请<br>2次 VIP 7天<br>"
                                         "2次 勋章<br>1次 改名卡", bulk=True)
@@ -1351,14 +1362,17 @@ def test_lifecycle_and_proxy():
     obj, session = plugin([])
     form, defaults = obj.get_form()
     assert form and defaults["enabled"] is False and defaults["onlyonce"] is False
+    assert defaults["use_system_proxy"] is False
     assert defaults["big_prize_keywords"] == obj._big_prize_keywords == "1000000,勋章"
+    assert module.BaoziLottery()._proxy_value() == ""
     obj.init_plugin({"big_prize_keywords": "自定义奖品"})
     assert obj._big_prize_keywords == "自定义奖品"
     assert obj.get_api()[0]["methods"] == ["POST"]
     assert obj.get_api()[0]["auth"] == "bear"
     assert obj.get_command() == [] and obj.get_service() == []
+    assert obj._proxy_value() == ""
+    obj.init_plugin({"cookie": "test=value", "enabled": True, "use_system_proxy": True})
     assert obj._proxy_value() == "http://proxy.invalid"
-    obj.init_plugin({"cookie": "test=value", "enabled": True})
     assert obj.get_state() and obj.get_service()
     obj.stop_service()
 
@@ -2635,13 +2649,18 @@ def test_page_separates_today_from_saved_history_and_excludes_unknown_results():
     assert "谢谢参与 3 次" in str(_page_section(page, "🎯 历史抽奖命中明细"))
 
 
-def test_page_overview_keeps_baozi_prize_categories_and_units():
+@pytest.mark.parametrize("rainbow_prize", ["彩虹ID 7天", "彩虹 ID 7 Day(s)"])
+@pytest.mark.parametrize("persisted", [False, True])
+def test_page_overview_keeps_baozi_prize_categories_and_units(rainbow_prize, persisted):
     obj, _ = plugin([], cookie="")
     obj.save_data("history", [{"count": 12, "cost": 1200, "magic": 0, "prizes": [
-        ["临时邀请", 2], ["永久邀请", 1], ["彩虹ID 7天", 2], ["VIP 30天", 1],
+        ["临时邀请", 2], ["永久邀请", 1], [rainbow_prize, 2], ["VIP 30天", 1],
         ["勋章", 1], ["改名卡", 1], ["补签卡", 1], ["上传量 1.5 GB", 1],
         ["上传量奖励", 1], ["神秘奖品", 1],
     ]}])
+    if persisted:
+        obj.save_data("statistics", obj._draw_statistics(obj.get_data("history")))
+        obj.save_data("history", [])
     page = obj.get_page()
     overview = _page_section(page, "🏆 奖品总览")
     values = {}
@@ -2886,3 +2905,241 @@ def test_page_nonwinning_rounds_keep_costs_without_fabricating_prize_chart():
     assert "谢谢参与 10 次" in str(card) and "-1,000" in str(card)
     assert not any(node.get("component") == "VApexChart" for node in _invite_nodes(page))
     assert _page_table_rows(card) == [["暂无记录"]]
+
+
+def test_ui_schema_reuses_native_fields_without_disclosing_secrets():
+    obj, session = plugin([], cookie="cookie=private", proxy="http://secret@proxy.invalid")
+    payload = obj._dashboard()
+    schema = payload["schema"]
+    fields = [field for section in schema["sections"] for field in section["fields"]]
+    assert len(fields) == 20
+    assert {field["model"] for field in fields} == set(obj.get_form()[1])
+    assert schema["defaults"] == obj.get_form()[1] and len(schema["notices"]) == 2
+    text = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+    assert "cookie=private" not in text and "secret@proxy.invalid" not in text
+    assert session.gets == 0 and not session.posts
+    assert obj.get_render_mode() == ("vue", "dist/assets")
+    assert obj.get_sidebar_nav()[0]["permission"] == "admin"
+    routes = {item["path"]: item for item in obj.get_api()}
+    assert routes["/dashboard"]["methods"] == ["GET"] and routes["/start"]["methods"] == ["POST"]
+    assert all(item["auth"] == "bear" for item in routes.values())
+
+
+def test_dashboard_uses_saved_totals_and_does_not_count_pending_results():
+    obj, session = plugin([], cookie="")
+    today = module.datetime.now().strftime("%Y-%m-%d")
+    totals = {"rounds": 24, "count": 128, "cost": 12800, "magic": 4600,
+              "prizes": {"魔力 100": 46, "谢谢参与": 82}}
+    obj.save_data("statistics", {"total": totals, "days": {today: totals}, "last_sequence": 24})
+    obj.save_data("pending", {"time": today, "count": 10, "cost": 100, "cookie": "private"})
+    before = dict(obj.data)
+    result = obj._dashboard()
+    assert result["total"]["pnl"] == -8200 and result["today_summary"]["count"] == 128
+    assert len(result["days"]) == 7 and all(day["pnl"] == 0 for day in result["days"][:-1])
+    assert result["days"][-1]["date"] == today and result["days"][-1]["pnl"] == -8200
+    assert result["statistics_days"] == [{"date": today, "count": 128, "cost": 12800,
+                                            "magic": 4600, "pnl": -8200, "rounds": 24}]
+    assert result["history"] == [] and result["last_run"] is None
+    assert result["status"] == "结果待核对" and set(result["pending"]) == {"time", "count", "cost"}
+    assert obj.data == before and session.gets == 0 and session.posts == []
+
+
+def test_dashboard_history_is_newest_first_with_round_counts_and_limit():
+    obj, _ = plugin([], cookie="")
+    obj.save_data("history", [{"time": f"2026-01-{index:03d}", "count": 10,
+                               "cost": 1000, "magic": 200, "prizes": [["魔力 20", 10]],
+                               "sequence": index, "internal": "private"}
+                              for index in range(1, 202)])
+    result = obj._dashboard()
+    assert result["total"]["count"] == 2010 and len(result["history"]) == 200
+    assert result["history"][0]["sequence"] == 201 and result["history"][-1]["sequence"] == 2
+    assert result["history"][0]["count"] == 10 and result["history"][0]["pnl"] == -800
+    assert "internal" not in result["history"][0]
+    assert all(module.datetime.strptime(item["date"], "%Y-%m-%d").strftime("%Y-%m-%d") == item["date"]
+               for item in result["statistics_days"])
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_dashboard_statistics_days_includes_reconciled_history_without_writing(cached):
+    obj, session = plugin([], cookie="")
+    obj.save_data("history", [
+        {"time": "2026-11-01T10:00:00", "sequence": 1, "count": 10,
+         "cost": 1000, "magic": 700, "prizes": []},
+        {"time": "2026-12-02T10:00:00", "sequence": 2, "count": 2,
+         "cost": 200, "magic": 350, "prizes": []},
+    ])
+    if cached:
+        obj.save_data("statistics", obj._draw_statistics(obj.get_data("history")[:1]))
+    before = dict(obj.data)
+
+    result = obj._dashboard()
+
+    assert result["statistics_days"] == [
+        {"date": "2026-11-01", "rounds": 1, "count": 10, "cost": 1000,
+         "magic": 700, "pnl": -300},
+        {"date": "2026-12-02", "rounds": 1, "count": 2, "cost": 200,
+         "magic": 350, "pnl": 150},
+    ]
+    for field in ("rounds", "count", "cost", "magic", "pnl"):
+        assert sum(day[field] for day in result["statistics_days"]) == result["total"][field]
+    assert obj.data == before and session.gets == 0 and session.posts == []
+
+
+def test_dashboard_statistics_days_uses_saved_history_independent_totals():
+    obj, _ = plugin([], cookie="")
+    persisted_days = {
+        "2026-12-01": {"rounds": 2, "count": 20, "cost": 2000, "magic": 500,
+                        "prizes": {"魔力 250": 2}},
+        "2026-10-01": {"rounds": 3, "count": 30, "cost": 3000, "magic": 600,
+                        "prizes": {"魔力 200": 3}},
+        "2025-01-01": {"rounds": 1, "count": 10, "cost": 1000, "magic": 100,
+                        "prizes": {"魔力 100": 1}},
+        "2026-01-001": {"rounds": 9, "count": 90, "cost": 9000, "magic": 900},
+        "2026-02-30": {"rounds": 8, "count": 80, "cost": 8000, "magic": 800},
+    }
+    obj.save_data("statistics", {"total": {"rounds": 6, "count": 60, "cost": 6000, "magic": 1200,
+                                            "prizes": {}},
+                                  "days": persisted_days, "last_sequence": 205})
+    obj.save_data("history", [{"time": "2026-12-02T12:00:00", "sequence": 205,
+                                "count": 1, "cost": 100, "magic": 0, "prizes": []}])
+    obj.save_data("pending", {"time": "2026-12-02T12:01:00", "count": 10, "cost": 100})
+    before = dict(obj.data)
+
+    result = obj._dashboard()
+
+    assert [item["date"] for item in result["statistics_days"]] == [
+        "2025-01-01", "2026-10-01", "2026-12-01"]
+    assert result["statistics_days"][0] == {"date": "2025-01-01", "count": 10,
+                                               "cost": 1000, "magic": 100, "pnl": -900,
+                                               "rounds": 1}
+    assert all(set(item) == {"date", "count", "cost", "magic", "pnl", "rounds"}
+               for item in result["statistics_days"])
+    assert obj.data == before
+
+
+def test_dashboard_balance_only_refreshes_explicitly_and_cache_resets_on_reload():
+    obj, session = plugin([])
+    session.close = MagicMock()
+    assert obj._dashboard()["balance"] is None and session.gets == 0
+    result = obj._dashboard(refresh_balance=True)
+    assert result["balance"] == 2200 and result["balance_error"] is None and result["balance_at"]
+    assert session.gets == 1
+    session.close.assert_called_once()
+    assert obj._dashboard()["balance"] == 2200 and session.gets == 1
+    obj.init_plugin({"cookie": "different=value"})
+    assert obj._dashboard()["balance"] is None and session.gets == 1 and not session.posts
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_dashboard_balance_failure_is_redacted_without_hiding_statistics(configured):
+    obj, session = plugin([], cookie="private=value" if configured else "")
+    obj._session = MagicMock(side_effect=RuntimeError("private=value"))
+    result = obj._dashboard(refresh_balance=True)
+    assert result["balance"] is None and result["balance_at"] is None and result["balance_error"]
+    assert "private=value" not in json.dumps(result)
+    assert result["total"]["count"] == 0 and result["history"] == []
+    assert result["statistics_days"] == []
+    assert obj._session.call_count == int(configured) and not session.posts
+
+
+def test_dashboard_discards_balance_from_old_configuration():
+    obj, session = plugin([])
+
+    def reload(_):
+        obj.init_plugin({"cookie": "new=value"})
+        return 100, 9999
+
+    obj._read_page = reload
+    result = obj._dashboard(refresh_balance=True)
+    assert result["balance"] is None and result["balance_at"] is None and not session.posts
+
+
+def test_dashboard_schedule_uses_cron_and_reports_invalid_schedule(monkeypatch):
+    obj, session = plugin([], enabled=True)
+    scheduled = module.datetime.now().astimezone() + module.timedelta(hours=1)
+    trigger = types.SimpleNamespace(get_next_fire_time=lambda previous, now: scheduled)
+    monkeypatch.setattr(module.CronTrigger, "from_crontab", lambda value, **kwargs: trigger)
+    assert obj._dashboard()["next_run"] == scheduled.isoformat()
+    monkeypatch.setattr(module.CronTrigger, "from_crontab", MagicMock(side_effect=ValueError("bad")))
+    result = obj._dashboard()
+    assert result["next_run"] is None and result["schedule_error"]
+    obj.init_plugin({"enabled": False})
+    assert obj._dashboard()["next_run"] is None and session.gets == 0
+
+
+def test_ui_start_returns_before_execution_and_stop_cancels_queued_draw(monkeypatch):
+    obj, session = plugin([])
+    workers = []
+
+    def thread(**kwargs):
+        workers.append(kwargs)
+        return types.SimpleNamespace(start=lambda: None)
+
+    monkeypatch.setattr(module.threading, "Thread", thread)
+    assert obj._start_run()["success"] and obj._dashboard()["running"] and session.posts == []
+    assert not obj._start_run()["success"] and len(workers) == 1
+    assert obj._stop_run()["success"] and obj._stop_requested.is_set()
+    workers[0]["target"](*workers[0]["args"])
+    assert not session.posts and not obj._dashboard()["running"] and not obj._stop_requested.is_set()
+
+
+def test_ui_queued_run_is_cancelled_on_config_change(monkeypatch):
+    obj, session = plugin([])
+    workers = []
+    monkeypatch.setattr(module.threading, "Thread", lambda **kwargs: (
+        workers.append(kwargs) or types.SimpleNamespace(start=lambda: None)))
+    assert obj._start_run()["success"]
+    obj.init_plugin({"cookie": "new=value"})
+    workers[0]["target"](*workers[0]["args"])
+    assert session.gets == 0 and session.posts == []
+    assert not obj._ui_starting and not obj._lock.locked()
+
+
+def test_ui_start_reports_thread_failure_and_restores_state(monkeypatch):
+    obj, session = plugin([])
+    monkeypatch.setattr(module.threading, "Thread", MagicMock(side_effect=RuntimeError("no thread")))
+    assert not obj._start_run()["success"]
+    assert not obj._dashboard()["running"] and not session.posts
+
+
+def test_ui_completion_reports_failure_without_copying_internal_error(monkeypatch):
+    obj, session = plugin([])
+    workers = []
+    monkeypatch.setattr(module.threading, "Thread", lambda **kwargs: (
+        workers.append(kwargs) or types.SimpleNamespace(start=lambda: None)))
+    obj._run_for_generation = MagicMock(return_value={"success": False, "message": "private=value"})
+    assert obj._start_run()["success"]
+    workers[0]["target"](*workers[0]["args"])
+    result = obj._dashboard()
+    assert not result["running"] and not result["last_result"]["success"]
+    assert "private=value" not in json.dumps(result)
+    obj.init_plugin({})
+    assert obj._dashboard()["last_result"] is None and session.posts == []
+
+
+@pytest.mark.parametrize("cron,valid", [
+    ("0 10 * * *", True), ("*/15 8-18 * * mon-fri", True),
+    ("99 25 * * *", False), ("0 10 * *", False), ("a b c d e", False),
+])
+def test_ui_schedule_validation_uses_real_parser_without_saving_or_network(monkeypatch, cron, valid):
+    from apscheduler.triggers.cron import CronTrigger
+
+    monkeypatch.setattr(module, "CronTrigger", CronTrigger)
+    obj, session = plugin([])
+    before = dict(obj.data)
+    result = obj._validate_schedule(cron)
+    assert result["valid"] is valid
+    assert bool(result["message"]) is not valid
+    assert obj.data == before and session.gets == 0 and not session.posts
+
+
+def test_dashboard_next_run_matches_host_timezone(monkeypatch):
+    from apscheduler.triggers.cron import CronTrigger
+
+    monkeypatch.setattr(module, "CronTrigger", CronTrigger)
+    monkeypatch.setattr(module.settings, "TZ", "Asia/Tokyo", raising=False)
+    obj, session = plugin([], enabled=True, cron="0 10 * * *")
+    scheduled = module.datetime.fromisoformat(obj._dashboard()["next_run"])
+    assert scheduled.hour == 10 and scheduled.minute == 0
+    assert scheduled.utcoffset() == module.timedelta(hours=9)
+    assert session.gets == 0 and not session.posts
