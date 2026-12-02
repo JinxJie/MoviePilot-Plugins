@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x2="0" y2="1"><stop stop-color="#f5e7c9"/><stop offset="1" stop-color="#e4c99c"/></linearGradient>
+    <filter id="shadow" x="-.2" y="-.2" width="1.4" height="1.5"><feDropShadow dx="0" dy="12" stdDeviation="12" flood-color="#593a28" flood-opacity=".22"/></filter>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <g filter="url(#shadow)">
+    <rect x="104" y="91" width="304" height="325" rx="34" fill="#17483d"/>
+    <path d="M104 148q0-57 57-57h190q57 0 57 57v36H104z" fill="#bd3439"/>
+    <path d="M184 75v63M328 75v63" stroke="#f4dba9" stroke-width="18" stroke-linecap="round"/>
+    <rect x="143" y="210" width="226" height="168" rx="22" fill="#f8f0dc"/>
+    <path d="M241 224h30v154h-30z" fill="#bd3439"/>
+    <path d="M256 228c-53-2-63-48-37-55 22-6 37 21 37 55zm0 0c53-2 63-48 37-55-22-6-37 21-37 55z" fill="#e0bd77" stroke="#f3dba7" stroke-width="6"/>
+    <path d="M174 263h26m-13-13v26M312 328h26m-13-13v26" stroke="#d4aa63" stroke-width="7" stroke-linecap="round"/>
+  </g>
+  <text x="256" y="466" text-anchor="middle" font-family="Arial,sans-serif" font-size="23" font-weight="700" letter-spacing="5" fill="#17483d">KEEPFRDS</text>
+</svg>
