@@ -558,7 +558,7 @@ class BaoziLottery(_PluginBase):
     plugin_name = "包子 幸运大转盘"
     plugin_desc = "包子幸运大转盘单抽/官方十连；支持定时或手动运行、魔力护栏、奖品统计、结果通知及自动清理中奖站内信；可选自动回收临时邀请（默认关闭）。抽奖消耗站点魔力。"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/baozilottery.png"
-    plugin_version = "3.0.7"
+    plugin_version = "3.0.8"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "baozilottery_"
@@ -567,6 +567,8 @@ class BaoziLottery(_PluginBase):
     BASE = "https://p.t-baozi.cc"
     MAX_RECLAIM = 100
     RECLAIM_RETRY_SECONDS = 60
+    RECLAIM_VERIFY_RETRIES = 2
+    RECLAIM_VERIFY_DELAY = 3
 
     def __init__(self):
         super().__init__()
@@ -758,7 +760,7 @@ class BaoziLottery(_PluginBase):
         reclaimed = 0
         while count > 0 and reclaimed < self.MAX_RECLAIM:
             if reclaimed:
-                self._stop_requested.wait(max(3, self._interval))
+                self._stop_requested.wait(max(10, self._interval))
             with self._submit_lock:
                 if stopped():
                     logger.info("包子邀请回收中止：回收已关闭、收到停止请求或配置已变更，已确认回收 %s 个", reclaimed)
@@ -785,15 +787,47 @@ class BaoziLottery(_PluginBase):
             location = str((getattr(response, "headers", None) or {}).get("Location", ""))
             if "login.php" in location or "login.php" in str(getattr(response, "url", "")):
                 raise _InviteReclaimIncomplete("临时邀请回收登录失效，已停止本轮回收", reclaimed)
-            logger.info("包子临时邀请回收核验：重新读取库存，期望剩余 %s 个", count - 1)
-            try:
-                after, next_form = self._read_invite_snapshot(session)
-            except RuntimeError as exc:
+            expected = count - 1
+            last_observed = None
+            last_error = None
+            verify_attempts = self.RECLAIM_VERIFY_RETRIES + 1
+            for attempt in range(1, verify_attempts + 1):
+                if attempt > 1:
+                    if stopped():
+                        raise _InviteReclaimIncomplete(
+                            f"临时邀请回收后库存复核已中止（预期剩余 {expected} 个），已停止本轮回收",
+                            reclaimed,
+                        )
+                    self._stop_requested.wait(self.RECLAIM_VERIFY_DELAY)
+                    if stopped():
+                        raise _InviteReclaimIncomplete(
+                            f"临时邀请回收后库存复核已中止（预期剩余 {expected} 个），已停止本轮回收",
+                            reclaimed,
+                        )
+                logger.info("包子临时邀请回收核验读取：预期剩余=%s，尝试=%s/%s",
+                            expected, attempt, verify_attempts)
+                try:
+                    after, next_form = self._read_invite_snapshot(session)
+                except RuntimeError as exc:
+                    last_error = str(exc)
+                    logger.warning("包子临时邀请回收核验读取失败：预期剩余=%s，尝试=%s/%s；%s",
+                                   expected, attempt, verify_attempts, exc)
+                    continue
+                last_observed = after
+                last_error = None
+                if after == expected:
+                    break
+                logger.warning("包子临时邀请回收核验暂未匹配：预期剩余=%s，观测数量=%s，尝试=%s/%s",
+                               expected, after, attempt, verify_attempts)
+            else:
+                observed = "未知" if last_observed is None else f"{last_observed} 个"
+                details = f"预期剩余 {expected} 个，最后观测数量 {observed}；只读复核 {verify_attempts} 次"
+                if last_error:
+                    details += f"，最后读取失败：{last_error}"
                 raise _InviteReclaimIncomplete(
-                    f"临时邀请回收结果未知，无法读取回收后库存（{exc}），已停止本轮回收", reclaimed
-                ) from None
-            if after != count - 1:
-                raise _InviteReclaimIncomplete("临时邀请数量未按预期减少 1 个，已停止本轮回收，请在站点核对", reclaimed)
+                    f"临时邀请回收库存复核未通过（{details}），已停止本轮回收，请在站点核对",
+                    reclaimed,
+                )
             reclaimed += 1
             count, form = after, next_form
             logger.info("包子临时邀请已确认回收：本轮 %s 个，当前剩余 %s 个", reclaimed, count)
