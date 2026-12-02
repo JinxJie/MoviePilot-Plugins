@@ -6,7 +6,7 @@ import threading
 import time
 from collections import Counter
 from contextvars import copy_context
-from datetime import date, datetime, timedelta
+from datetime import datetime
 from decimal import Decimal
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
@@ -512,7 +512,7 @@ def prize_stats(prizes):
             totals["邀请中奖次数"] += count
         elif "彩虹" in name:
             totals["彩虹ID中奖次数"] += count
-            days = re.search(r"(\d+(?:\.\d+)?)\s*(?:天|days?\b)", name, re.IGNORECASE)
+            days = re.search(r"(\d+(?:\.\d+)?)\s*天", name)
             if days:
                 totals["彩虹ID天数"] += float(days.group(1)) * count
         elif "VIP" in name:
@@ -592,23 +592,14 @@ class BaoziLottery(_PluginBase):
         self._notify = True
         self._clean_mail = False
         self._auto_reclaim = False
-        self._use_system_proxy = False
+        self._use_system_proxy = True
         self._proxy = ""
-        self._ui_balance = None
-        self._ui_balance_error = "尚未查询实时魔力"
-        self._ui_balance_at = None
-        self._ui_starting = False
-        self._ui_last_result = None
 
     def init_plugin(self, config=None):
         with self._submit_lock:
             config = config or {}
             self._run_generation += 1
-            self._ui_balance = None
-            self._ui_balance_error = "尚未查询实时魔力"
-            self._ui_balance_at = None
-            self._ui_last_result = None
-            if self._lock.locked() or self._ui_starting:
+            if self._lock.locked():
                 self._stop_requested.set()
             else:
                 self._stop_requested.clear()
@@ -630,7 +621,7 @@ class BaoziLottery(_PluginBase):
             self._notify = bool(config.get("notify", True))
             self._clean_mail = bool(config.get("clean_mail", False))
             self._auto_reclaim = bool(config.get("auto_reclaim", False))
-            self._use_system_proxy = bool(config.get("use_system_proxy", False))
+            self._use_system_proxy = bool(config.get("use_system_proxy", True))
             self._proxy = str(config.get("proxy") or "").strip()
             logger.info("包子自动回收配置：%s，Cookie 来源=%s，触发方式=%s",
                         "开启" if self._auto_reclaim else "关闭", self._cookie_source,
@@ -884,35 +875,6 @@ class BaoziLottery(_PluginBase):
             statistics["last_sequence"] = max(statistics["last_sequence"], sequence)
         return statistics
 
-    @staticmethod
-    def _statistics_days(statistics):
-        """
-        将已补算的逐日累计转换为工作台日期序列。
-
-        只接受可解析且规范化为 YYYY-MM-DD 的日期键；历史数据中的异常键
-        被忽略，不影响仪表盘读取，也不触发存储写入。
-        """
-        days = statistics.get("days") if isinstance(statistics, dict) else None
-        if not isinstance(days, dict):
-            return []
-        result = []
-        for day in sorted(key for key in days if isinstance(key, str)):
-            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
-                continue
-            try:
-                if date.fromisoformat(day).isoformat() != day:
-                    continue
-            except (TypeError, ValueError, OverflowError):
-                continue
-            totals = days[day]
-            if not isinstance(totals, dict):
-                continue
-            cost, magic = totals.get("cost", 0), totals.get("magic", 0)
-            result.append({"date": day, "count": totals.get("count", 0),
-                           "cost": cost, "magic": magic, "pnl": magic - cost,
-                           "rounds": totals.get("rounds", 0)})
-        return result
-
     def _paid(self, session, bulk):
         path = "/plugin/lucky-draw-bulk" if bulk else "/plugin/lucky-draw"
         started = time.monotonic()
@@ -1111,15 +1073,7 @@ class BaoziLottery(_PluginBase):
         return len(deleted)
 
     def _run(self):
-        return self._run_for_generation()
-
-    def _run_for_generation(self, expected_generation=None):
-        """
-        在提交锁内核对排队任务代际，再执行既有抽奖流程。
-        """
         with self._submit_lock:
-            if expected_generation is not None and expected_generation != self._run_generation:
-                return {"success": False, "message": "配置已变更，取消排队任务"}
             if not self._lock.acquire(blocking=False):
                 return {"success": False, "message": "已有任务运行中"}
             generation = self._run_generation
@@ -1409,44 +1363,9 @@ class BaoziLottery(_PluginBase):
         result = self._run()
         return result["success"], result["message"]
 
-    def _start_run(self):
-        """
-        为交互页面排队一次任务，避免 HTTP 请求等待整轮抽奖。
-        """
-        with self._submit_lock:
-            if self._lock.locked() or self._ui_starting:
-                return {"success": False, "message": "已有任务运行中"}
-            generation = self._run_generation
-            self._ui_starting = True
-            self._ui_last_result = None
-            self._stop_requested.clear()
-
-            def run():
-                try:
-                    result = self._run_for_generation(expected_generation=generation)
-                    with self._submit_lock:
-                        if generation == self._run_generation:
-                            self._ui_last_result = {"success": bool(result.get("success")),
-                                                    "message": "执行结束，请查看本轮记录" if result.get("success")
-                                                    else "本轮未正常完成，请查看插件日志与待核对提示"}
-                finally:
-                    with self._submit_lock:
-                        self._ui_starting = False
-                        if not self._lock.locked():
-                            self._stop_requested.clear()
-
-            try:
-                threading.Thread(target=copy_context().run, args=(run,),
-                                 daemon=True, name="baozi-lottery-ui").start()
-            except RuntimeError:
-                self._ui_starting = False
-                logger.warning("包子页面任务线程启动失败")
-                return {"success": False, "message": "任务启动失败，请稍后重试"}
-        return {"success": True, "message": "已安排执行，请查看运行状态与记录"}
-
     def _stop_run(self):
         with self._submit_lock:
-            if not self._lock.locked() and not self._ui_starting:
+            if not self._lock.locked():
                 return {"success": False, "message": "当前没有运行中的抽奖"}
             self._stop_requested.set()
         return {"success": True, "message": "已请求停止当前抽奖"}
@@ -1467,141 +1386,7 @@ class BaoziLottery(_PluginBase):
 
     def get_api(self):
         return [{"path": "/run", "endpoint": self._run, "methods": ["POST"], "auth": "bear"},
-                {"path": "/stop", "endpoint": self._stop_run, "methods": ["POST"], "auth": "bear"},
-                {"path": "/start", "endpoint": self._start_run, "methods": ["POST"], "auth": "bear"},
-                {"path": "/schedule", "endpoint": self._validate_schedule, "methods": ["GET"], "auth": "bear"},
-                {"path": "/dashboard", "endpoint": self._dashboard, "methods": ["GET"], "auth": "bear"}]
-
-    @staticmethod
-    def _validate_schedule(cron: str):
-        """
-        使用宿主同款 Cron 解析器只读校验表达式，不保存配置。
-
-        :param cron: 五段定时表达式
-        :return: 校验结果与不包含内部异常的提示
-        """
-        try:
-            CronTrigger.from_crontab(cron)
-        except (ValueError, TypeError):
-            return {"valid": False, "message": "定时表达式无效，请检查分钟、小时、日期、月份与星期范围"}
-        return {"valid": True, "message": ""}
-
-    @staticmethod
-    def get_render_mode():
-        """
-        声明完整工作台与配置页的 Vue 联邦资源目录。
-        """
-        return "vue", "dist/assets"
-
-    @staticmethod
-    def get_sidebar_nav():
-        """
-        将工作台注册到主界面，插件内导航切换四个页面。
-        """
-        return [{"nav_key": "main", "title": "包子幸运工作台", "icon": "mdi-slot-machine",
-                 "section": "system", "permission": "admin", "order": 50}]
-
-    def _ui_schema(self):
-        """
-        从原生配置定义生成前端字段，保持默认值、说明及边界一致。
-        """
-        form, defaults = self.get_form()
-        sections, notices = [], []
-
-        def walk(node, fields):
-            component, props = node.get("component"), node.get("props", {})
-            if "model" in props:
-                fields.append({"component": component, **props})
-            if component == "VAlert" and props.get("text"):
-                notices.append(props["text"])
-            for child in node.get("content", []):
-                if isinstance(child, dict):
-                    walk(child, fields)
-
-        for card in form[0]["content"]:
-            fields = []
-            walk(card, fields)
-            title = card["content"][0]["content"][-1]["text"]
-            if fields:
-                sections.append({"title": title, "fields": fields})
-        return {"sections": sections, "defaults": defaults, "notices": notices}
-
-    def _dashboard(self, refresh_balance: bool = False):
-        """
-        返回已确认的本地统计；仅显式刷新时读取站点魔力。
-
-        :param refresh_balance: 是否只读查询站点实时魔力，不触发消费
-        :return: 不包含 Cookie、代理凭据或原始站点响应的工作台快照
-        """
-        now = datetime.now().astimezone()
-        today = now.date().isoformat()
-        history = self._stored("history", [])
-        statistics = self._draw_statistics(history)
-
-        def summarize(totals):
-            prizes = totals.get("prizes", {})
-            cost, magic = totals.get("cost", 0), totals.get("magic", 0)
-            return {"rounds": totals.get("rounds", 0), "count": totals.get("count", 0),
-                    "cost": cost, "magic": magic, "pnl": magic - cost,
-                    "prizes": prizes, "stats": prize_stats(prizes.items())}
-
-        if refresh_balance:
-            generation = self._run_generation
-            balance, error = None, None
-            session = None
-            try:
-                if self._cookie_source != "site" and not self._cookie:
-                    error = "未配置站点 Cookie"
-                else:
-                    session = self._session()
-                    _, balance = self._read_page(session)
-            except _REQUEST_ERRORS + (RuntimeError, ValueError, TypeError):
-                error = "实时魔力读取失败，请检查站点登录与网络配置"
-                logger.warning("包子工作台读取实时魔力失败")
-            finally:
-                if session is not None:
-                    session.close()
-            with self._submit_lock:
-                if generation == self._run_generation:
-                    self._ui_balance = balance
-                    self._ui_balance_error = error
-                    self._ui_balance_at = now.isoformat() if balance is not None else None
-
-        next_run = None
-        schedule_error = None
-        if self._enabled and (self._cookie_source == "site" or self._cookie):
-            try:
-                trigger = CronTrigger.from_crontab(self._cron, timezone=getattr(settings, "TZ", None))
-                scheduled = trigger.get_next_fire_time(None, now)
-                next_run = scheduled.isoformat() if scheduled is not None else None
-            except (ValueError, TypeError, AttributeError):
-                schedule_error = "无法计算下次执行时间，请检查定时表达式"
-        pending = self.get_data("pending")
-        pending_info = ({key: pending.get(key) for key in ("time", "count", "cost")}
-                        if isinstance(pending, dict) else None)
-        running = self._lock.locked() or self._ui_starting
-        days = []
-        for offset in range(6, -1, -1):
-            day = (now.date() - timedelta(days=offset)).isoformat()
-            totals = summarize(statistics["days"].get(day, {}))
-            days.append({"date": day, **{key: totals[key] for key in ("count", "cost", "magic", "pnl", "rounds")}})
-        records = []
-        for item in reversed(history[-200:]):
-            record = {key: item.get(key) for key in ("time", "count", "cost", "magic", "prizes", "sequence")}
-            record["pnl"] = item.get("magic", 0) - item.get("cost", 0)
-            records.append(record)
-        return {"generated_at": now.isoformat(), "today": today,
-                "status": "结果待核对" if pending else "运行中" if running else "就绪",
-                "running": running, "pending": pending_info, "last_result": self._ui_last_result,
-                "balance": self._ui_balance, "balance_error": self._ui_balance_error,
-                "balance_at": self._ui_balance_at,
-                "enabled": self._enabled, "cron": self._cron,
-                "next_run": next_run, "schedule_error": schedule_error,
-                "last_run": history[-1].get("time") if history else None,
-                "total": summarize(statistics["total"]),
-                "today_summary": summarize(statistics["days"].get(today, {})),
-                "days": days, "statistics_days": self._statistics_days(statistics),
-                "history": records, "schema": self._ui_schema()}
+                {"path": "/stop", "endpoint": self._stop_run, "methods": ["POST"], "auth": "bear"}]
 
     def get_form(self):
         def field(component, model, label, hint=None, **kwargs):
@@ -1665,7 +1450,7 @@ class BaoziLottery(_PluginBase):
             "grand_stop": False, "big_prize_keywords": "1000000,勋章", "notify_interval": 100,
             "reserve": 0, "interval": 8,
             "notify": True, "clean_mail": False, "auto_reclaim": False,
-            "use_system_proxy": False, "proxy": "", "onlyonce": False,
+            "use_system_proxy": True, "proxy": "", "onlyonce": False,
         }
 
     def get_page(self):
