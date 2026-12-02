@@ -57,7 +57,7 @@
     "icon": "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/baozilottery.png",
     "author": "JinxJie",
     "level": 2,
-    "release": true,
+    "release": false,
     "system_version": ">=3.0.0",
     "history": {
       "v3.0.7": "修复临时邀请库存归零识别与回收结果核验；运行状态及大奖通知新增抽奖/回收后的实时魔力余额，同轮通知共用查询，读取失败不影响已确认结果；大奖通知增加庆祝文案、中奖数量及按设置停止提示；首页不再读取或展示临时邀请库存，并调整抽奖信息卡片。",
