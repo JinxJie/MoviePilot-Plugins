@@ -102,19 +102,5 @@
     "history": {
       "v3.0.0": "首发：整合三个论坛签到上游实现；药丸 Cookie 刷新+登录兜底+可选 CloakBrowser，蜂巢 Bearer Key 签到与账号卡（含近 30 天逐日奖励，不含 PT 人生快照推送与论坛通知 webhook），蓝影专用密钥签到、不确定结果复核与近 30 天历史；各论坛独立 Cron、全局随机延迟与全局系统代理开关（默认关闭）、失败重试、首页分论坛数据展示与只读信息刷新，通知模板对齐癫影签到。"
     }
-  },
-  "KeepfrdsChristmas": {
-    "name": "KEEPFRDS 圣诞礼盒",
-    "description": "每日按北京时间检查 PT@KEEPFRDS 站点日历；仅当站点显示当天礼盒时领取并通知魔力奖励与提示词。",
-    "labels": "KEEPFRDS,圣诞,礼盒,自动化",
-    "version": "3.0.0",
-    "icon": "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/keepfrdschristmas.svg",
-    "author": "JinxJie",
-    "level": 2,
-    "release": false,
-    "system_version": ">=3.0.0",
-    "history": {
-      "v3.0.0": "首发 V3 原生实现：按北京时间定时检查站点日历，仅在站点显示当天礼盒时领取；报告魔力奖励与提示词，并持久化状态避免结果不确定时重复提交。"
-    }
   }
 }
