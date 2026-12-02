@@ -558,7 +558,7 @@ class BaoziLottery(_PluginBase):
     plugin_name = "包子 幸运大转盘"
     plugin_desc = "包子幸运大转盘单抽/官方十连；支持定时或手动运行、魔力护栏、奖品统计、结果通知及自动清理中奖站内信；可选自动回收临时邀请（默认关闭）。抽奖消耗站点魔力。"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/baozilottery.png"
-    plugin_version = "3.0.8"
+    plugin_version = "3.0.9"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "baozilottery_"
