@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -46,7 +48,7 @@ def _write_fixture(repo: Path, package_version: str, source_version: str) -> Non
 
 def _run_checker(repo: Path, *package_files: Path | str) -> subprocess.CompletedProcess[str]:
     """从指定目录运行 checker，便于覆盖 cwd 与 package 路径组合。"""
-    args = ["python3", str(CHECKER)]
+    args = [sys.executable, str(CHECKER)]
     args.extend(str(package_file) for package_file in package_files)
     return subprocess.run(
         args,
@@ -92,7 +94,7 @@ def test_checker_reports_missing_release_plugin_dir(tmp_path: Path) -> None:
 
     assert result.returncode == 1
     assert "缺少插件目录" in result.stdout
-    assert "plugins.v2/missingplugin" in result.stdout
+    assert "plugins.v2/missingplugin" in result.stdout.replace("\\", "/")
 
 
 def test_checker_reads_class_level_plugin_version_only(tmp_path: Path) -> None:
@@ -147,7 +149,7 @@ def test_checker_validates_all_v3_entries_in_v3_directory(tmp_path: Path) -> Non
     result = _run_checker(repo, "package.v3.json")
 
     assert result.returncode == 1
-    assert "plugins.v3/example" in result.stdout
+    assert "plugins.v3/example" in result.stdout.replace("\\", "/")
     assert "版本不一致" in result.stdout
 
 
@@ -209,6 +211,7 @@ def test_pre_push_propagates_version_gate_failure(tmp_path: Path) -> None:
     result = subprocess.run(
         ["sh", ".githooks/pre-push"],
         cwd=tmp_path,
+        env={**os.environ, "PYTHON": sys.executable, "PYTHONUTF8": "1"},
         text=True,
         capture_output=True,
         check=False,
@@ -229,6 +232,7 @@ def test_pre_push_accepts_matching_versions(tmp_path: Path) -> None:
     result = subprocess.run(
         ["sh", ".githooks/pre-push"],
         cwd=tmp_path,
+        env={**os.environ, "PYTHON": sys.executable, "PYTHONUTF8": "1"},
         text=True,
         capture_output=True,
         check=False,
@@ -256,7 +260,7 @@ def test_pr_workflow_runs_gate_for_every_main_pull_request() -> None:
 def test_current_repository_passes_version_gate() -> None:
     """启用 Ruleset 前真实 main 基线必须通过，否则所有 PR 都无法合并。"""
     result = subprocess.run(
-        ["python3", str(CHECKER), "package.json", "package.v2.json", "package.v3.json"],
+        [sys.executable, str(CHECKER), "package.json", "package.v2.json", "package.v3.json"],
         cwd=REPO_ROOT,
         text=True,
         capture_output=True,

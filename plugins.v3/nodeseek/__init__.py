@@ -20,11 +20,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from app.sdk.config import settings
 from app.sdk.logging import logger
-from app.schemas.types import EventType, NotificationType
+from app.schemas.types import EventType, MessageType as NotificationType
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
-from app.plugins import _PluginBase
+from app.sdk.plugin import _PluginBase
 from app.sdk.browser import launch_browser_context
 
 try:

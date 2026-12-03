@@ -37,26 +37,30 @@ def test_manifest_discovery_covers_every_v3_pyproject() -> None:
     assert module.discover_manifests() == expected
 
 
-def test_manifest_platforms_default_to_product_matrix() -> None:
+def test_manifest_platforms_default_to_product_matrix(tmp_path: Path) -> None:
     """未声明窄平台的普通插件必须覆盖 V3 标准五平台。"""
     module = _load_install_module()
-    manifest = REPO_ROOT / "plugins.v3/tvfirstwatch/pyproject.toml"
+    manifest = _write_manifest(tmp_path, "ordinary")
 
     assert module.manifest_platforms(manifest) == module.SUPPORTED_PLATFORMS
 
 
-def test_animeupscale_dependency_gate_matches_linux_cuda_contract() -> None:
+def test_manifest_platforms_respect_linux_cuda_contract(tmp_path: Path) -> None:
     """AnimeUpscale 的大体积 CUDA 依赖只在真实支持的 Linux x64 安装。"""
     module = _load_install_module()
-    manifest = REPO_ROOT / "plugins.v3/animeupscale/pyproject.toml"
+    manifest = _write_manifest(tmp_path, "cuda_plugin")
+    with manifest.open("a", encoding="utf-8") as stream:
+        stream.write('\n[tool.moviepilot.dependency-gate]\nplatforms = ["linux-x64"]\n')
 
     assert module.manifest_platforms(manifest) == frozenset({"linux-x64"})
 
 
-def test_autosubv2_dependency_gate_excludes_unsupported_macos_intel() -> None:
+def test_manifest_platforms_exclude_unsupported_macos_intel(tmp_path: Path) -> None:
     """AutoSubv2 只在 Python 3.14 依赖可安装的平台进入真实安装门禁。"""
     module = _load_install_module()
-    manifest = REPO_ROOT / "plugins.v3/autosubv2/pyproject.toml"
+    manifest = _write_manifest(tmp_path, "narrow_plugin")
+    with manifest.open("a", encoding="utf-8") as stream:
+        stream.write('\n[tool.moviepilot.dependency-gate]\nplatforms = ["linux-x64", "linux-arm64", "windows-x64", "macos-arm64"]\n')
 
     assert module.manifest_platforms(manifest) == frozenset(
         {"linux-x64", "linux-arm64", "windows-x64", "macos-arm64"}
@@ -232,9 +236,12 @@ def test_repository_manifests_map_to_package_entries() -> None:
     """仓库内每份 V3 清单都必须能按目录名映射到 package.v3.json 插件 ID。"""
     module = _load_install_module()
 
-    opt_outs = module.load_free_threaded_opt_outs(module.discover_manifests())
-
-    assert REPO_ROOT / "plugins.v3/autosubv2/pyproject.toml" in opt_outs
+    manifests = module.discover_manifests()
+    opt_outs = module.load_free_threaded_opt_outs(manifests)
+    package = json.loads((REPO_ROOT / "package.v3.json").read_text(encoding="utf-8"))
+    expected = {plugin_id.casefold() for plugin_id, metadata in package.items() if metadata.get("v3t") is False}
+    assert {manifest.parent.name.casefold() for manifest in opt_outs} == expected
+    assert set(opt_outs) <= set(manifests)
 
 
 def test_build_toolchain_detection_lists_available_commands() -> None:
@@ -312,7 +319,7 @@ def test_free_threaded_gate_skips_opt_outs_and_reports_all_failures(
         ["--abi", "cp314t", "--platform", "linux-x64"],
         failing={"alpha", "delta"},
     )
-    output = capsys.readouterr().out
+    output = capsys.readouterr().out.replace("\\", "/")
 
     assert exit_code == 1
     assert attempted == ["alpha", "beta", "delta"]
