@@ -31,6 +31,8 @@
   min-width: 320px;
   min-height: 100%;
   padding: 1px;
+  /* 插件页面自身就是一块面板：根节点补圆角，避免深色底框把四角切成直角。 */
+  border-radius: 14px;
   /* clip 不创建滚动容器，顶栏 sticky 才能在宿主弹窗的滚动区里吸顶。 */
   overflow: clip;
   background: var(--surface);
@@ -1814,7 +1816,8 @@
     width: 100%;
     margin: 0;
     border: 0;
-    border-radius: 0;
+    /* 与根节点保持一致，窄屏同样保留四角圆角。 */
+    border-radius: inherit;
   }
   .hhlottery-root .topbar {
     flex-wrap: wrap;
