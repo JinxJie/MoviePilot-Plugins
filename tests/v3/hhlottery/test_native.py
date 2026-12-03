@@ -88,7 +88,7 @@ def test_version_index_dependency_manifest_and_vue_federation_sdk():
     assert manifest["project"]["requires-python"] == ">=3.14"
     assert manifest["project"]["dependencies"] == []
     assert HHLottery().get_render_mode() == ("vue", "dist/assets")
-    assert HHLottery.plugin_name == entry["name"] == "HHCLUB幸运大转盘 焕新版"
+    assert HHLottery.plugin_name == entry["name"] == "HHCLUB幸运大转盘·焕新版"
     assert entry["description"].startswith("HHCLUB 幸运大转盘焕新版")
     icon_file = ROOT / "icons/hhlottery.png"
     assert icon_file.is_file() and icon_file.stat().st_size > 4096
