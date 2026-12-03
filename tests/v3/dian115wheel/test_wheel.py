@@ -32,13 +32,13 @@ class _Base:
 def _install_stubs():
     modules = {key: types.ModuleType(key) for key in (
         "apscheduler", "apscheduler.triggers", "apscheduler.triggers.cron",
-        "app", "app.plugins", "app.sdk", "app.sdk.config", "app.sdk.logging",
+        "app", "app.sdk.plugin", "app.sdk", "app.sdk.config", "app.sdk.logging",
         "app.schemas", "app.schemas.types")}
     setattr(modules["apscheduler.triggers.cron"], "CronTrigger", types.SimpleNamespace(from_crontab=lambda x: x))
-    setattr(modules["app.plugins"], "_PluginBase", _Base)
+    setattr(modules["app.sdk.plugin"], "_PluginBase", _Base)
     setattr(modules["app.sdk.config"], "settings", types.SimpleNamespace(PROXY=types.SimpleNamespace(host="")))
     setattr(modules["app.sdk.logging"], "logger", types.SimpleNamespace(info=lambda *a, **kw: None, warning=lambda *a, **kw: None))
-    setattr(modules["app.schemas.types"], "NotificationType", types.SimpleNamespace(Plugin="Plugin"))
+    setattr(modules["app.schemas.types"], "MessageType", types.SimpleNamespace(Plugin="Plugin"))
     return patch.dict(sys.modules, modules)
 
 

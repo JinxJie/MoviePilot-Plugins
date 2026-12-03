@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -33,7 +34,7 @@ def _copy_checker(repo: Path) -> None:
 def _run_checker(repo: Path) -> subprocess.CompletedProcess[str]:
     """针对临时仓库运行检查脚本。"""
     return subprocess.run(
-        ["python3", "scripts/check_new_plugin_tests.py", "--base-ref", "main"],
+        [sys.executable, "scripts/check_new_plugin_tests.py", "--base-ref", "main"],
         cwd=repo,
         text=True,
         capture_output=True,

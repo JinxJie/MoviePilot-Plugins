@@ -12,8 +12,8 @@ from html import unescape
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
-from app.plugins import _PluginBase
-from app.schemas.types import NotificationType
+from app.sdk.plugin import _PluginBase
+from app.schemas.types import MessageType as NotificationType
 from app.sdk.config import settings
 from app.sdk.logging import logger
 from apscheduler.triggers.cron import CronTrigger
@@ -670,7 +670,7 @@ class BaoziLottery(_PluginBase):
                 raise RuntimeError("未配置包子站 Cookie")
             return self._cookie
         try:
-            from app.db.site_oper import SiteOper
+            from app.db.oper.site import SiteOper
             site = SiteOper().get_by_domain("t-baozi.cc")
         except ImportError:
             raise RuntimeError("当前宿主无法读取站点管理 Cookie，请改用手动填写") from None

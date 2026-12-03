@@ -136,7 +136,11 @@ def test_v3_versions_use_next_major_and_descending_history() -> None:
         old_metadata = _legacy_metadata(plugin_id, package_v2, package_v1)
         if old_metadata is not None:
             old_major = _semantic_version(old_metadata["version"])[0]
-            assert _semantic_version(metadata["version"])[0] == old_major + 1
+            # 与发布检查器保持一致：旧 1.x 可迁为过渡 2.x 或原生 3.x。
+            allowed_majors = {old_major + 1}
+            if old_major == 1:
+                allowed_majors.add(3)
+            assert _semantic_version(metadata["version"])[0] in allowed_majors
 
         history_versions = list(metadata["history"])
         assert _normalized_version(history_versions[0]) == _normalized_version(metadata["version"])

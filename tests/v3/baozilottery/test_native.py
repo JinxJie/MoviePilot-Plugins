@@ -44,14 +44,14 @@ class Base:
 
 
 with patch.dict(sys.modules):
-    for name in ("app", "app.plugins", "app.sdk", "app.sdk.config", "app.sdk.logging",
+    for name in ("app", "app.sdk.plugin", "app.sdk", "app.sdk.config", "app.sdk.logging",
                  "app.schemas", "app.schemas.types", "apscheduler", "apscheduler.triggers",
                  "apscheduler.triggers.cron"):
         _stub(name)
-    sys.modules["app.plugins"]._PluginBase = Base
+    sys.modules["app.sdk.plugin"]._PluginBase = Base
     sys.modules["app.sdk.config"].settings = types.SimpleNamespace(PROXY={"https": "http://proxy.invalid"})
     sys.modules["app.sdk.logging"].logger = logging.getLogger("baozi-test")
-    sys.modules["app.schemas.types"].NotificationType = types.SimpleNamespace(Plugin="plugin")
+    sys.modules["app.schemas.types"].MessageType = types.SimpleNamespace(Plugin="plugin")
     sys.modules["apscheduler.triggers.cron"].CronTrigger = types.SimpleNamespace(from_crontab=lambda value: value)
     source = Path(__file__).resolve().parents[3] / "plugins.v3/baozilottery/__init__.py"
     spec = importlib.util.spec_from_file_location("baozilottery", source)
@@ -1656,10 +1656,10 @@ def test_cookie_source_and_grouped_form():
             assert domain == "t-baozi.cc"
             return types.SimpleNamespace(cookie="site=redacted")
 
-    site_module = types.ModuleType("app.db.site_oper")
+    site_module = types.ModuleType("app.db.oper.site")
     site_module.SiteOper = SiteOper
     with patch.dict(sys.modules, {"app.db": types.ModuleType("app.db"),
-                                  "app.db.site_oper": site_module}):
+                                  "app.db.oper.site": site_module}):
         obj.init_plugin({"enabled": True, "cookie_source": "site"})
         assert obj.get_service() and obj._resolve_cookie() == "site=redacted"
         class FakeCurl:

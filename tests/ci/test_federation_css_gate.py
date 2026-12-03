@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -44,7 +45,7 @@ def _fixture(tmp_path: Path, css: str, *, shared: bool = False) -> Path:
 def _run_checker(root: Path) -> subprocess.CompletedProcess[str]:
     """运行 CSS 门禁并返回完整输出。"""
     return subprocess.run(
-        ["python3", str(CHECKER), "--root", str(root)],
+        [sys.executable, str(CHECKER), "--root", str(root)],
         cwd=REPO_ROOT,
         text=True,
         capture_output=True,
