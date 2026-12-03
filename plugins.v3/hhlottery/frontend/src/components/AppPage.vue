@@ -253,7 +253,7 @@ onBeforeUnmount(() => {
           @click.prevent="switchView('overview')"
         >
           <img class="brand-mark" :src="brandLogo" alt="" aria-hidden="true" />
-          <span class="brand-copy"><strong>HHCLUB</strong><small>幸运大转盘 焕新版</small></span>
+          <span class="brand-copy"><strong>HHCLUB</strong><small>幸运大转盘·焕新版</small></span>
         </a>
         <nav class="main-nav" aria-label="主要导航" role="tablist">
           <button

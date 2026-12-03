@@ -1,5 +1,5 @@
 """
-HHCLUB幸运大转盘 焕新版 - MoviePilot V3 Vue 联邦工作台
+HHCLUB幸运大转盘·焕新版 - MoviePilot V3 Vue 联邦工作台
 
 功能：
 - 自动抽奖（自适应间隔）
@@ -28,11 +28,11 @@ from .helpers import _load_site_oper, _number, _short_domain
 
 class HHLottery(_PluginBase):
     """
-    HHCLUB幸运大转盘 焕新版
+    HHCLUB幸运大转盘·焕新版
     """
 
     # 插件元信息
-    plugin_name = "HHCLUB幸运大转盘 焕新版"
+    plugin_name = "HHCLUB幸运大转盘·焕新版"
     plugin_desc = "HHCLUB 幸运大转盘焕新版 · 抽奖、通知、统计一站打理 · 大奖即时播报、站内信自动清理、Cron 定时运行 · 盈亏统计、奖品总览与命中明细（含占比饼图） · 或者使用我的油猴脚本：HHCLUB 自动抽奖 · 庆典版 https://greasyfork.org/zh-CN/scripts/591722"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/hhlottery.png"
     plugin_version = "3.0.1"
@@ -1391,7 +1391,7 @@ class HHLottery(_PluginBase):
             return [
                 {
                     "id": "hhlottery",
-                    "name": "HHCLUB幸运大转盘 焕新版",
+                    "name": "HHCLUB幸运大转盘·焕新版",
                     "trigger": CronTrigger.from_crontab(self._cron),
                     "func": self._lottery_job,
                     "kwargs": {},
@@ -1412,7 +1412,7 @@ class HHLottery(_PluginBase):
         self._last_draw_sent_at = 0.0
         self._quick_retry_ms = 0
         active_seq = self._active_seq = self._config_seq
-        logger.info(f"🎡 HHCLUB幸运大转盘 焕新版 · 任务开始（配置序号 {active_seq}）")
+        logger.info(f"🎡 HHCLUB幸运大转盘·焕新版 · 任务开始（配置序号 {active_seq}）")
         logger.info(
             f"🔐 当前活跃序号={self._active_seq}，最新配置序号={self._config_seq}"
         )
@@ -1860,7 +1860,7 @@ class HHLottery(_PluginBase):
                 )
             )
         finally:
-            logger.info("🎡 HHCLUB幸运大转盘 焕新版 · 任务结束")
+            logger.info("🎡 HHCLUB幸运大转盘·焕新版 · 任务结束")
 
     def _update_duration(self, data: dict, sent_at: float) -> None:
         """保存站点返回的下一抽冷却时长；异常值回退到固定间隔。"""
@@ -2438,7 +2438,7 @@ class HHLottery(_PluginBase):
         try:
             self.post_message(
                 mtype=MessageType.Plugin,
-                title="🎡 HHCLUB幸运大转盘 焕新版",
+                title="🎡 HHCLUB幸运大转盘·焕新版",
                 text=message,
             )
         except Exception:
