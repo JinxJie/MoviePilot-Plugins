@@ -1,0 +1,5 @@
+[project]
+name = "moviepilot-plugin-baozilottery"
+dynamic = ["version"]
+requires-python = ">=3.14"
+dependencies = ["curl_cffi>=0.7.0"]

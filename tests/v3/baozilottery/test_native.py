@@ -182,7 +182,7 @@ def test_control_waits_for_inflight_paid_submission(action):
     session.post = post
     obj._lock.acquire()
     with ThreadPoolExecutor(max_workers=2) as pool:
-        submitter = pool.submit(obj._paid_with_duplicate_retry,
+        submitter = pool.submit(obj._paid_with_refusal_retry,
                                 session, False, 100, 2200.0, 0, generation)
         controller = None
         try:
@@ -200,7 +200,7 @@ def test_control_waits_for_inflight_paid_submission(action):
                 obj._lock.release()
     assert len(session.posts) == 1
     assert finished.is_set() and obj._stop_requested.is_set()
-    result, _ = obj._paid_with_duplicate_retry(session, False, 100, 2200.0, 0, generation)
+    result, _ = obj._paid_with_refusal_retry(session, False, 100, 2200.0, 0, generation)
     assert result[0] is None and len(session.posts) == 1
 
 
@@ -762,6 +762,229 @@ def test_cleanup_failure_keeps_settlement_and_releases_run_lock(notify, caplog):
     assert not obj._lock.locked() and not obj._stop_requested.is_set()
 
 
+def test_dependency_manifest_declares_curl_cffi():
+    import tomllib
+
+    manifest = Path(module.__file__).with_name("pyproject.toml")
+    project = tomllib.loads(manifest.read_text(encoding="utf-8"))["project"]
+    assert project["name"] == "moviepilot-plugin-baozilottery"
+    assert project["requires-python"] == ">=3.14"
+    assert "curl_cffi>=0.7.0" in project["dependencies"]
+
+
+def test_plugin_name_and_default_switches():
+    obj = module.BaoziLottery()
+    assert obj.plugin_name == "包子幸运大转盘"
+    assert obj._use_system_proxy is False and obj._auto_reclaim is False
+    obj.init_plugin({"cookie": "test=value"})
+    assert obj._use_system_proxy is False and obj._auto_reclaim is False
+    form, defaults = obj.get_form()
+    assert defaults["use_system_proxy"] is False and defaults["auto_reclaim"] is False
+    assert form and obj._proxy_value() == ""
+
+
+@pytest.mark.parametrize("system", [True, False])
+@pytest.mark.parametrize("reclaim", [True, False])
+def test_explicit_proxy_and_reclaim_settings_survive_reload(system, reclaim):
+    obj = module.BaoziLottery()
+    obj.init_plugin({"cookie": "test=value", "use_system_proxy": system,
+                     "auto_reclaim": reclaim, "stop_current": True})
+    restored = module.BaoziLottery()
+    restored.init_plugin(obj.config)
+    assert restored._use_system_proxy is system
+    assert restored._auto_reclaim is reclaim
+    assert restored._proxy_value() == ("http://proxy.invalid" if system else "")
+
+
+@pytest.mark.parametrize("name,days", [
+    ("彩虹 ID 7天", 7), ("彩虹ID 3日", 3), ("彩虹ID&nbsp;7&nbsp;天", 7),
+    ("彩虹ID&#32;7&#22825;", 7), ("彩虹ID <b>3</b> 天", 3),
+    ("彩虹 ID 48 小时", 2), ("彩虹ID 48小時", 2), ("彩虹ID 1.5days", 1.5),
+    ("彩虹ID 2W", 14), ("彩虹ID 1周", 7), ("彩虹ID 1天12小时", 1.5),
+    ("彩虹ID", None), ("彩虹ID 0天", None), ("彩虹ID -7天", None),
+])
+def test_rainbow_duration_formats_preserve_hit_counts(name, days):
+    stats = module.prize_stats([(name, 2)])
+    assert stats["彩虹ID中奖次数"] == 2
+    assert stats["彩虹ID天数"] == (days * 2 if days is not None else 0)
+    assert stats["彩虹ID未识别时长次数"] == (2 if days is None else 0)
+
+
+def test_prize_response_decodes_html_entities_without_losing_duration():
+    prizes, magic = module.parse_prizes("彩虹ID&nbsp;<b>7</b>&nbsp;天")
+    assert prizes == [("彩虹ID\u00a07\u00a0天", 1)] and magic == 0
+    assert module.prize_stats(prizes)["彩虹ID天数"] == 7
+
+
+@pytest.mark.parametrize("prizes,value,note", [
+    ({"彩虹ID&nbsp;48&nbsp;小时": 2}, "4 天", "2 次中奖"),
+    ({"彩虹ID": 3}, "天数未知", "3 次天数未知"),
+    ({"彩虹ID 2日": 2, "彩虹ID": 3}, "4 天", "3 次天数未知"),
+])
+def test_rainbow_overview_recalculates_saved_totals_without_rewriting_history(prizes, value, note):
+    obj, _ = plugin([], cookie="")
+    obj.save_data("statistics", {"total": {"prizes": prizes}, "days": {}, "last_sequence": 500})
+    before = dict(obj.data)
+    overview = _page_section(obj.get_page(), "🏆 奖品总览")
+    card = next(node for node in _invite_nodes(overview)
+                if node.get("component") == "VCardText"
+                and any(child.get("text") == "彩虹 ID" for child in node.get("content", [])))
+    assert card["content"][1]["text"] == value
+    assert note in str(card) and obj.data == before
+
+
+@pytest.mark.parametrize("status", [408, 429, 500, 502, 503, 504])
+def test_balance_read_recovers_from_transient_http_without_paid_requests(status):
+    obj, _ = plugin([])
+    session = MagicMock()
+    session.get.side_effect = [Response(status=status), Response(text=PAGE)]
+    obj._stop_requested.wait = MagicMock(return_value=False)
+    assert obj._read_page(session) == (100, 2200)
+    assert session.get.call_count == 2
+    session.post.assert_not_called()
+    obj._stop_requested.wait.assert_called_once_with(30 if status == 429 else 2)
+
+
+@pytest.mark.parametrize("error", ["Timeout", "ConnectionError", "SSLError"])
+def test_balance_read_recovers_from_curl_errors_and_redacts_details(error, caplog):
+    obj, _ = plugin([])
+    session = MagicMock()
+    session.get.side_effect = [getattr(module.curl_requests.exceptions, error)("secret=never-log"),
+                               Response(text=PAGE)]
+    assert obj._read_page(session) == (100, 2200)
+    assert session.get.call_count == 2 and "secret=never-log" not in caplog.text
+    session.post.assert_not_called()
+
+
+@pytest.mark.parametrize("status,header,expected", [(429, "45", 45), (429, "2", 30),
+                                                     (503, "60", 60), (503, "invalid", 2)])
+def test_balance_read_observes_retry_after_seconds(status, header, expected):
+    obj, _ = plugin([])
+    response = Response(status=status)
+    response.headers = {"Retry-After": header}
+    session = MagicMock()
+    session.get.side_effect = [response, Response(text=PAGE)]
+    obj._stop_requested.wait = MagicMock(return_value=False)
+    assert obj._read_page(session) == (100, 2200)
+    obj._stop_requested.wait.assert_called_once_with(expected)
+    session.post.assert_not_called()
+
+
+@pytest.mark.parametrize("header", ["301", "999999999999999999999999"])
+def test_balance_read_does_not_retry_earlier_than_excessive_server_cooldown(header):
+    obj, _ = plugin([])
+    response = Response(status=429)
+    response.headers = {"Retry-After": header}
+    session = MagicMock()
+    session.get.return_value = response
+    with pytest.raises(RuntimeError, match="300 秒"):
+        obj._read_page(session)
+    session.get.assert_called_once()
+    session.post.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", [TimeoutError("secret=never-log"), Response(status=429)])
+def test_balance_read_retries_are_bounded(failure, caplog):
+    obj, _ = plugin([])
+    session = MagicMock()
+    session.get.side_effect = [failure] * 5
+    waits = []
+    obj._stop_requested.wait = lambda seconds: waits.append(seconds) or False
+    with pytest.raises(RuntimeError, match="连续5次失败"):
+        obj._read_page(session)
+    assert session.get.call_count == 5
+    assert waits == ([30] * 4 if isinstance(failure, Response) else [2, 5, 10, 20])
+    assert "secret=never-log" not in caplog.text
+    session.post.assert_not_called()
+
+
+@pytest.mark.parametrize("action", ["stop", "reload"])
+def test_balance_read_retry_respects_stop_and_reload(action):
+    obj, _ = plugin([])
+    session = MagicMock()
+    session.get.return_value = Response(status=429)
+
+    def wait(_seconds):
+        if action == "stop":
+            obj._stop_requested.set()
+        else:
+            obj.init_plugin({"cookie": "test=value"})
+        return False
+
+    obj._stop_requested.wait = wait
+    with pytest.raises(RuntimeError, match="取消余额读取重试"):
+        obj._read_page(session)
+    session.get.assert_called_once()
+    session.post.assert_not_called()
+
+
+@pytest.mark.parametrize("response", [Response(status=401), Response(status=403),
+                                      Response(text="<html>login</html>")])
+def test_balance_read_does_not_retry_login_or_unparseable_pages(response):
+    obj, _ = plugin([])
+    session = MagicMock()
+    session.get.return_value = response
+    with pytest.raises(RuntimeError):
+        obj._read_page(session)
+    session.get.assert_called_once()
+    session.post.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", [TimeoutError("offline"), Response(status=429)])
+def test_run_continues_after_transient_balance_failure_between_confirmed_draws(failure):
+    success = Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}})
+    obj, session = plugin([success, success], count=2, mode="single")
+    session.get = MagicMock(side_effect=[Response(text=PAGE), Response(text=PAGE), failure,
+                                        Response(text=PAGE), Response(text=PAGE)])
+    result = obj._run()
+    assert result["success"] and result["count"] == 2 and len(session.posts) == 2
+    assert session.get.call_count == 5 and obj.get_data("pending") is None
+    assert obj.get_data("statistics")["total"]["count"] == 2
+
+
+@pytest.mark.parametrize("message", ["操作频繁", "太快", "冷却中", "请稍后", "操作重复，请稍后"])
+@pytest.mark.parametrize("status", [200, 400, 429])
+def test_explicit_transient_refusal_retries_only_after_unchanged_balance(message, status):
+    refusal = Response(status=status, payload={"ret": 1, "msg": message})
+    success = Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}})
+    obj, session = plugin([refusal, refusal, refusal, success], count=1, mode="single")
+    waits = []
+    obj._stop_requested.wait = lambda seconds: waits.append(seconds) or False
+    result = obj._run()
+    assert result["success"] and result["count"] == 1 and len(session.posts) == 4
+    assert waits == [obj._interval, 10, 20, 40]
+    assert obj.get_data("pending") is None and len(obj.get_data("history")) == 1
+    assert obj.get_data("statistics")["total"]["cost"] == 100
+
+
+@pytest.mark.parametrize("change_after_wait", [True, False])
+def test_transient_refusal_balance_change_prevents_another_paid_request(change_after_wait):
+    obj, session = plugin([Response(payload={"ret": 1, "msg": "太快"})])
+    balances = [2200, 2200, 2200, 2100, 2100] if change_after_wait else [2200, 2200, 2100, 2100]
+    obj._read_page = MagicMock(side_effect=[(100, value) for value in balances])
+    result = obj._run()
+    assert not result["success"] and result["count"] == 0 and len(session.posts) == 1
+    assert obj.get_data("pending") and "待核对" in result["message"]
+
+
+def test_transient_refusal_exhaustion_clears_pending_without_counting_consumption():
+    refusal = Response(payload={"ret": 1, "msg": "频繁"})
+    obj, session = plugin([refusal] * 4)
+    result = obj._run()
+    assert not result["success"] and "已重试3次" in result["message"]
+    assert result["count"] == 0 and len(session.posts) == 4
+    assert obj.get_data("pending") is None and not obj.get_data("history")
+
+
+@pytest.mark.parametrize("payload", [ValueError("invalid JSON"), {}, {"ret": 0},
+                                     {"ret": 1, "msg": "unknown"}])
+def test_http_rate_limit_without_explicit_safe_refusal_never_retries_paid_request(payload):
+    obj, session = plugin([Response(status=429, payload=payload)])
+    result = obj._run()
+    assert not result["success"] and result["count"] == 0
+    assert len(session.posts) == 1 and obj.get_data("pending")
+
+
 def test_page_and_prizes():
     assert module.parse_page(PAGE) == (100, 2200.0)
     assert module.parse_page("<html>login</html>") == (None, None)
@@ -1239,7 +1462,7 @@ def test_bulk_progress_grand_prize_and_template(balance, displayed):
     progress, jackpot, settlement = obj.messages
     assert "运行状态" in progress["title"] and "已抽：10 次" in progress["text"]
     assert "本区间奖品" in progress["text"]
-    assert jackpot["title"] == "🎉 包子 幸运大转盘 · 命中大奖！"
+    assert jackpot["title"] == "🎉 包子幸运大转盘 · 命中大奖！"
     assert "欧气拉满，大奖到手！" in jackpot["text"]
     assert "🏆 恭喜抽中：VIP 7天 ×1" in jackpot["text"]
     assert "本轮已抽：10 次" in jackpot["text"]
@@ -1357,7 +1580,7 @@ def test_lifecycle_and_proxy():
     assert obj.get_api()[0]["methods"] == ["POST"]
     assert obj.get_api()[0]["auth"] == "bear"
     assert obj.get_command() == [] and obj.get_service() == []
-    assert obj._proxy_value() == "http://proxy.invalid"
+    assert obj._proxy_value() == ""
     obj.init_plugin({"cookie": "test=value", "enabled": True})
     assert obj.get_state() and obj.get_service()
     obj.stop_service()

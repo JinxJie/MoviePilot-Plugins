@@ -8,6 +8,7 @@ from collections import Counter
 from contextvars import copy_context
 from datetime import datetime
 from decimal import Decimal
+from html import unescape
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
@@ -470,7 +471,7 @@ def parse_prizes(text, bulk=False):
     chunks = re.split(r"<br\s*/?>", text, flags=re.I) if bulk else [text]
     prizes = []
     for chunk in chunks:
-        clean = re.sub(r"<[^>]+>", "", chunk).strip()
+        clean = unescape(re.sub(r"<[^>]+>", "", chunk)).strip()
         if not clean:
             continue
         match = re.fullmatch(r"(\d+)\s*次\s+(.+)", clean) if bulk else None
@@ -512,9 +513,22 @@ def prize_stats(prizes):
             totals["邀请中奖次数"] += count
         elif "彩虹" in name:
             totals["彩虹ID中奖次数"] += count
-            days = re.search(r"(\d+(?:\.\d+)?)\s*天", name)
-            if days:
-                totals["彩虹ID天数"] += float(days.group(1)) * count
+            duration_text = unescape(re.sub(r"<[^>]+>", "", name))
+            durations = re.findall(
+                r"(?<![\d.+-])(\d+(?:\.\d+)?)\s*"
+                r"(天|日|小时|小時|周|星期|days?|hours?|weeks?|[dhw])(?![a-z])",
+                duration_text, re.IGNORECASE)
+            days = Decimal(0)
+            for amount, unit in durations:
+                unit = unit.lower()
+                factor = (Decimal(1) / 24 if unit in ("小时", "小時", "hour", "hours", "h")
+                          else Decimal(7) if unit in ("周", "星期", "week", "weeks", "w")
+                          else Decimal(1))
+                days += Decimal(amount) * factor
+            if days > 0 and days.is_finite() and days <= Decimal("1e308"):
+                totals["彩虹ID天数"] += float(days) * count
+            else:
+                totals["彩虹ID未识别时长次数"] += count
         elif "VIP" in name:
             totals["VIP中奖次数"] += count
         elif "勋章" in name:
@@ -555,10 +569,10 @@ class _InviteReclaimIncomplete(RuntimeError):
 
 
 class BaoziLottery(_PluginBase):
-    plugin_name = "包子 幸运大转盘"
+    plugin_name = "包子幸运大转盘"
     plugin_desc = "包子幸运大转盘单抽/官方十连；支持定时或手动运行、魔力护栏、奖品统计、结果通知及自动清理中奖站内信；可选自动回收临时邀请（默认关闭）。抽奖消耗站点魔力。"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/baozilottery.png"
-    plugin_version = "3.0.8"
+    plugin_version = "3.0.10"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "baozilottery_"
@@ -592,7 +606,7 @@ class BaoziLottery(_PluginBase):
         self._notify = True
         self._clean_mail = False
         self._auto_reclaim = False
-        self._use_system_proxy = True
+        self._use_system_proxy = False
         self._proxy = ""
 
     def init_plugin(self, config=None):
@@ -621,7 +635,7 @@ class BaoziLottery(_PluginBase):
             self._notify = bool(config.get("notify", True))
             self._clean_mail = bool(config.get("clean_mail", False))
             self._auto_reclaim = bool(config.get("auto_reclaim", False))
-            self._use_system_proxy = bool(config.get("use_system_proxy", True))
+            self._use_system_proxy = bool(config.get("use_system_proxy", False))
             self._proxy = str(config.get("proxy") or "").strip()
             logger.info("包子自动回收配置：%s，Cookie 来源=%s，触发方式=%s",
                         "开启" if self._auto_reclaim else "关闭", self._cookie_source,
@@ -683,27 +697,38 @@ class BaoziLottery(_PluginBase):
         return session
 
     def _read_page(self, session):
+        """仅对余额只读请求的网络故障和临时 HTTP 错误进行有界重试。"""
         generation = self._run_generation
         failure = "未知错误"
-        for attempt, delay in enumerate((0, 2, 5), start=1):
+        delays = (0, 2, 5, 10, 20)
+        retry_after = 0
+        for attempt, delay in enumerate(delays, start=1):
             if delay:
                 if self._stop_requested.is_set() or generation != self._run_generation:
                     raise RuntimeError("配置已变更或收到停止请求，取消余额读取重试")
-                logger.info("包子余额只读重试：等待 %s 秒，下一次=%s/3", delay, attempt)
+                delay = max(delay, retry_after)
+                logger.info("包子余额只读重试：等待 %s 秒，下一次=%s/%s", delay, attempt, len(delays))
                 self._stop_requested.wait(delay)
                 if self._stop_requested.is_set() or generation != self._run_generation:
                     raise RuntimeError("配置已变更或收到停止请求，取消余额读取重试")
+            retry_after = 0
             started = time.monotonic()
             try:
                 response = session.get(self.BASE + "/plugin/lucky-draw", timeout=(8, 12))
-            except OSError as exc:
+            except _REQUEST_ERRORS as exc:
                 failure = network_error_kind(exc)
-                logger.warning("包子余额 GET 网络失败：%s；耗时=%.1f秒，尝试=%s/3",
-                               failure, time.monotonic() - started, attempt)
+                logger.warning("包子余额 GET 网络失败：%s；耗时=%.1f秒，尝试=%s/%s",
+                               failure, time.monotonic() - started, attempt, len(delays))
                 continue
-            if response.status_code in (408, 500, 502, 503, 504):
+            if response.status_code in (408, 429, 500, 502, 503, 504):
                 failure = f"HTTP {response.status_code}"
-                logger.warning("包子余额 GET 临时失败：%s，尝试=%s/3", failure, attempt)
+                retry_after = 30 if response.status_code == 429 else 0
+                header = str((getattr(response, "headers", None) or {}).get("Retry-After", "")).strip()
+                if header.isascii() and header.isdigit():
+                    if len(header) > 3 or int(header) > 300:
+                        raise RuntimeError("站点要求等待超过 300 秒，已停止本轮，请稍后运行")
+                    retry_after = max(retry_after, int(header))
+                logger.warning("包子余额 GET 临时失败：%s，尝试=%s/%s", failure, attempt, len(delays))
                 continue
             if (response.status_code != 200 or
                     "login.php" in str(getattr(response, "url", ""))):
@@ -713,7 +738,7 @@ class BaoziLottery(_PluginBase):
                     not Decimal(str(balance)).is_finite()):
                 raise RuntimeError("无法确认站点魔力余额与单次消耗")
             return cost, balance
-        raise RuntimeError(f"余额页面读取连续3次失败（{failure}）；请检查站点或代理网络")
+        raise RuntimeError(f"余额页面读取连续{len(delays)}次失败（{failure}）；请检查站点或代理网络")
 
     def _invite_page(self, session):
         try:
@@ -915,11 +940,14 @@ class BaoziLottery(_PluginBase):
         logger.warning("包子抽奖 POST 响应未能确认：HTTP %s；结果未知，不重试", response.status_code)
         raise RuntimeError("抽奖响应不明，已暂停后续消费，请在站点核对")
 
-    def _paid_with_duplicate_retry(self, session, bulk, cost, balance, sent_at, generation):
+    def _paid_with_refusal_retry(self, session, bulk, cost, balance, sent_at, generation):
+        """仅在站点明确临时拒绝且即时及等待后余额、成本均未变时补试。"""
+        transient = ("站点拒绝：重复", "站点拒绝：请稍后", "站点拒绝：频繁", "站点拒绝：太快", "站点拒绝：冷却")
+        reason = ""
         for attempt in range(4):
             if attempt:
                 delay = max(self._interval, 10 * (2 ** (attempt - 1)))
-                logger.warning("包子站点拒绝重复请求：等待 %s 秒后重试（%s/3）", delay, attempt)
+                logger.warning("包子站点临时拒绝：%s，等待 %s 秒后重试（%s/3）", reason, delay, attempt)
                 self._stop_requested.wait(delay)
                 if self._stop_requested.is_set() or generation != self._run_generation:
                     return (None, "配置已变更或收到停止请求"), sent_at
@@ -927,19 +955,20 @@ class BaoziLottery(_PluginBase):
                 if current_cost != cost or current_balance != balance:
                     raise RuntimeError("拒绝后余额或成本变化，抽奖结果待核对")
                 sent_at = time.monotonic()
-                logger.info("包子抽奖重复拒绝后补试：%s/3，类型=%s，余额=%s",
+                logger.info("包子抽奖临时拒绝后补试：%s/3，类型=%s，余额=%s",
                             attempt, "十连" if bulk else "单抽", format_magic(current_balance))
             # 停止和配置重载与付费提交互斥；只读预检后仍须再次检查。
             with self._submit_lock:
                 if self._stop_requested.is_set() or generation != self._run_generation:
                     return (None, "配置已变更或收到停止请求"), sent_at
                 result = self._paid(session, bulk)
-            if result[0] is not None or result[1] != "站点拒绝：重复":
+            if result[0] is not None or result[1] not in transient:
                 return result, sent_at
+            reason = result[1]
             current_cost, current_balance = self._read_page(session)
             if current_cost != cost or current_balance != balance:
                 raise RuntimeError("拒绝后余额或成本变化，抽奖结果待核对")
-        return (None, "站点重复拒绝，已重试3次"), sent_at
+        return (None, f"{reason}，已重试3次"), sent_at
 
     def _notify_result(self, title, lines, *, enabled=None):
         if enabled is None:
@@ -1197,7 +1226,7 @@ class BaoziLottery(_PluginBase):
                             completed, progress_target, "十连" if bulk else "单抽", gap,
                             format_magic(fresh_balance), count * cost)
                 try:
-                    result, last_sent = self._paid_with_duplicate_retry(
+                    result, last_sent = self._paid_with_refusal_retry(
                         session, bulk, cost, fresh_balance, sent_at, generation)
                 except RuntimeError as exc:
                     raise RuntimeError(f"抽奖结果待核对，已停止；{exc}") from None
@@ -1242,7 +1271,7 @@ class BaoziLottery(_PluginBase):
                     except (RuntimeError, *_REQUEST_ERRORS) as exc:
                         logger.warning("包子抽奖通知余额读取失败：%s", type(exc).__name__)
                 if report_due:
-                    self._notify_result("包子 幸运大转盘 · 运行状态",
+                    self._notify_result("包子幸运大转盘 · 运行状态",
                                         [f"📡 已抽：{completed} 次",
                                          f"💰 当前余额：{notification_balance} 魔力",
                                          f"📨 临时邀请回收：{reclaim_status}",
@@ -1254,7 +1283,7 @@ class BaoziLottery(_PluginBase):
                             "、".join(f"{name}×{n}" for name, n in prizes),
                             count * cost, format_magic(magic), format_magic(spent), format_magic(won), reclaim_status)
                 if hits:
-                    self._notify_result("🎉 包子 幸运大转盘 · 命中大奖！",
+                    self._notify_result("🎉 包子幸运大转盘 · 命中大奖！",
                                         ["🎊 欧气拉满，大奖到手！", "",
                                          *(f"🏆 恭喜抽中：{name} ×{number}" for name, number in hits), "",
                                          f"🎲 本轮已抽：{completed} 次",
@@ -1279,8 +1308,9 @@ class BaoziLottery(_PluginBase):
                 else:
                     reason = "已完成"
         except Exception as exc:
-            reason = str(exc) if isinstance(exc, RuntimeError) else "任务异常，请检查插件日志"
-            logger.warning("包子抽奖停止：%s", reason)
+            reason = (str(exc) if isinstance(exc, RuntimeError)
+                      else f"任务异常（{network_error_kind(exc)}），请检查插件日志")
+            logger.warning("包子抽奖停止：%s；异常类型=%s", reason, type(exc).__name__)
         finally:
             try:
                 final_balance = "获取失败"
@@ -1346,7 +1376,7 @@ class BaoziLottery(_PluginBase):
                                 lines.append(f"余额复核：{change}；余额不能单独确认抽奖是否成功，请核对站点记录。")
                 lines += ["", "🎁 奖品统计："]
                 lines += [f"• {name} ×{n}" for name, n in summary.items()] or ["无已确认奖品"]
-                self._notify_result("包子 幸运大转盘 · 抽奖结束", lines, enabled=notify)
+                self._notify_result("包子幸运大转盘 · 抽奖结束", lines, enabled=notify)
             finally:
                 if session:
                     try:
@@ -1376,7 +1406,7 @@ class BaoziLottery(_PluginBase):
     def get_service(self):
         services = []
         if (self._cookie_source == "site" or self._cookie) and self._enabled:
-            services.append({"id": "BaoziLottery", "name": "包子 幸运大转盘",
+            services.append({"id": "BaoziLottery", "name": "包子幸运大转盘",
                              "trigger": CronTrigger.from_crontab(self._cron),
                              "func": self._run_scheduled, "kwargs": {}})
         return services
@@ -1417,7 +1447,7 @@ class BaoziLottery(_PluginBase):
                 [(6, field("VSelect", "cookie_source", "Cookie 来源", "站点管理模式读取 t-baozi.cc 的 Cookie", items=[
                     {"title": "手动填写", "value": "manual"},
                     {"title": "MoviePilot 站点管理", "value": "site"}])),
-                 (6, field("VSwitch", "use_system_proxy", "使用系统代理", "优先使用 MoviePilot 的代理配置"))],
+                 (6, field("VSwitch", "use_system_proxy", "使用系统代理", "默认关闭；开启后优先使用 MoviePilot 的代理配置"))],
                 [(12, field("VTextField", "cookie", "包子站 Cookie", "仅手动来源时需要；站点管理失败不会回退", type="password"))],
                 [(6, field("VTextField", "proxy", "自定义代理", "关闭系统代理时生效；留空则直连"))]]),
             section("抽奖参数", "mdi-slot-machine", "success", [
@@ -1450,7 +1480,7 @@ class BaoziLottery(_PluginBase):
             "grand_stop": False, "big_prize_keywords": "1000000,勋章", "notify_interval": 100,
             "reserve": 0, "interval": 8,
             "notify": True, "clean_mail": False, "auto_reclaim": False,
-            "use_system_proxy": True, "proxy": "", "onlyonce": False,
+            "use_system_proxy": False, "proxy": "", "onlyonce": False,
         }
 
     def get_page(self):
@@ -1535,10 +1565,13 @@ class BaoziLottery(_PluginBase):
                 for value, cls in values]}
 
         stats = summary["stats"]
+        rainbow_note = f'{stats["彩虹ID中奖次数"]:,} 次中奖'
+        if stats["彩虹ID未识别时长次数"]:
+            rainbow_note += f'，其中 {stats["彩虹ID未识别时长次数"]:,} 次天数未知'
         overview_items = [
             ("📨", "临时邀请", stats["临时邀请中奖次数"], "次", "中奖次数，非实时库存"),
             ("📧", "其他邀请", stats["邀请中奖次数"], "次", "中奖次数"),
-            ("🌈", "彩虹 ID", stats["彩虹ID天数"], "天", f'{stats["彩虹ID中奖次数"]:,} 次中奖'),
+            ("🌈", "彩虹 ID", stats["彩虹ID天数"], "天", rainbow_note),
             ("👑", "VIP", stats["VIP中奖次数"], "次", "中奖次数"),
             ("🏅", "勋章", stats["勋章中奖次数"], "次", "中奖次数"),
             ("📛", "改名卡", stats["改名卡中奖次数"], "次", "中奖次数"),
@@ -1548,7 +1581,9 @@ class BaoziLottery(_PluginBase):
         ]
         overview = {"component": "VRow", "props": {"dense": True}, "content": [
             {"component": "VCol", "props": {"cols": 4, "md": 4, "lg": 4}, "content": [
-                kpi_card(icon, label, f"{format_magic(value)} {unit}", note=note)]}
+                kpi_card(icon, label,
+                         "天数未知" if label == "彩虹 ID" and not value and stats["彩虹ID未识别时长次数"]
+                         else f"{format_magic(value)} {unit}", note=note)]}
             for icon, label, value, unit, note in overview_items]}
 
         def detail_card(title, data):
