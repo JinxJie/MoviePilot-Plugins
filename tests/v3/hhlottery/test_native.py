@@ -68,7 +68,7 @@ def deferred_threads(monkeypatch):
     return threads
 
 
-def test_version_index_dependency_manifest_and_native_sdk():
+def test_version_index_dependency_manifest_and_vue_federation_sdk():
     entry = json.loads((ROOT / "package.v3.json").read_text(encoding="utf-8"))[
         "HHLottery"
     ]
@@ -78,18 +78,37 @@ def test_version_index_dependency_manifest_and_native_sdk():
     manifest = tomllib.loads(
         (ROOT / "plugins.v3/hhlottery/pyproject.toml").read_text(encoding="utf-8")
     )
-    assert entry["version"] == HHLottery.plugin_version == "3.0.0"
+    assert entry["version"] == HHLottery.plugin_version == "3.0.1"
     assert entry["system_version"] == ">=3.0.0"
-    assert next(iter(entry["history"])) == "v3.0.0"
+    assert entry["release"] is True
+    assert next(iter(entry["history"])) == "v3.0.1"
     assert legacy["version"] == "1.0.8"
     assert HHLottery.plugin_config_prefix == "hhlottery_"
     assert issubclass(HHLottery, _PluginBase)
     assert manifest["project"]["requires-python"] == ">=3.14"
     assert manifest["project"]["dependencies"] == []
-    assert "get_render_mode" not in HHLottery.__dict__
-    assert "get_sidebar_nav" not in HHLottery.__dict__
-    assert not (ROOT / "plugins.v3/hhlottery/frontend").exists()
-    assert not (ROOT / "plugins.v3/hhlottery/dist").exists()
+    assert HHLottery().get_render_mode() == ("vue", "dist/assets")
+    assert HHLottery.plugin_name == entry["name"] == "HHCLUB幸运大转盘 焕新版"
+    assert entry["description"].startswith("HHCLUB 幸运大转盘焕新版")
+    icon_file = ROOT / "icons/hhlottery.png"
+    assert icon_file.is_file() and icon_file.stat().st_size > 4096
+    sidebar = HHLottery().get_sidebar_nav()
+    assert sidebar[0]["nav_key"] == "main"
+    assert sidebar[0]["title"] == "HHCLUB 工作台"
+    assert (ROOT / "plugins.v3/hhlottery/frontend").is_dir()
+    remote_entry = (ROOT / "plugins.v3/hhlottery/dist/assets/remoteEntry.js").read_text(
+        encoding="utf-8"
+    )
+    assert "./assets/" not in remote_entry
+    # 暴露模块使用固定文件名：宿主按插件版本长期缓存入口，文件名带 hash 会让旧入口 404。
+    assert "./__federation_expose_AppPage.js" in remote_entry
+    for exposed in ("Page", "Config", "AppPage"):
+        stable = ROOT / f"plugins.v3/hhlottery/dist/assets/__federation_expose_{exposed}.js"
+        assert stable.is_file()
+    # 历史构建写入浏览器缓存的旧入口仍能解析到兼容别名。
+    legacy = ROOT / "plugins.v3/hhlottery/dist/assets/__federation_expose_Page-B_P3iNkD.js"
+    assert legacy.is_file()
+    assert "./__federation_expose_Page.js" in legacy.read_text(encoding="utf-8")
 
 
 def walk(nodes):
@@ -130,6 +149,36 @@ def test_declarative_form_and_page_are_local_and_cover_legacy_config(plugin):
     components = {node["component"] for node in walk(page)}
     assert {"VCard", "VTable", "VApexChart"} <= components
     json.dumps((form, defaults, page))
+
+
+def test_notification_templates_keep_metrics_and_warm_wording(plugin):
+    """焕新版文案需保留关键数字，并带上情绪价值收尾。"""
+    plugin.init_plugin({"cookie": "test=value", "cookie_source": "manual", "notify": True})
+
+    summary = plugin._build_summary(
+        {
+            "count": 5,
+            "cost": 10000,
+            "earned": 4100,
+            "wins": 5,
+            "prize_detail": {"魔力 2,000": {"type": "beans", "count": 2, "total": 4000, "value": 2000}},
+        },
+        361162,
+        "达到最大抽奖次数（5）",
+    )
+    assert "5 次" in summary
+    assert "10,000" in summary and "361,162" in summary
+    assert "-5,900" in summary
+    assert "达到最大抽奖次数（5）" in summary
+    assert "魔力 2,000 × 2" in summary
+    assert "下一次" in summary or "风向" in summary
+
+    formatted = plugin._format_notification("🎡 本轮转盘落幕，战报奉上", summary)
+    assert formatted.count("🕒") >= 1
+    assert formatted.rstrip().endswith("💛")
+
+    html = plugin.get_page()
+    json.dumps(html)
 
 
 def test_registered_api_handlers_have_no_parameters_and_dispatch_directly(
@@ -243,6 +292,66 @@ def test_history_old_and_new_prize_shapes_survive_round_save_and_display(plugin)
     assert stored["stats"]["total_pnl"] == 3
     assert stored["round_records"][:2] == before["round_records"]
     assert stored["history"] == before["history"]
+
+
+def test_totals_accumulate_beyond_retained_record_window(plugin):
+    """累计账本独立于 200 轮记录：记录被截断后总量仍保留。"""
+    plugin.save_data(
+        "hhlottery_data",
+        {
+            "round_records": [
+                {
+                    "time": "2020-01-01 01:00:00",
+                    "count": 2,
+                    "cost": 10,
+                    "earned": 20,
+                    "wins": 2,
+                    "prizes": {"魔力 20": 1},
+                }
+            ]
+        },
+    )
+    snapshot = plugin._api_workbench()
+    assert snapshot["total"] == {
+        "rounds": 1,
+        "count": 2,
+        "cost": 10,
+        "earned": 20,
+        "pnl": 10,
+        "wins": 2,
+    }
+
+    for _ in range(3):
+        plugin._save_round_stats(
+            {"count": 1, "cost": 5, "wins": 1, "earned": 1, "prize_detail": {}, "history": []},
+            90,
+            "done",
+        )
+
+    stored = plugin._load_data()
+    # 模拟记录窗口被截断：只留最后一轮，累计账本不应回退。
+    stored["round_records"] = stored["round_records"][-1:]
+    stored["stats"] = {}
+    plugin.save_data("hhlottery_data", stored)
+
+    snapshot = plugin._api_workbench()
+    assert snapshot["retained"]["rounds"] == 1
+    assert snapshot["total"] == {
+        "rounds": 4,
+        "count": 5,
+        "cost": 25,
+        "earned": 23,
+        "pnl": -2,
+        "wins": 5,
+    }
+    # 迁移只发生一次，后续保存继续增量累加。
+    plugin._save_round_stats(
+        {"count": 1, "cost": 2, "wins": 0, "earned": 0, "prize_detail": {}, "history": []},
+        88,
+        "done",
+    )
+    assert plugin._api_workbench()["total"]["rounds"] == 5
+    assert plugin._api_workbench()["total"]["cost"] == 27
 
 
 def test_real_host_storage_uses_same_class_name_and_history_key():
