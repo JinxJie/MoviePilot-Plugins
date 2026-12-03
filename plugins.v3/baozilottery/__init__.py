@@ -1679,7 +1679,7 @@ class BaoziLottery(_PluginBase):
                     raise RuntimeError("配置已变更或收到停止请求")
                 self._archive_pending()
                 logger.warning(
-                    "包子上一笔抽奖结果未知，已归档并继续保留中奖邮件；未补记奖品或重发旧请求"
+                    "包子上一笔抽奖结果未知，已归档并继续新抽奖；未补记奖品或重发旧请求"
                 )
             limit = 5000 if self._maximum else self._count
             target = (
@@ -1947,11 +1947,6 @@ class BaoziLottery(_PluginBase):
                 mail_status = "未启用"
                 if clean_mail and session is None:
                     mail_status = "未执行：站点会话不可用"
-                elif clean_mail and (pending or unknown_mail_guard):
-                    mail_status = "因存在待核对抽奖而跳过，中奖邮件已保留"
-                    logger.info(
-                        "包子中奖站内信清理跳过：存在当前或已归档的待核对抽奖，保留邮件供核对"
-                    )
                 elif clean_mail:
                     try:
                         logger.info(
@@ -1993,7 +1988,7 @@ class BaoziLottery(_PluginBase):
                     )
                 if unknown_mail_guard:
                     lines.append(
-                        "⚠️ 历史未知结果尚未核对，中奖邮件继续保留；请在站点核对后通过设置确认。"
+                        "⚠️ 历史未知结果尚未核对；站内信清理仍按自动清理设置执行，请在站点核对后通过设置确认。"
                     )
                 if pending:
                     lines.append(
@@ -2363,7 +2358,7 @@ class BaoziLottery(_PluginBase):
                                 "VSwitch",
                                 "clean_mail",
                                 "自动清理中奖站内信",
-                                "默认关闭；结束或手动停止后清理收件箱各页标题完全等于「幸运大转盘 中奖通知」的邮件；当前或已归档结果未核对时保留",
+                                "默认关闭；任务结束或停止后清理收件箱各页标题完全等于「幸运大转盘 中奖通知」的邮件；待核对结果不影响清理",
                             ),
                         ),
                     ],
@@ -2374,7 +2369,7 @@ class BaoziLottery(_PluginBase):
                                 "VSwitch",
                                 "confirm_unknown",
                                 "已在站点核对所有未知抽奖结果",
-                                "仅在任务完全结束后勾选保存：确认当前及历史未知请求均已人工核对，允许后续运行恢复清信；不会补记奖品或删除历史，保存后自动关闭",
+                                "仅用于标记当前及历史未知请求已完成站点核对；不会补记奖品或删除历史，保存后自动关闭",
                             ),
                         )
                     ],
@@ -2870,7 +2865,7 @@ class BaoziLottery(_PluginBase):
                         "type": "warning",
                         "variant": "tonal",
                         "class": "mb-3",
-                        "text": "存在尚未核对的历史未知抽奖，中奖邮件继续保留；归档不会解除保护。请在站点核对后，通过设置确认所有未知结果。",
+                        "text": "存在尚未核对的历史未知抽奖；中奖邮件清理仍按自动清理设置执行。请在站点核对后，通过设置确认所有未知结果。",
                     },
                 }
             )

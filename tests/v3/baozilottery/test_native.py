@@ -240,7 +240,9 @@ def test_stop_service_inside_task_reports_not_drained_without_waiting_for_itself
 
 
 @pytest.mark.parametrize("source", ["pending", "legacy_archive", "guard_only"])
-def test_unknown_mail_protection_survives_runs_until_explicit_idle_confirmation(source):
+def test_unknown_result_guard_survives_runs_and_confirmation_without_blocking_mail_cleanup(
+    source,
+):
     success = Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}})
     config = {"cookie": "test=value", "count": 1, "mode": "single", "clean_mail": True}
     obj, session = plugin(
@@ -255,16 +257,17 @@ def test_unknown_mail_protection_survives_runs_until_explicit_idle_confirmation(
         obj.save_data("unknown_mail_guard", True)
     obj._clean_messages = MagicMock(return_value=0)
     assert obj._run()["count"] == 0
-    obj._clean_messages.assert_not_called()
+    obj._clean_messages.assert_called_once_with(session)
     assert obj.get_data("pending") is None and obj._unknown_mail_guard()
     assert "历史未知结果尚未核对" in obj.messages[-1]["text"]
+    assert "清理仍按自动清理设置执行" in obj.messages[-1]["text"]
     again, _ = plugin([], **config)
     again.data = obj.data
     again._session = lambda: session
     again._clean_messages = MagicMock(return_value=0)
     assert again._run()["success"]
-    again._clean_messages.assert_not_called()
-    assert "归档不会解除保护" in str(again.get_page())
+    again._clean_messages.assert_called_once_with(session)
+    assert "中奖邮件清理仍按自动清理设置执行" in str(again.get_page())
     archive = again.get_data("unknown_history")
     statistics = again.get_data("statistics")
     again.init_plugin({**config, "confirm_unknown": True})
@@ -273,7 +276,7 @@ def test_unknown_mail_protection_survives_runs_until_explicit_idle_confirmation(
     assert again.get_data("unknown_history") == archive
     assert again.get_data("statistics") == statistics
     assert again._run()["success"]
-    again._clean_messages.assert_called_once_with(session)
+    assert again._clean_messages.call_count == 2
     assert len(session.posts) == 3
 
 
@@ -292,12 +295,12 @@ def test_unknown_guard_is_saved_before_archiving_and_survives_history_truncation
     assert obj.get_data("unknown_mail_guard") is True
     obj.save_data("unknown_history", [])
     assert obj._unknown_mail_guard()
-    obj._clean_messages.assert_not_called()
+    obj._clean_messages.assert_called_once_with(session)
     assert len(session.posts) == 1
 
 
 @pytest.mark.parametrize("failure_key", ["unknown_mail_guard", "unknown_history"])
-def test_unknown_archive_write_failure_keeps_pending_and_preserves_mail(failure_key):
+def test_unknown_archive_write_failure_keeps_pending_and_still_cleans_mail(failure_key):
     obj, session = plugin([], clean_mail=True)
     marker = {"time": "unknown", "count": 1, "cost": 100}
     obj.save_data("pending", marker)
@@ -312,7 +315,7 @@ def test_unknown_archive_write_failure_keeps_pending_and_preserves_mail(failure_
     assert not obj._run()["success"]
     assert obj.get_data("pending") == marker
     assert not session.posts
-    obj._clean_messages.assert_not_called()
+    obj._clean_messages.assert_called_once_with(session)
 
 
 def test_confirmation_during_active_task_cannot_clear_its_unknown_request(caplog):
@@ -329,7 +332,7 @@ def test_confirmation_during_active_task_cannot_clear_its_unknown_request(caplog
     assert not obj._run()["success"]
     assert obj.get_data("pending") and obj.config["confirm_unknown"] is False
     assert "确认未执行" in caplog.text
-    obj._clean_messages.assert_not_called()
+    obj._clean_messages.assert_called_once_with(session)
     obj.init_plugin({**config, "confirm_unknown": True})
     assert obj.get_data("pending") is None
     assert len(obj.get_data("unknown_history")) == 1
@@ -353,7 +356,7 @@ def test_confirmed_old_unknown_does_not_cover_later_unknown_requests():
     assert not obj._run()["success"] and obj.get_data("pending")
     assert not obj._run()["success"] and obj.get_data("pending") is None
     assert obj.get_data("unknown_mail_guard") is True
-    obj._clean_messages.assert_not_called()
+    assert obj._clean_messages.call_count == 2
     assert len(session.posts) == 2
 
 
@@ -648,7 +651,8 @@ def test_history_save_failure_keeps_confirmed_cost_and_prizes():
     assert not result["success"] and result["count"] == 1
     assert "站点已确认" in result["message"] and "保存失败" in result["message"]
     assert len(session.posts) == 1 and obj.get_data("pending")
-    assert not obj.get_data("history") and not clean.called
+    assert not obj.get_data("history")
+    clean.assert_called_once_with(session)
     assert "本轮消耗：100 魔力" in obj.messages[-1]["text"]
     assert "本轮盈亏：-95 魔力" in obj.messages[-1]["text"]
     assert "魔力 5 ×1" in obj.messages[-1]["text"]
@@ -1207,7 +1211,7 @@ def test_run_cleans_confirmed_mail_after_stopping(ending, clean_mail):
     def post(url, **kwargs):
         if url.endswith("/messages.php"):
             assert obj._lock.locked()
-            assert obj.get_data("pending") is None
+            assert bool(obj.get_data("pending")) is (ending == "unknown")
             assert obj.get_data("history")[0]["count"] == 1
             mail_posts.append((url, kwargs))
             return Response(status=302)
@@ -1229,7 +1233,7 @@ def test_run_cleans_confirmed_mail_after_stopping(ending, clean_mail):
     assert result["count"] == 1
     assert result["success"] is (ending in ("complete", "prize"))
     assert len(session.posts) == (2 if ending in ("refusal", "unknown") else 1)
-    should_clean = clean_mail and ending != "unknown"
+    should_clean = clean_mail
     assert len(mail_posts) == int(should_clean)
     assert bool(mail_gets) is should_clean
     if should_clean:
@@ -1255,9 +1259,7 @@ def test_run_cleans_confirmed_mail_after_stopping(ending, clean_mail):
             for message in obj.messages
             if message["title"].endswith("抽奖结束")
         )
-        expected_mail = (
-            "因存在待核对抽奖而跳过，中奖邮件已保留" if clean_mail else "未启用"
-        )
+        expected_mail = "未启用"
         assert f"中奖站内信清理：{expected_mail}" in settlement
     assert bool(obj.get_data("pending")) is (ending == "unknown")
     assert obj.messages[-1]["title"].endswith("抽奖结束")
@@ -4521,7 +4523,7 @@ def test_statistics_save_failure_reconciles_confirmed_record_without_double_coun
     assert len(session.posts) == 1 and len(obj.get_data("history")) == min(
         history_size + 1, 200
     )
-    clean.assert_not_called()
+    clean.assert_called_once_with(session)
     obj._cookie = ""
     before = dict(obj.data)
     for _ in range(2):
