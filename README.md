@@ -9,7 +9,7 @@ JinxJie 的 [MoviePilot](https://github.com/jxxghp/MoviePilot) 第三方插件�
 | 插件 | 目录 | 版本 | 说明 |
 |------|------|------|------|
 | HHCLUB 自动抽奖（V2） | [`plugins.v2/hhlottery`](plugins.v2/hhlottery) | 1.0.8 | 定时自动抽奖、大奖通知、盈亏统计、站内信清理 |
-| HHCLUB 自动抽奖（V3） | [`plugins.v3/hhlottery`](plugins.v3/hhlottery) | 3.0.0 | V3 原生声明式配置与统计页面，兼容旧配置和历史，排队任务可安全取消 |
+| HHCLUB幸运大转盘 焕新版（V3） | [`plugins.v3/hhlottery`](plugins.v3/hhlottery) | 3.0.1 | Vue 联邦工作台四页合一；累计盈亏独立记账；通知文案全面焕新 |
 | NodeSeek 自动签到（V3） | [`plugins.v3/nodeseek`](plugins.v3/nodeseek) | 3.0.1 | 每日签到、鸡腿收益统计、签到记录与消息通知 |
 | 癫影自动签到（V3） | [`plugins.v3/dian115sign`](plugins.v3/dian115sign) | 3.0.2 | 普通签与运气签、转盘待核对后继续剩余计划、结束查询积分与次数 |
 | 癫影娱乐（V3） | [`plugins.v3/dian115wheel`](plugins.v3/dian115wheel) | 3.1.2 | 转盘、大富翁独立游玩，过程日志、积分护栏及结果记录 |
@@ -37,13 +37,13 @@ https://github.com/JinxJie/MoviePilot-Plugins
 点击插件名展开查看功能与更新历史。
 
 <details>
-<summary>1. 📢 HHCLUB 自动抽奖（HHLottery）</summary>
+<summary>1. 📢 HHCLUB幸运大转盘 焕新版（HHLottery）</summary>
 
-**V2 v1.0.8 / V3 v3.0.0 · 站点自动化 · HHCLUB 幸运大转盘**
+**V2 v1.0.8 / V3 v3.0.1 · 站点自动化 · HHCLUB幸运大转盘 焕新版**
 
-V3 独立实现位于 `plugins.v3/hhlottery`，使用原生 `get_form()` / `get_page()` 声明式界面，无需 Vue 联邦构建。保留 `HHLottery` 类名、`hhlottery_` 配置前缀、`hhlottery_data` 数据键及旧奖品记录格式；原 V2 1.0.8 实现保持并行。V3 可在配置页勾选「立即运行一次」或「停止当前抽奖」后保存；停止或后续配置保存会撤销尚未启动的一次性任务。
+V3 实现位于 `plugins.v3/hhlottery`，采用 Vue 联邦工作台（`dist/assets`），界面风格与 HHCLUB 站点统一（藏青底 + 橙色强调），提供总览、统计、抽奖记录、任务设置四页；插件详情页与侧栏工作台共用同一套界面。保留 `HHLottery` 类名、`hhlottery_` 配置前缀与 `hhlottery_data` 数据键，兼容旧配置和历史记录；原 V2 1.0.8 实现保持并行。总览的累计盈亏由独立账本记录，不受最近 200 轮记录截断影响。
 
-V3 迁移通过 `package.v2.json` 的 `v3: false` 明确保留旧 V2 发布入口；旧 V2 版本仍为 1.0.8、`release: true`，V3 独立实现从 3.0.0 起发布。
+V3 迁移通过 `package.v2.json` 的 `v3: false` 明确保留旧 V2 发布入口；旧 V2 版本仍为 1.0.8、`release: true`。V3 因包含 Vue 联邦产物，按官方门禁要求 `release: true`，发布时随工作流打包前端资源。
 
 **功能：**
 后台自动执行 HHCLUB 幸运大转盘抽奖，支持定时运行、手动停止、抽奖统计和结果通知。

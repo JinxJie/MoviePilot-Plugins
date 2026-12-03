@@ -1,0 +1,787 @@
+<script setup lang="ts">
+import { computed, getCurrentInstance, onBeforeUnmount, onMounted, ref } from 'vue';
+import Icon from './Icon.vue';
+import SettingsEditor from './SettingsEditor.vue';
+import {
+  cloneConfig,
+  configFromResponse,
+  errorMessage,
+  pluginFormPath,
+  pluginPath,
+  requestHost,
+} from '../lib/api';
+import { useWorkbench } from '../composables/useWorkbench';
+import type { FederationProps, PluginConfig, RoundRecord } from '../types';
+import Pokeball from './Pokeball.vue';
+import brandLogo from '../assets/hhclub-logo.png';
+import '../styles.css';
+
+const props = withDefaults(defineProps<FederationProps & { pollIntervalMs?: number }>(), {
+  api: () => ({}),
+  pluginId: '',
+  sourcePluginId: '',
+  initialConfig: () => ({}),
+  pollIntervalMs: 6000,
+});
+
+const instance = getCurrentInstance();
+const emit = defineEmits<{ close: [] }>();
+// 宿主在插件弹窗里以 onClose 传入关闭能力，侧栏全页不传；没有监听方时不显示关闭按钮。
+const canClose = computed(() => typeof instance?.vnode.props?.onClose === 'function');
+
+function requestClose(): void {
+  emit('close');
+}
+
+const viewNames = ['overview', 'statistics', 'records', 'settings'] as const;
+type ViewName = (typeof viewNames)[number];
+const view = ref<ViewName>('overview');
+const theme = ref<'light' | 'dark'>('light');
+const search = ref('');
+const recordFilter = ref('all');
+const config = ref<PluginConfig>({ ...props.initialConfig });
+const configLoading = ref(false);
+const configSaving = ref(false);
+const configFeedback = ref('');
+const configError = ref('');
+const configReadController = ref<AbortController>();
+const configSaveController = ref<AbortController>();
+let mounted = true;
+
+const { snapshot, loading, actionPending, requestError, lastUpdated, refresh, performAction } =
+  useWorkbench(props.api, props.pluginId, props.pollIntervalMs);
+const numberFormat = new Intl.NumberFormat('zh-CN');
+const viewLabel: Record<ViewName, string> = {
+  overview: '总览',
+  statistics: '统计',
+  records: '抽奖记录',
+  settings: '任务设置',
+};
+const stateLabel = computed(
+  () =>
+    ({ idle: '就绪', queued: '排队中', running: '运行中', stopping: '停止中' })[
+      snapshot.value.state
+    ],
+);
+const actionIsStop = computed(
+  () =>
+    snapshot.value.running ||
+    snapshot.value.state === 'running' ||
+    snapshot.value.state === 'queued',
+);
+const actionLabel = computed(() => (actionIsStop.value ? '请求停止' : '立即执行'));
+const filteredRecords = computed(() => {
+  const query = search.value.trim().toLocaleLowerCase('zh-CN');
+  return snapshot.value.records.filter((record) => {
+    const state = record.status || record.stop_reason || (record.pnl >= 0 ? '已完成' : '有亏损');
+    const searchable = [
+      record.time,
+      record.number,
+      record.stop_reason,
+      state,
+      record.count,
+      record.pnl,
+    ]
+      .join(' ')
+      .toLocaleLowerCase('zh-CN');
+    const matchesQuery = !query || searchable.includes(query);
+    const matchesFilter =
+      recordFilter.value === 'all' ||
+      (recordFilter.value === 'profit' && record.pnl >= 0) ||
+      (recordFilter.value === 'loss' && record.pnl < 0) ||
+      (recordFilter.value === 'stopped' && Boolean(record.stop_reason));
+    return matchesQuery && matchesFilter;
+  });
+});
+const dailyBars = computed(() => {
+  const entries = snapshot.value.daily.slice(-7);
+  const max = Math.max(1, ...entries.map((entry) => Math.abs(entry.pnl)));
+  return entries.map((entry) => ({
+    ...entry,
+    height: Math.max(4, Math.round((Math.abs(entry.pnl) / max) * 100)),
+  }));
+});
+const chartTotal = computed(() => dailyBars.value.reduce((total, entry) => total + entry.pnl, 0));
+const prizeUnits: Record<string, string> = {
+  beans: '豆',
+  vip: '天',
+  rainbow: '天',
+  upload: 'GB',
+  invite: '个',
+  makeup: '个',
+  rename_card: '张',
+};
+const prizeUnit = (type: string) => prizeUnits[type] ?? '数量';
+void prizeUnit;
+const publicError = computed(() => requestError.value || snapshot.value.error || '');
+
+async function readFullConfig(signal: AbortSignal): Promise<PluginConfig> {
+  const [formResponse, configResponse] = await Promise.all([
+    requestHost(props.api, 'get', pluginFormPath(props.pluginId), undefined, signal),
+    requestHost(props.api, 'get', pluginPath(props.pluginId), undefined, signal),
+  ]);
+  return {
+    ...configFromResponse(formResponse),
+    ...configFromResponse(configResponse),
+  };
+}
+
+async function loadConfig(): Promise<void> {
+  if (!props.pluginId || !mounted) return;
+  configReadController.value?.abort();
+  const controller = new AbortController();
+  configReadController.value = controller;
+  configLoading.value = true;
+  configError.value = '';
+  try {
+    const current = await readFullConfig(controller.signal);
+    if (!mounted || controller.signal.aborted) return;
+    config.value = { ...cloneConfig(props.initialConfig), ...current };
+    configFeedback.value = '已重新读取宿主默认值与当前配置。';
+  } catch (error) {
+    if (mounted && !controller.signal.aborted) configError.value = errorMessage(error);
+  } finally {
+    if (configReadController.value === controller) configReadController.value = undefined;
+    if (mounted && !controller.signal.aborted) configLoading.value = false;
+  }
+}
+
+async function saveConfig(next: PluginConfig): Promise<void> {
+  if (configSaving.value || !props.pluginId) return;
+  configSaveController.value?.abort();
+  const controller = new AbortController();
+  configSaveController.value = controller;
+  configSaving.value = true;
+  configError.value = '';
+  configFeedback.value = '正在提交完整配置…';
+  try {
+    const response = await requestHost(
+      props.api,
+      'put',
+      pluginPath(props.pluginId),
+      next,
+      controller.signal,
+    );
+    if (!mounted || controller.signal.aborted) return;
+    const successMessage =
+      typeof response === 'object' && response !== null && 'message' in response
+        ? String(response.message)
+        : '配置已保存。';
+    try {
+      const persisted = await readFullConfig(controller.signal);
+      if (!mounted || controller.signal.aborted) return;
+      config.value = { ...next, ...persisted };
+      config.value.onlyonce = false;
+      config.value.stop_current = false;
+      configFeedback.value = `${successMessage} 已重新读取配置，一次性开关已复位。`;
+    } catch (readError) {
+      if (!mounted || controller.signal.aborted) return;
+      config.value = { ...next, onlyonce: false, stop_current: false };
+      configFeedback.value = `${successMessage} 但重新读取失败，一次性开关已在本页复位。`;
+      configError.value = errorMessage(readError);
+    }
+  } catch (error) {
+    if (mounted && !controller.signal.aborted) {
+      configError.value = errorMessage(error);
+      configFeedback.value = '保存失败；修改仍保留在表单中，可以修正后重试。';
+    }
+  } finally {
+    if (configSaveController.value === controller) configSaveController.value = undefined;
+    if (mounted && !controller.signal.aborted) configSaving.value = false;
+  }
+}
+
+function handleAction(): void {
+  void performAction(actionIsStop.value ? 'stop' : 'start');
+}
+
+function formatNumber(value: number | null | undefined): string {
+  return value === null || value === undefined ? '—' : numberFormat.format(value);
+}
+
+function formatSigned(value: number): string {
+  return `${value > 0 ? '+' : ''}${formatNumber(value)}`;
+}
+
+function displayDate(value: string | null): string {
+  if (!value) return '暂无计划';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString('zh-CN');
+}
+
+function statusFor(record: RoundRecord): string {
+  return record.status || record.stop_reason || (record.pnl >= 0 ? '已完成' : '有亏损');
+}
+
+function statusClass(record: RoundRecord): string {
+  if (record.pnl < 0) return 'badge-warning';
+  return record.stop_reason ? 'badge-success' : 'badge-primary';
+}
+
+function switchView(next: ViewName): void {
+  view.value = next;
+  if (typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+function focusMain(): void {
+  if (typeof document === 'undefined') return;
+  document.getElementById('hhlottery-main')?.focus();
+}
+
+onMounted(() => {
+  void loadConfig();
+});
+
+onBeforeUnmount(() => {
+  mounted = false;
+  configReadController.value?.abort();
+  configSaveController.value?.abort();
+});
+</script>
+
+<template>
+  <div class="hhlottery-root" :data-theme="theme">
+    <a class="skip-link" href="#hhlottery-main" @click.prevent="focusMain">跳到主要内容</a>
+    <div class="ambient ambient-primary" aria-hidden="true" />
+    <div class="ambient ambient-info" aria-hidden="true" />
+    <div class="app-shell">
+      <header class="topbar">
+        <a
+          class="brand"
+          href="#overview"
+          aria-label="HHCLUB 抽奖工作台"
+          @click.prevent="switchView('overview')"
+        >
+          <img class="brand-mark" :src="brandLogo" alt="" aria-hidden="true" />
+          <span class="brand-copy"><strong>HHCLUB</strong><small>幸运大转盘 焕新版</small></span>
+        </a>
+        <nav class="main-nav" aria-label="主要导航" role="tablist">
+          <button
+            v-for="item in viewNames"
+            :key="item"
+            class="nav-item"
+            :class="{ 'is-active': view === item }"
+            type="button"
+            role="tab"
+            :aria-selected="view === item"
+            @click="switchView(item)"
+          >
+            <Icon
+              :name="
+                item === 'overview'
+                  ? 'grid'
+                  : item === 'statistics'
+                    ? 'chart'
+                    : item === 'records'
+                      ? 'record'
+                      : 'settings'
+              "
+              :size="16"
+            />
+            <span>{{ viewLabel[item] }}</span>
+            <em v-if="item === 'records'" class="nav-count">{{ snapshot.records.length }}</em>
+          </button>
+        </nav>
+        <div class="topbar-actions">
+          <span class="live-pill"><span />实时工作台</span>
+          <button
+            class="icon-button"
+            type="button"
+            :aria-label="theme === 'dark' ? '切换浅色主题' : '切换深色主题'"
+            :aria-pressed="theme === 'dark'"
+            @click="theme = theme === 'dark' ? 'light' : 'dark'"
+          >
+            <Icon :name="theme === 'dark' ? 'sun' : 'moon'" :size="15" />
+          </button>
+          <button
+            v-if="canClose"
+            class="icon-button"
+            type="button"
+            aria-label="关闭"
+            title="关闭"
+            @click="requestClose"
+          >
+            <Icon name="close" :size="15" />
+          </button>
+        </div>
+      </header>
+
+      <main id="hhlottery-main" tabindex="-1">
+        <div v-if="publicError" class="error-banner" role="alert">
+          <Icon name="info" />{{ publicError }}
+        </div>
+        <section
+          v-if="view === 'overview'"
+          class="view-panel"
+          role="tabpanel"
+          aria-labelledby="overview-heading"
+        >
+          <div class="page-heading">
+            <div>
+              <div class="eyebrow">HHCLUB · LOTTERY CONTROL</div>
+              <h1 id="overview-heading">把每一次抽奖，交给计划<span>.</span></h1>
+              <p>读取插件工作台快照；只在明确点击时发送启动或停止请求。</p>
+            </div>
+            <button
+              class="button button-secondary"
+              type="button"
+              :disabled="loading"
+              @click="refresh"
+            >
+              <Icon name="refresh" /><span>{{ loading ? '正在读取…' : '刷新数据' }}</span>
+            </button>
+          </div>
+          <div class="hero-grid">
+            <article class="panel hero-panel">
+              <div class="hero-copy">
+                <span class="status-label"
+                  ><span class="status-dot" :class="`state-${snapshot.state}`" /><span>{{
+                    stateLabel
+                  }}</span
+                  ><i />{{ snapshot.pending ? '有待处理任务' : '状态来自插件工作台' }}</span
+                >
+                <h2>
+                  今天也要<br /><strong>好运连连<span>。</span></strong>
+                </h2>
+                <p>任务只通过工作台 API 显示真实状态。<br />不会在页面载入时自动启动抽奖。</p>
+                <div class="hero-actions">
+                  <button
+                    class="button"
+                    :class="actionIsStop ? 'button-danger' : 'button-primary'"
+                    type="button"
+                    :disabled="actionPending || loading || snapshot.state === 'stopping'"
+                    @click="handleAction"
+                  >
+                    <Icon :name="actionIsStop ? 'stop' : 'play'" /><span>{{
+                      actionPending ? '请求处理中…' : actionLabel
+                    }}</span>
+                  </button>
+                  <span class="hero-schedule"
+                    ><Icon name="clock" />下次执行
+                    <strong>{{ displayDate(snapshot.next_run) }}</strong></span
+                  >
+                </div>
+              </div>
+              <div class="hero-art" aria-hidden="true">
+                <div class="orbit-ring orbit-ring-one" />
+                <div class="orbit-ring orbit-ring-two" />
+                <div class="orbit-dot dot-one" />
+                <div class="orbit-dot dot-two" />
+                <div class="hh-orb">
+                  <Pokeball :size="118" />
+                </div>
+                <div class="art-label">
+                  AUTOMATION<br /><b>{{ snapshot.state.toUpperCase() }}</b>
+                </div>
+              </div>
+            </article>
+            <article class="panel site-card">
+              <div class="card-topline">
+                <span class="section-kicker">PLUGIN STATUS</span><Icon name="globe" />
+              </div>
+              <div class="site-identity">
+                <img class="site-logo" :src="brandLogo" alt="" aria-hidden="true" />
+                <div>
+                  <h2>HHCLUB</h2>
+                  <span>{{ props.pluginId || '当前实例' }}</span>
+                </div>
+                <span class="site-verified"><Icon name="check" /></span>
+              </div>
+              <div class="site-rule" />
+              <div class="site-details">
+                <div>
+                  <span>任务状态</span><strong>{{ stateLabel }}</strong>
+                </div>
+                <div>
+                  <span>待处理</span><strong>{{ snapshot.pending ? '是' : '否' }}</strong>
+                </div>
+                <div>
+                  <span>最近快照</span
+                  ><strong>{{ lastUpdated ? displayDate(lastUpdated) : '尚未读取' }}</strong>
+                </div>
+              </div>
+              <button class="text-link" type="button" @click="switchView('settings')">
+                查看任务配置<Icon name="sparkle" />
+              </button>
+            </article>
+          </div>
+          <div class="stats-grid" aria-label="插件当前指标">
+            <article class="panel stat-card">
+              <div class="stat-top">
+                <span>当前憨豆</span><span class="stat-icon primary"><Icon name="coin" /></span>
+              </div>
+              <div class="stat-value">
+                <span>{{ formatNumber(snapshot.balance.value) }}</span
+                ><span class="stat-unit">豆</span>
+              </div>
+              <div class="stat-footer">
+                <span>余额时间</span><strong>{{ displayDate(snapshot.balance.time) }}</strong>
+              </div>
+            </article>
+            <article class="panel stat-card">
+              <div class="stat-top">
+                <span>今日抽奖次数</span><span class="stat-icon info"><Icon name="sparkle" /></span>
+              </div>
+              <div class="stat-value">
+                <span>{{ formatNumber(snapshot.today.count) }}</span
+                ><span class="stat-unit">次</span>
+              </div>
+              <div class="stat-footer">
+                <span>今日轮次</span><strong>{{ formatNumber(snapshot.today.rounds) }}</strong>
+              </div>
+            </article>
+            <article class="panel stat-card">
+              <div class="stat-top">
+                <span>今日净收益</span><span class="stat-icon success"><Icon name="check" /></span>
+              </div>
+              <div class="stat-value" :class="snapshot.today.pnl < 0 ? 'negative' : 'positive'">
+                <span>{{ formatSigned(snapshot.today.pnl) }}</span
+                ><span class="stat-unit">豆</span>
+              </div>
+              <div class="stat-footer">
+                <span>消耗 {{ formatNumber(snapshot.today.cost) }}</span
+                ><span>获得 {{ formatNumber(snapshot.today.earned) }}</span>
+              </div>
+            </article>
+            <article class="panel stat-card">
+              <div class="stat-top">
+                <span>累计盈亏</span
+                ><span class="stat-icon warning"><Icon name="chart" /></span>
+              </div>
+              <div class="stat-value" :class="snapshot.total.pnl < 0 ? 'negative' : 'positive'">
+                <span>{{ formatSigned(snapshot.total.pnl) }}</span
+                ><span class="stat-unit">豆</span>
+              </div>
+              <div class="stat-footer">
+                <span
+                  >累计 {{ formatNumber(snapshot.total.rounds) }} 轮 ·
+                  {{ formatNumber(snapshot.total.count) }} 次</span
+                >
+              </div>
+            </article>
+          </div>
+          <div class="section-heading section-heading-spaced">
+            <div>
+              <span class="section-kicker">PRIZE OVERVIEW</span>
+              <h2>奖品总览</h2>
+              <p>来自当前工作台记录的奖品汇总。</p>
+            </div>
+            <button class="text-link" type="button" @click="switchView('statistics')">
+              查看完整统计<Icon name="sparkle" />
+            </button>
+          </div>
+          <div v-if="snapshot.prizes.length" class="prize-grid">
+            <article
+              v-for="prize in snapshot.prizes"
+              :key="`${prize.name}-${prize.type}`"
+              class="panel prize-card"
+            >
+              <span class="prize-icon purple">✦</span>
+              <div>
+                <span>{{ prize.name }}</span
+                ><strong
+                  >{{ formatNumber(prize.count) }}
+                  <small
+                    >次 · {{ formatNumber(prize.total) }} {{ prizeUnit(prize.type) }}</small
+                  ></strong
+                >
+              </div>
+            </article>
+          </div>
+          <div v-else class="empty-state panel">目前没有可展示的奖品汇总。</div>
+          <div class="lower-grid">
+            <article class="panel activity-card">
+              <div class="section-heading">
+                <div>
+                  <span class="section-kicker">RECENT ACTIVITY</span>
+                  <h2>最近记录</h2>
+                  <p>显示接口返回的最新安全轮次。</p>
+                </div>
+                <button class="text-link" type="button" @click="switchView('records')">
+                  全部记录<Icon name="sparkle" />
+                </button>
+              </div>
+              <div v-if="snapshot.records.length" class="activity-list">
+                <div
+                  v-for="record in snapshot.records.slice(0, 3)"
+                  :key="`${record.number ?? ''}-${record.time ?? ''}`"
+                  class="activity-item"
+                >
+                  <span class="activity-icon success"><Icon name="check" /></span>
+                  <div>
+                    <strong>{{ record.stop_reason || '本轮完成' }}</strong
+                    ><span
+                      >{{ record.time || '时间未知' }} · {{ formatNumber(record.count) }} 抽</span
+                    >
+                  </div>
+                  <b :class="record.pnl < 0 ? 'negative' : 'positive'"
+                    >{{ formatSigned(record.pnl) }}<small> 豆</small></b
+                  >
+                </div>
+              </div>
+              <div v-else class="empty-state">暂无轮次记录。</div>
+            </article>
+            <article class="panel schedule-card">
+              <div class="section-heading">
+                <div>
+                  <span class="section-kicker">TASK SCHEDULE</span>
+                  <h2>任务安排</h2>
+                  <p>只展示后端报告的计划信息。</p>
+                </div>
+                <span class="round-icon"><Icon name="clock" /></span>
+              </div>
+              <div class="schedule-line">
+                <span class="timeline-point completed"><Icon name="check" /></span>
+                <div>
+                  <strong>数据覆盖</strong
+                  ><span>{{ snapshot.scope.from || '—' }} 至 {{ snapshot.scope.to || '—' }}</span>
+                </div>
+                <span class="badge badge-muted">{{ snapshot.scope.rounds }} 轮</span>
+              </div>
+              <div class="schedule-line">
+                <span class="timeline-point upcoming" />
+                <div>
+                  <strong>下一次自动抽奖</strong><span>{{ displayDate(snapshot.next_run) }}</span>
+                </div>
+                <span class="badge badge-primary">{{
+                  snapshot.next_run ? '待执行' : '未安排'
+                }}</span>
+              </div>
+              <div class="schedule-footnote">
+                <Icon name="info" />未计划任务不会在页面打开时自动运行。
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <section
+          v-else-if="view === 'statistics'"
+          class="view-panel"
+          role="tabpanel"
+          aria-labelledby="statistics-heading"
+        >
+          <div class="page-heading">
+            <div>
+              <div class="eyebrow">STATS &amp; INSIGHTS</div>
+              <h1 id="statistics-heading">每一笔盈亏，都有迹可循<span>.</span></h1>
+              <p>统计只采用插件提供的今日、保留轮次与每日快照。</p>
+            </div>
+            <button
+              class="button button-secondary"
+              type="button"
+              :disabled="loading"
+              @click="refresh"
+            >
+              <Icon name="refresh" />刷新数据
+            </button>
+          </div>
+          <div class="statistics-layout">
+            <article class="panel chart-card">
+              <div class="section-heading">
+                <div>
+                  <span class="section-kicker">RECENT DAYS</span>
+                  <h2>每日净收益</h2>
+                  <p>实际 daily 数据 · 最近 {{ dailyBars.length }} 个有记录日期</p>
+                </div>
+                <span class="badge" :class="chartTotal < 0 ? 'badge-warning' : 'badge-success'"
+                  >{{ formatSigned(chartTotal) }} 豆</span
+                >
+              </div>
+              <div class="chart-total">{{ formatSigned(chartTotal) }} <span>豆</span></div>
+              <div v-if="dailyBars.length" class="bar-chart" role="img" aria-label="每日净收益趋势">
+                <div class="chart-gridlines"><span>高</span><span>0</span></div>
+                <div class="bars">
+                  <div v-for="entry in dailyBars" :key="entry.date" class="bar-group">
+                    <b>{{ formatSigned(entry.pnl) }}</b
+                    ><i
+                      :class="{ 'bar-negative': entry.pnl < 0 }"
+                      :style="{ height: `${entry.height}%` }"
+                    /><small>{{ entry.date }}</small>
+                  </div>
+                </div>
+              </div>
+              <div v-else class="empty-state">暂无每日统计数据。</div>
+            </article>
+            <article class="panel summary-card">
+              <span class="section-kicker">TODAY &amp; RETAINED</span>
+              <h2>统计摘要</h2>
+              <div class="summary-number">
+                {{ formatSigned(snapshot.today.pnl)
+                }}<span>今日净收益 · {{ formatNumber(snapshot.today.rounds) }} 轮</span>
+              </div>
+              <div class="summary-row">
+                <span>今日抽奖 / 命中</span
+                ><strong
+                  >{{ formatNumber(snapshot.today.count) }} /
+                  {{ formatNumber(snapshot.today.wins) }}</strong
+                >
+              </div>
+              <div class="summary-row">
+                <span>保留轮次</span><strong>{{ formatNumber(snapshot.retained.rounds) }}</strong>
+              </div>
+              <div class="summary-row">
+                <span>保留轮次消耗 / 收益</span
+                ><strong
+                  >{{ formatNumber(snapshot.retained.cost) }} /
+                  {{ formatNumber(snapshot.retained.earned) }}</strong
+                >
+              </div>
+              <p class="quiet-note">
+                保留范围 {{ snapshot.scope.from || '—' }} 至 {{ snapshot.scope.to || '—' }}。
+              </p>
+            </article>
+          </div>
+          <article class="panel breakdown-panel">
+            <div class="section-heading">
+              <div>
+                <span class="section-kicker">WINNING BREAKDOWN</span>
+                <h2>奖品命中分布</h2>
+                <p>按后端当前快照中的奖品明细列出，不使用预设比例。</p>
+              </div>
+              <span class="badge badge-primary"
+                >{{ formatNumber(snapshot.retained.wins) }} 次命中</span
+              >
+            </div>
+            <div v-if="snapshot.prizes.length" class="prize-breakdown">
+              <div
+                v-for="prize in snapshot.prizes"
+                :key="`${prize.name}-${prize.type}`"
+                class="prize-row"
+              >
+                <span class="prize-icon purple">✦</span
+                ><span
+                  >{{ prize.name }} <small>{{ prize.type || '奖品' }}</small></span
+                ><b>{{ formatNumber(prize.count) }} 次</b
+                ><strong>{{ formatNumber(prize.total) }} {{ prizeUnit(prize.type) }}</strong>
+              </div>
+            </div>
+            <div v-else class="empty-state">暂无奖品明细。</div>
+          </article>
+        </section>
+
+        <section
+          v-else-if="view === 'records'"
+          class="view-panel"
+          role="tabpanel"
+          aria-labelledby="records-heading"
+        >
+          <div class="page-heading">
+            <div>
+              <div class="eyebrow">RUN HISTORY</div>
+              <h1 id="records-heading">每一轮结果，都留在这里<span>.</span></h1>
+              <p>显示后端提供的安全轮次记录，最新记录优先。</p>
+            </div>
+            <span class="badge badge-primary"
+              >{{ snapshot.records.length }} / {{ snapshot.scope.limit }} 轮</span
+            >
+          </div>
+          <article class="panel records-card">
+            <div class="records-toolbar">
+              <div>
+                <span class="section-kicker">RECENT RUNS</span>
+                <h2>运行记录</h2>
+                <span class="record-count"
+                  >显示 {{ filteredRecords.length }} 条，共 {{ snapshot.records.length }} 条</span
+                >
+              </div>
+              <div class="record-controls">
+                <label class="search-field"
+                  ><Icon name="search" /><input
+                    v-model="search"
+                    type="search"
+                    aria-label="搜索运行记录"
+                    placeholder="搜索时间、状态或停止原因" /></label
+                ><select v-model="recordFilter" aria-label="按盈亏/停止状态筛选">
+                  <option value="all">全部记录</option>
+                  <option value="profit">非负盈亏</option>
+                  <option value="loss">负盈亏</option>
+                  <option value="stopped">有停止原因</option>
+                </select>
+              </div>
+            </div>
+            <div class="table-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>运行时间</th>
+                    <th>抽奖次数</th>
+                    <th>消耗</th>
+                    <th>获得</th>
+                    <th>盈亏</th>
+                    <th>余额</th>
+                    <th>结束原因</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr
+                    v-for="record in filteredRecords"
+                    :key="`${record.number ?? ''}-${record.time ?? ''}`"
+                  >
+                    <td>{{ record.time || '—' }}</td>
+                    <td>{{ formatNumber(record.count) }}</td>
+                    <td>{{ formatNumber(record.cost) }} 豆</td>
+                    <td class="reward-value">{{ formatNumber(record.earned) }} 豆</td>
+                    <td :class="record.pnl < 0 ? 'negative' : 'positive'">
+                      {{ formatSigned(record.pnl) }} 豆
+                    </td>
+                    <td>{{ formatNumber(record.balance) }}</td>
+                    <td>
+                      <span class="badge" :class="statusClass(record)">{{
+                        statusFor(record)
+                      }}</span>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+              <div v-if="filteredRecords.length === 0" class="empty-records">
+                没有匹配的记录，试试其他关键词或筛选条件。
+              </div>
+            </div>
+            <div class="table-footer">
+              <Icon name="info" />覆盖 {{ snapshot.scope.from || '—' }} 至
+              {{ snapshot.scope.to || '—' }}；接口最多返回 {{ snapshot.scope.limit }} 轮。
+            </div>
+          </article>
+        </section>
+
+        <section v-else class="view-panel" role="tabpanel" aria-labelledby="settings-heading">
+          <div class="page-heading">
+            <div>
+              <div class="eyebrow">AUTOMATION SETTINGS</div>
+              <h1 id="settings-heading">把抽奖策略，安排妥当<span>.</span></h1>
+              <p>保存会写入当前实例的完整配置并触发插件重新初始化。</p>
+            </div>
+            <span class="badge badge-primary">17 项可见配置</span>
+          </div>
+          <SettingsEditor
+            :initial-config="config"
+            mode="standalone"
+            :loading="configLoading"
+            :saving="configSaving"
+            :feedback="configFeedback"
+            :error="configError"
+            @save="saveConfig"
+            @reload="loadConfig"
+          />
+        </section>
+
+        <footer class="page-footer">
+          <span>HHCLUB <i>·</i> AUTOMATION CONTROL</span
+          ><span
+            ><span class="status-dot" />{{
+              lastUpdated
+                ? `工作台快照 · ${displayDate(lastUpdated)}`
+                : loading
+                  ? '正在读取工作台…'
+                  : '等待工作台快照'
+            }}</span
+          >
+        </footer>
+      </main>
+      <div class="preview-notice">
+        <Icon name="info" /><span>数据来自插件工作台 API <i>/</i> 启动与停止仅响应明确点击</span
+        ><strong>HHLottery</strong>
+      </div>
+    </div>
+  </div>
+</template>
