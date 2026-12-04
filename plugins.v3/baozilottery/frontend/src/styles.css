@@ -617,9 +617,10 @@
 }
 .bz-panel-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px 12px;
   padding: 14px 16px 0;
 }
 .bz-panel-title {
@@ -634,10 +635,12 @@
   font-weight: 700;
   letter-spacing: 0.1px;
   color: var(--bz-ink);
+  white-space: nowrap;
 }
 .bz-panel-title small {
   color: var(--bz-subtle);
   font-size: 11px;
+  white-space: nowrap;
 }
 .bz-panel-body {
   padding: 12px 16px 16px;
@@ -821,6 +824,7 @@
   flex-wrap: wrap;
   gap: 8px;
   align-items: center;
+  min-width: 0;
 }
 .bz-search {
   display: inline-flex;
@@ -835,6 +839,8 @@
 }
 .bz-search input {
   width: 160px;
+  max-width: 100%;
+  min-width: 0;
   border: 0;
   background: none;
   outline: none;
@@ -864,10 +870,12 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
+  /* 宿主弹窗宽度与视口无关，按容器宽度切换布局才不会错位。 */
+  container-type: inline-size;
 }
 .bz-record {
   display: grid;
-  grid-template-columns: 96px minmax(0, 1fr) auto;
+  grid-template-columns: 108px minmax(0, 1fr) auto;
   gap: 12px;
   align-items: center;
   padding: 11px 13px;
@@ -876,15 +884,20 @@
   background: color-mix(in srgb, var(--bz-cream) 22%, var(--bz-paper));
 }
 .bz-record-time {
+  min-width: 0;
   color: var(--bz-muted);
   font-size: 11px;
-  white-space: nowrap;
+  line-height: 1.4;
+  /* 时间列同时承载「日期 + 次数 + 余额」，禁止 nowrap 才能不外溢到奖品区。 */
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .bz-record-time strong {
   display: block;
   color: var(--bz-ink);
   font-size: 11.5px;
   font-weight: 700;
+  white-space: nowrap;
 }
 .bz-record-prizes {
   display: flex;
@@ -1278,18 +1291,6 @@
   .bz-balance {
     min-width: 0;
   }
-  .bz-record {
-    grid-template-columns: minmax(0, 1fr) auto;
-  }
-  .bz-record-time {
-    grid-column: 1 / -1;
-    display: flex;
-    align-items: baseline;
-    gap: 8px;
-  }
-  .bz-record-time strong {
-    display: inline;
-  }
   .bz-form-body {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -1334,5 +1335,39 @@
   .bz-root .bz-glass.bz-glass {
     -webkit-backdrop-filter: none !important;
     backdrop-filter: none !important;
+  }
+}
+
+/* 记录卡片按容器宽度自适应：容器窄时时间独占首行，奖品与盈亏各占一列，杜绝重叠。 */
+@container (max-width: 620px) {
+  .bz-record {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 7px;
+  }
+  .bz-record-time {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 8px;
+  }
+  .bz-record-time strong {
+    display: inline;
+  }
+}
+
+/* 窄容器：面板头与工具栏各占一行，避免标题被压成竖排。 */
+@container (max-width: 560px) {
+  .bz-panel-head {
+    align-items: flex-start;
+  }
+  .bz-toolbar {
+    width: 100%;
+  }
+  .bz-search {
+    flex: 1 1 140px;
+  }
+  .bz-search input {
+    width: 100%;
   }
 }
