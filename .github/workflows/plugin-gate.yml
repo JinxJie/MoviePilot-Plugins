@@ -58,6 +58,10 @@ jobs:
         working-directory: MoviePilot
         run: uv sync --locked
 
+      - name: Install V3 plugin test dependencies
+        working-directory: MoviePilot-Plugins-Official
+        run: python scripts/install_v3_test_dependencies.py --python ../MoviePilot/.venv/bin/python
+
       - name: Run V3 plugin tests
         env:
           MOVIEPILOT_BACKEND_PATH: ${{ github.workspace }}/MoviePilot
