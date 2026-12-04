@@ -1371,3 +1371,87 @@
     width: 100%;
   }
 }
+
+/* ── MoviePilot App 原生客户端 ────────────────────────────────────────────────
+   联邦壳在内容区外层留 8px / 12px / 20px 内边距并自带圆角玻璃弹窗；
+   data-host="app" 时根节点吃掉这层留白、接管整页滚动，避免出现
+   「外壳玻璃框 + 插件圆角面板」的双层边框。安全区由顶栏与底部留白让位。 */
+.bz-root[data-host='app'] {
+  --app-safe-top: var(--mp-safe-top, env(safe-area-inset-top, 0px));
+  --app-safe-bottom: var(--mp-safe-bottom, env(safe-area-inset-bottom, 0px));
+  --app-safe-left: var(--mp-safe-left, env(safe-area-inset-left, 0px));
+  --app-safe-right: var(--mp-safe-right, env(safe-area-inset-right, 0px));
+  /* 与 .bz-shell 的内边距保持一致，滚动时顶栏仍能铺满整宽。 */
+  --app-gutter: 18px;
+  /* 壳层给内容区留了 8px / 12px / 20px 内边距，祖先又带 overflow-x: hidden，
+     负边距会被裁掉；只有 fixed 能脱出这层 padding 做到满幅。 */
+  position: fixed;
+  inset: 0;
+  width: auto;
+  height: auto;
+  min-height: 0;
+  max-width: none;
+  overflow: hidden auto;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+  /* 只保留系统弹窗的一层圆角。 */
+  border-radius: 0;
+  font-family:
+    -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'HarmonyOS Sans SC', Roboto, 'PingFang SC',
+    'Microsoft YaHei', sans-serif;
+}
+.bz-root[data-host='app']::-webkit-scrollbar {
+  display: none;
+}
+.bz-root[data-host='app'] .bz-shell {
+  padding-inline: calc(var(--app-gutter) + var(--app-safe-left))
+    calc(var(--app-gutter) + var(--app-safe-right));
+  padding-bottom: calc(28px + var(--app-safe-bottom));
+}
+.bz-root[data-host='app'] .bz-topbar {
+  min-height: calc(56px + var(--app-safe-top));
+  margin-inline: calc(-1 * var(--app-gutter) - var(--app-safe-left))
+    calc(-1 * var(--app-gutter) - var(--app-safe-right));
+  /* 弹窗形态下 safe-top 为 0，额外留 6px 让开系统下拉横杠。 */
+  padding-top: calc(var(--app-safe-top) + 9px);
+  padding-inline: calc(var(--app-gutter) + var(--app-safe-left))
+    calc(var(--app-gutter) + var(--app-safe-right));
+}
+.bz-root[data-host='app'] .bz-brand,
+.bz-root[data-host='app'] .bz-nav-item {
+  -webkit-user-select: none;
+  user-select: none;
+}
+/* 手机宽度下壳层内边距为 12px，负边距同步收窄才能贴到屏幕边缘。 */
+@media (max-width: 720px) {
+  .bz-root[data-host='app'] {
+    --app-gutter: 12px;
+  }
+  .bz-root[data-host='app'] .bz-topbar {
+    padding-top: calc(var(--app-safe-top) + 7px);
+  }
+}
+/* 记录表横向惯性滑动，不蹭动整页。 */
+.bz-root[data-host='app'] .bz-table-wrap {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+}
+/* 触控目标按平台习惯略放大，视觉密度不变。 */
+.bz-root[data-host='app'] .bz-button {
+  min-height: 42px;
+}
+.bz-root[data-host='app'] .bz-icon-button {
+  width: 38px;
+  height: 38px;
+}
+.bz-root[data-host='app'] .bz-nav-item {
+  min-height: 40px;
+}
+/* 配置页没有吸顶顶栏，App 端自己补上安全区与页面内边距。 */
+.bz-root[data-host='app'].bz-config {
+  padding: calc(16px + var(--app-safe-top)) calc(14px + var(--app-safe-right))
+    calc(24px + var(--app-safe-bottom)) calc(14px + var(--app-safe-left));
+}
+.bz-root[data-host='app'].bz-config .bz-config-heading {
+  margin-top: 0;
+}

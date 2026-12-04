@@ -3,7 +3,9 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import Icon from './Icon.vue';
 import SettingsEditor from './SettingsEditor.vue';
 import { cloneConfig, configFromResponse, errorMessage, pluginPath, requestHost } from '../lib/api';
+import { useHostEnvironment } from '../lib/hostEnv';
 import type { FederationProps, PluginConfig } from '../types';
+import brandLogo from '../assets/hhclub-logo.png';
 import '../styles.css';
 
 const props = withDefaults(defineProps<FederationProps>(), {
@@ -12,6 +14,13 @@ const props = withDefaults(defineProps<FederationProps>(), {
   sourcePluginId: '',
   initialConfig: () => ({}),
 });
+// 配置页与工作台共用根节点样式：App 端同样要铺满系统弹窗，否则会出现双层边框。
+const { host } = useHostEnvironment();
+const hostAttributes = computed(() => ({
+  'data-host': host.value.isShell ? 'app' : 'web',
+  'data-platform': host.value.platform,
+}));
+const rootTheme = computed(() => host.value.theme ?? 'light');
 const emit = defineEmits<{ save: [config: PluginConfig] }>();
 const config = ref<PluginConfig>(cloneConfig(props.initialConfig));
 const reading = ref(false);
@@ -74,9 +83,9 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="hhlottery-root" data-theme="light">
+  <div class="hhlottery-root config-page" :data-theme="rootTheme" v-bind="hostAttributes">
     <div class="config-host-heading">
-      <span class="brand-mark"><span>HH</span><i /></span>
+      <img class="brand-mark" :src="brandLogo" alt="" aria-hidden="true" />
       <div>
         <span class="eyebrow">PLUGIN CONFIGURATION</span>
         <h1>HHCLUB 抽奖设置</h1>

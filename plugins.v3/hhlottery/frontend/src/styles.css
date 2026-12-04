@@ -2131,3 +2131,104 @@
     animation-duration: 0.01ms !important;
   }
 }
+
+/* ── MoviePilot App 原生客户端 ────────────────────────────────────────────────
+   本地联邦壳（iOS / Android / 鸿蒙）会在内容区外层留 8px / 12px / 20px 内边距，
+   并自己画一层圆角玻璃弹窗。插件根节点如果还是带圆角的整块面板，就会形成
+   「外壳玻璃框 + 内层面板」的双层边框，看起来像贴了一块网页。
+   data-host="app" 时根节点吃掉壳层留白、接管整页滚动并改成系统字体；
+   刘海与 Home 横条的安全区改由顶栏和页脚各自让位。 */
+.hhlottery-root[data-host='app'] {
+  --app-safe-top: var(--mp-safe-top, env(safe-area-inset-top, 0px));
+  --app-safe-bottom: var(--mp-safe-bottom, env(safe-area-inset-bottom, 0px));
+  --app-safe-left: var(--mp-safe-left, env(safe-area-inset-left, 0px));
+  --app-safe-right: var(--mp-safe-right, env(safe-area-inset-right, 0px));
+  /* 壳层给内容区留了 8px / 12px / 20px 内边距，祖先又带 overflow-x: hidden，
+     负边距会被裁掉；只有 fixed 能脱出这层 padding 做到满幅。 */
+  position: fixed;
+  inset: 0;
+  width: auto;
+  height: auto;
+  min-height: 0;
+  max-width: none;
+  /* 整页自己滚动：壳层祖先带 overflow-x: hidden，会让 position: sticky 失效。 */
+  overflow: hidden auto;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+  /* 只保留系统弹窗的一层圆角，不再叠插件自己的 14px。 */
+  border-radius: 0;
+  background: transparent;
+  /* 根节点已是整屏，内层外壳不再按弹窗留白算高度。 */
+  --shell-min-height: 100vh;
+  --shell-min-height: 100dvh;
+  font-family:
+    -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'HarmonyOS Sans SC', Roboto, 'PingFang SC',
+    'Microsoft YaHei', sans-serif;
+}
+.hhlottery-root[data-host='app']::-webkit-scrollbar {
+  display: none;
+}
+/* 顶栏铺到状态栏与下拉横杠下面，滚动时整条玻璃栏保持吸附。 */
+.hhlottery-root[data-host='app'] .topbar {
+  min-height: calc(84px + var(--app-safe-top));
+  /* 弹窗形态下 safe-top 为 0，额外留 6px 让开系统下拉横杠。 */
+  padding: calc(var(--app-safe-top) + 6px) calc(34px + var(--app-safe-right)) 0
+    calc(34px + var(--app-safe-left));
+}
+.hhlottery-root[data-host='app'] .brand,
+.hhlottery-root[data-host='app'] .nav-item {
+  /* 原生客户端里不出现网页式文本选择。 */
+  -webkit-user-select: none;
+  user-select: none;
+}
+.hhlottery-root[data-host='app'] main {
+  padding: 30px calc(16px + var(--app-safe-right)) 0 calc(16px + var(--app-safe-left));
+}
+.hhlottery-root[data-host='app'] .page-footer {
+  padding-bottom: calc(18px + var(--app-safe-bottom));
+}
+.hhlottery-root[data-host='app'] .preview-notice {
+  min-height: calc(36px + var(--app-safe-bottom));
+  padding-bottom: var(--app-safe-bottom);
+}
+/* 记录表在手机上横向惯性滑动，不再蹭动整页。 */
+.hhlottery-root[data-host='app'] .table-scroll {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+}
+/* 设置页保存条吸底时让开系统 Home 横条。 */
+.hhlottery-root[data-host='app'] .settings-savebar {
+  bottom: calc(12px + var(--app-safe-bottom));
+}
+/* 触控目标按平台习惯放大一点，排版密度保持不变。 */
+.hhlottery-root[data-host='app'] .button {
+  min-height: 42px;
+}
+.hhlottery-root[data-host='app'] .icon-button {
+  width: 38px;
+  height: 38px;
+}
+@media (max-width: 820px) {
+  .hhlottery-root[data-host='app'] .topbar {
+    min-height: calc(64px + var(--app-safe-top));
+    padding-top: calc(var(--app-safe-top) + 13px);
+    padding-inline: calc(17px + var(--app-safe-left)) calc(17px + var(--app-safe-right));
+  }
+  .hhlottery-root[data-host='app'] main {
+    padding-top: 24px;
+  }
+}
+@media (min-width: 821px) {
+  .hhlottery-root[data-host='app'] main {
+    padding-top: 38px;
+    padding-inline: calc(42px + var(--app-safe-left)) calc(42px + var(--app-safe-right));
+  }
+}
+/* 配置页没有吸顶顶栏，App 端自己补上安全区与页面内边距。 */
+.hhlottery-root[data-host='app'].config-page {
+  padding: calc(18px + var(--app-safe-top)) calc(16px + var(--app-safe-right))
+    calc(26px + var(--app-safe-bottom)) calc(16px + var(--app-safe-left));
+}
+.hhlottery-root[data-host='app'].config-page .config-host-heading {
+  margin-top: 0;
+}

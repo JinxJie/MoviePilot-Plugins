@@ -166,3 +166,21 @@ cython_debug/
 node_modules/
 yarn.lock
 .DS_Store
+
+# HHLottery / BaoziLottery Vue federation source files
+# 通用 lib/ 规则会忽略前端的 src/lib，这里显式放行已提交的源码与测试。
+!plugins.v2/hhlottery/frontend/build/
+!plugins.v2/hhlottery/frontend/build/remote-entry.html
+!plugins.v2/hhlottery/frontend/src/lib/
+!plugins.v2/hhlottery/frontend/src/lib/api.ts
+!plugins.v3/hhlottery/frontend/build/
+!plugins.v3/hhlottery/frontend/build/remote-entry.html
+!plugins.v3/hhlottery/frontend/src/lib/
+!plugins.v3/hhlottery/frontend/src/lib/api.ts
+!plugins.v3/hhlottery/frontend/src/lib/hostEnv.ts
+!plugins.v3/hhlottery/frontend/src/lib/hostEnv.spec.ts
+!plugins.v3/baozilottery/frontend/src/lib/
+!plugins.v3/baozilottery/frontend/src/lib/api.ts
+!plugins.v3/baozilottery/frontend/src/lib/api.spec.ts
+!plugins.v3/baozilottery/frontend/src/lib/hostEnv.ts
+!plugins.v3/baozilottery/frontend/src/lib/hostEnv.spec.ts

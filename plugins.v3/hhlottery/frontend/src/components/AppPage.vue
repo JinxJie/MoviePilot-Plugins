@@ -11,6 +11,7 @@ import {
   requestHost,
 } from '../lib/api';
 import { useWorkbench } from '../composables/useWorkbench';
+import { useHostEnvironment } from '../lib/hostEnv';
 import type { FederationProps, PluginConfig, RoundRecord } from '../types';
 import Pokeball from './Pokeball.vue';
 import brandLogo from '../assets/hhclub-logo.png';
@@ -36,7 +37,22 @@ function requestClose(): void {
 const viewNames = ['overview', 'statistics', 'records', 'settings'] as const;
 type ViewName = (typeof viewNames)[number];
 const view = ref<ViewName>('overview');
-const theme = ref<'light' | 'dark'>('light');
+// App 客户端自带主题，插件默认跟随以免深色壳里出现一整块浅色面板；
+// 用户手动切换后以本次选择为准，不写死到宿主。
+const { host } = useHostEnvironment();
+const themeOverride = ref<'light' | 'dark' | null>(null);
+const theme = computed<'light' | 'dark'>({
+  get: () => themeOverride.value ?? host.value.theme ?? 'light',
+  set: (value) => {
+    themeOverride.value = value;
+  },
+});
+const hostAttributes = computed(() => ({
+  'data-host': host.value.isShell ? 'app' : 'web',
+  'data-platform': host.value.platform,
+}));
+// App 里整页滚动容器是根节点本身，切页时要滚动它而不是 window。
+const rootRef = ref<HTMLElement>();
 const search = ref('');
 const recordFilter = ref('all');
 const config = ref<PluginConfig>({ ...props.initialConfig });
@@ -220,7 +236,12 @@ function statusClass(record: RoundRecord): string {
 
 function switchView(next: ViewName): void {
   view.value = next;
-  if (typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' });
+  if (typeof window === 'undefined') return;
+  if (host.value.isShell && rootRef.value) {
+    rootRef.value.scrollTo({ top: 0, behavior: 'smooth' });
+    return;
+  }
+  window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
 function focusMain(): void {
@@ -240,7 +261,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="hhlottery-root" :data-theme="theme">
+  <div ref="rootRef" class="hhlottery-root" :data-theme="theme" v-bind="hostAttributes">
     <a class="skip-link" href="#hhlottery-main" @click.prevent="focusMain">跳到主要内容</a>
     <div class="ambient ambient-primary" aria-hidden="true" />
     <div class="ambient ambient-info" aria-hidden="true" />
