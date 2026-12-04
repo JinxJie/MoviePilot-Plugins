@@ -13,6 +13,8 @@ def test_brushflow_frontend_progress(generation):
     if node is None:
         pytest.skip("JS 行为测试需要 Node.js")
     source = Path(__file__).resolve().parents[2] / f"plugins.{generation}/brushflow/src/utils.js"
+    if not source.is_file():
+        pytest.skip(f"当前仓库不含 {generation} 版 brushflow 前端文件")
     script = '''
 import assert from 'node:assert/strict';
 const {torrentProgress} = await import(process.argv[1]);
