@@ -259,8 +259,8 @@ def test_unknown_result_guard_survives_runs_and_confirmation_without_blocking_ma
     assert obj._run()["count"] == 0
     obj._clean_messages.assert_called_once_with(session)
     assert obj.get_data("pending") is None and obj._unknown_mail_guard()
-    assert "历史未知结果尚未核对" in obj.messages[-1]["text"]
-    assert "清理仍按自动清理设置执行" in obj.messages[-1]["text"]
+    assert "历史未知结果待核对" in obj.messages[-1]["text"]
+    assert "中奖邮件仍按设置清理" in obj.messages[-1]["text"]
     again, _ = plugin([], **config)
     again.data = obj.data
     again._session = lambda: session
@@ -1365,7 +1365,7 @@ def test_dependency_manifest_declares_curl_cffi():
 
 def test_plugin_name_and_default_switches():
     obj = module.BaoziLottery()
-    assert obj.plugin_name == "包子幸运大转盘"
+    assert obj.plugin_name == "包子幸运大转盘·焕新版"
     assert obj._use_system_proxy is False and obj._auto_reclaim is False
     obj.init_plugin({"cookie": "test=value"})
     assert obj._use_system_proxy is False and obj._auto_reclaim is False
@@ -2264,12 +2264,12 @@ def test_bulk_progress_grand_prize_and_template(balance, displayed):
     assert read_page.call_count == 4
     progress, jackpot, settlement = obj.messages
     assert "运行状态" in progress["title"] and "已抽：10 次" in progress["text"]
-    assert "本轮累计奖品" in progress["text"]
-    assert jackpot["title"] == "🎉 包子幸运大转盘 · 命中大奖！"
-    assert "欧气拉满，大奖到手！" in jackpot["text"]
+    assert "本轮战利品" in progress["text"]
+    assert jackpot["title"] == "🎉 欧气爆棚 · 命中大奖！"
+    assert "这一把，直接封神！" in jackpot["text"]
     assert "🏆 恭喜抽中：VIP 7天 ×1" in jackpot["text"]
     assert "本轮已抽：10 次" in jackpot["text"]
-    assert "已按设置停止本轮抽奖" in jackpot["text"]
+    assert "见好就收，已替你停下本轮" in jackpot["text"]
     assert result["message"] == "命中大奖，已按设置停止"
     assert "命中大奖，已按设置停止" in settlement["text"]
     assert "止损" not in jackpot["text"] + settlement["text"]
@@ -2300,7 +2300,7 @@ def test_progress_notifications_keep_cumulative_prizes_and_reset_for_next_run(
         message["text"] for message in obj.messages if "运行状态" in message["title"]
     ]
     assert len(progress) == 2
-    assert all("本轮累计奖品" in text and "本区间奖品" not in text for text in progress)
+    assert all("本轮战利品" in text and "本区间奖品" not in text for text in progress)
     assert (
         f"已抽：{draws // 2} 次" in progress[0] and f"已抽：{draws} 次" in progress[1]
     )
@@ -2371,9 +2371,9 @@ def test_grand_prize_notification_without_progress_uses_live_balance(grand_stop)
     assert jackpot["text"].count("🏆 恭喜抽中：VIP 7天 ×2") == 1
     assert "当前余额：2,100 魔力" in jackpot["text"]
     if grand_stop:
-        assert "已按设置停止本轮抽奖" in jackpot["text"]
+        assert "见好就收，已替你停下本轮" in jackpot["text"]
     else:
-        assert "这一刻，值得好好庆祝！" in jackpot["text"]
+        assert "别急着走，好运还在路上" in jackpot["text"]
         assert "已按设置停止" not in jackpot["text"]
     assert obj.get_data("pending") is None
 
