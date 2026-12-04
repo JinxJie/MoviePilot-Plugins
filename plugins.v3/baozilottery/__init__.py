@@ -638,6 +638,26 @@ def draw_duration_ms(value):
     return float(duration) if duration.is_finite() and 0 < duration <= 300000 else None
 
 
+def prize_type(name):
+    """把奖品名称归类，供工作台图标与分组使用。"""
+    name = str(name or "")
+    for keyword, kind in (
+        ("谢谢参与", "thankyou"),
+        ("临时邀请", "invite"),
+        ("邀请", "invite"),
+        ("彩虹", "rainbow"),
+        ("VIP", "vip"),
+        ("改名卡", "rename"),
+        ("补签卡", "makeup"),
+        ("上传量", "upload"),
+        ("魔力", "magic"),
+        ("勋章", "medal"),
+    ):
+        if keyword in name:
+            return kind
+    return "other"
+
+
 def prize_stats(prizes):
     totals = Counter()
     for name, count in prizes:
@@ -727,10 +747,10 @@ class _InviteReclaimIncomplete(RuntimeError):
 
 
 class BaoziLottery(_PluginBase):
-    plugin_name = "包子幸运大转盘"
-    plugin_desc = "包子幸运大转盘单抽/官方十连；支持定时或手动运行、魔力护栏、奖品统计、结果通知及自动清理中奖站内信；可选自动回收临时邀请（默认关闭）。抽奖消耗站点魔力。"
+    plugin_name = "包子幸运大转盘·焕新版"
+    plugin_desc = "包子幸运大转盘焕新版：Vue 四页工作台，奶油暖橙配色与毛玻璃质感；单抽/官方十连、稳定发送间隔、余额超时只读恢复、魔力护栏、奖品统计、通知与中奖站内信清理；可选自动回收临时邀请（测试功能，默认关闭）。抽奖消耗站点魔力。"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/baozilottery.png"
-    plugin_version = "3.0.12"
+    plugin_version = "3.1.0"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "baozilottery_"
@@ -751,6 +771,7 @@ class BaoziLottery(_PluginBase):
         self._run_finished.set()
         self._run_thread = None
         self._service_stopping = False
+        self._workbench_starting = False
         self._enabled = False
         self._cookie = ""
         self._cookie_source = "manual"
@@ -1954,6 +1975,7 @@ class BaoziLottery(_PluginBase):
                             "count": count,
                             "cost": count * cost,
                             "magic": magic,
+                            "balance": fresh_balance,
                             "sequence": statistics["last_sequence"] + 1,
                         }
                     )
@@ -1999,14 +2021,15 @@ class BaoziLottery(_PluginBase):
                             "包子抽奖通知余额读取失败：%s", type(exc).__name__
                         )
                 if report_due:
+                    trophy = [f"• {name} ×{n}" for name, n in summary.items()]
                     self._notify_result(
-                        "包子幸运大转盘 · 运行状态",
+                        "🥟 手气正好 · 运行状态",
                         [
-                            f"📡 已抽：{completed} 次",
+                            f"🔥 已抽：{completed} 次，手感正热",
                             f"💰 当前余额：{notification_balance} 魔力",
                             f"📨 临时邀请回收：{reclaim_status}",
-                            "🎁 本轮累计奖品：",
-                            *(f"• {name} ×{n}" for name, n in summary.items()),
+                            "🎁 本轮战利品：",
+                            *(trophy or ["• 还在攒运气…下一把见"]),
                         ],
                     )
                 logger.info(
@@ -2022,9 +2045,9 @@ class BaoziLottery(_PluginBase):
                 )
                 if hits:
                     self._notify_result(
-                        "🎉 包子幸运大转盘 · 命中大奖！",
+                        "🎉 欧气爆棚 · 命中大奖！",
                         [
-                            "🎊 欧气拉满，大奖到手！",
+                            "🎊 这一把，直接封神！",
                             "",
                             *(
                                 f"🏆 恭喜抽中：{name} ×{number}"
@@ -2034,9 +2057,9 @@ class BaoziLottery(_PluginBase):
                             f"🎲 本轮已抽：{completed} 次",
                             f"💰 当前余额：{notification_balance} 魔力",
                             "",
-                            "🛑 大奖到手，已按设置停止本轮抽奖。"
+                            "🛑 见好就收，已替你停下本轮。"
                             if self._grand_stop
-                            else "✨ 这一刻，值得好好庆祝！",
+                            else "✨ 别急着走，好运还在路上。",
                         ],
                     )
                     if self._grand_stop:
@@ -2133,7 +2156,14 @@ class BaoziLottery(_PluginBase):
                     final_balance,
                     bool(pending),
                 )
+                verdict = (
+                    "🎉 这一轮，包子挺争气！"
+                    if won >= spent
+                    else "🌙 这一轮先攒欧气，下一把翻盘"
+                )
                 lines = [
+                    verdict,
+                    "",
                     f"🎲 完成次数：{completed}",
                     f"💸 本轮消耗：{format_magic(spent)} 魔力",
                     f"💰 当前余额：{final_balance} 魔力",
@@ -2144,16 +2174,14 @@ class BaoziLottery(_PluginBase):
                 ]
                 if checked_balance is None and last_balance is not None:
                     lines.append(
-                        f"ℹ️ 最近成功读取余额：{format_magic(last_balance)} 魔力（非实时，仅供参考）"
+                        f"ℹ️ 余额非实时：{format_magic(last_balance)} 魔力（最近成功读取）"
                     )
                 if unknown_mail_guard:
                     lines.append(
-                        "⚠️ 历史未知结果尚未核对；站内信清理仍按自动清理设置执行，请在站点核对后通过设置确认。"
+                        "⚠️ 历史未知结果待核对；中奖邮件仍按设置清理，核对后到设置页确认一次。"
                     )
                 if pending:
-                    lines.append(
-                        "⚠️ 存在待核对请求：上述次数、消耗、盈亏及奖品仅统计已确认结果。"
-                    )
+                    lines.append("⚠️ 有 1 笔待核对：以下统计只含已确认结果。")
                     if isinstance(pending, dict):
                         pending_count, pending_cost = (
                             pending.get("count"),
@@ -2166,7 +2194,7 @@ class BaoziLottery(_PluginBase):
                             and pending_cost > 0
                         ):
                             lines.append(
-                                f"待核对抽奖：{pending_count} 次，标称消耗 {format_magic(pending_count * pending_cost)} 魔力。"
+                                f"• 待核对 {pending_count} 次，标称 {format_magic(pending_count * pending_cost)} 魔力"
                             )
                         before_balance = pending.get("balance")
                         if (
@@ -2174,7 +2202,7 @@ class BaoziLottery(_PluginBase):
                             and Decimal(str(before_balance)).is_finite()
                         ):
                             lines.append(
-                                f"请求前余额：{format_magic(before_balance)} 魔力。"
+                                f"• 请求前余额 {format_magic(before_balance)} 魔力"
                             )
                             if checked_balance is not None:
                                 change = (
@@ -2183,13 +2211,13 @@ class BaoziLottery(_PluginBase):
                                     else "有变化"
                                 )
                                 lines.append(
-                                    f"余额复核：{change}；余额不能单独确认抽奖是否成功，请核对站点记录。"
+                                    f"• 余额复核：{change}（余额不能单独证明成败，请核对站点）"
                                 )
-                lines += ["", "🎁 奖品统计："]
+                lines += ["", "🎁 战利品："]
                 lines += [f"• {name} ×{n}" for name, n in summary.items()] or [
-                    "无已确认奖品"
+                    "• 这次空手，下一轮再战"
                 ]
-                self._notify_result("包子幸运大转盘 · 抽奖结束", lines, enabled=notify)
+                self._notify_result("✨ 包子抽奖 · 本轮抽奖结束", lines, enabled=notify)
             finally:
                 if session:
                     try:
@@ -2228,7 +2256,7 @@ class BaoziLottery(_PluginBase):
             services.append(
                 {
                     "id": "BaoziLottery",
-                    "name": "包子幸运大转盘",
+                    "name": "包子幸运大转盘·焕新版",
                     "trigger": CronTrigger.from_crontab(self._cron),
                     "func": self._run_scheduled,
                     "kwargs": {},
@@ -2238,6 +2266,24 @@ class BaoziLottery(_PluginBase):
 
     def get_command(self):
         return []
+
+    @staticmethod
+    def get_render_mode():
+        """声明工作台使用的 Vue 联邦资源目录。"""
+        return "vue", "dist/assets"
+
+    def get_sidebar_nav(self):
+        """注册启用插件后的包子工作台入口。"""
+        return [
+            {
+                "nav_key": "main",
+                "title": "包子幸运大转盘·焕新版",
+                "icon": "mdi-slot-machine",
+                "section": "organize",
+                "permission": "manage",
+                "order": 21,
+            }
+        ]
 
     def get_api(self):
         return [
@@ -2253,7 +2299,201 @@ class BaoziLottery(_PluginBase):
                 "methods": ["POST"],
                 "auth": "bear",
             },
+            {
+                "path": "/workbench",
+                "endpoint": self._api_workbench,
+                "methods": ["GET"],
+                "summary": "包子工作台快照",
+                "auth": "bear",
+            },
+            {
+                "path": "/workbench/start",
+                "endpoint": self._api_workbench_start,
+                "methods": ["POST"],
+                "summary": "立即执行一次抽奖",
+                "auth": "bear",
+            },
+            {
+                "path": "/workbench/stop",
+                "endpoint": self._api_workbench_stop,
+                "methods": ["POST"],
+                "summary": "请求停止当前抽奖",
+                "auth": "bear",
+            },
         ]
+
+    def _summary_for_totals(self, totals):
+        """把累计统计转换为工作台摘要，避免前端理解内部结构。"""
+        totals = totals if isinstance(totals, dict) else {}
+        cost = totals.get("cost") or 0
+        magic = totals.get("magic") or 0
+        prizes = totals.get("prizes") if isinstance(totals.get("prizes"), dict) else {}
+        stats = prize_stats(list(prizes.items())) if prizes else {}
+        return {
+            "rounds": int(totals.get("rounds") or 0),
+            "count": int(totals.get("count") or 0),
+            "cost": cost,
+            "magic": magic,
+            "pnl": magic - cost,
+            "wins": int(stats.get("中奖次数") or 0),
+            "thankyou": int(stats.get("谢谢参与") or 0),
+        }
+
+    def _next_cron_time(self):
+        """计算当前定时表达式的下次触发时间，仅用于展示。"""
+        try:
+            fire = CronTrigger.from_crontab(self._cron).get_next_fire_time(
+                None, datetime.now().astimezone()
+            )
+            return fire.isoformat(timespec="seconds") if fire else None
+        except (ValueError, TypeError, OverflowError):
+            return None
+
+    def _build_workbench_snapshot(self):
+        """构建只读工作台快照；只读本地数据，不访问站点。"""
+        history = [
+            item for item in self._stored("history", []) if isinstance(item, dict)
+        ]
+        statistics = self.get_data("statistics")
+        if not isinstance(statistics, dict):
+            try:
+                statistics = self._draw_statistics(history)
+            except RuntimeError:
+                statistics = {"total": {}, "days": {}, "last_sequence": 0}
+        days = (
+            statistics.get("days") if isinstance(statistics.get("days"), dict) else {}
+        )
+        total = (
+            statistics.get("total") if isinstance(statistics.get("total"), dict) else {}
+        )
+
+        daily = []
+        for date in sorted(days)[-14:]:
+            row = self._summary_for_totals(days[date])
+            daily.append(
+                {
+                    "date": date,
+                    "count": row["count"],
+                    "cost": row["cost"],
+                    "magic": row["magic"],
+                    "pnl": row["pnl"],
+                }
+            )
+
+        prizes = total.get("prizes") if isinstance(total.get("prizes"), dict) else {}
+        prize_rows = [
+            {"name": name, "count": int(count or 0), "type": prize_type(name)}
+            for name, count in prizes.items()
+            if isinstance(count, (int, float)) and count > 0
+        ]
+        prize_rows.sort(key=lambda item: (-item["count"], item["name"]))
+
+        records = []
+        for item in reversed(history[-60:]):
+            cost, magic = item.get("cost") or 0, item.get("magic") or 0
+            balance = item.get("balance")
+            records.append(
+                {
+                    "number": item.get("sequence"),
+                    "time": item.get("time"),
+                    "count": item.get("count") or 0,
+                    "cost": cost,
+                    "earned": magic,
+                    "pnl": magic - cost,
+                    "balance": balance if isinstance(balance, (int, float)) else None,
+                    "prizes": item.get("prizes")
+                    if isinstance(item.get("prizes"), list)
+                    else [],
+                }
+            )
+
+        pending = self.get_data("pending")
+        pending = pending if isinstance(pending, dict) else None
+        balance_value, balance_time = None, None
+        for item in reversed(history):
+            value = item.get("balance")
+            if isinstance(value, (int, float)):
+                balance_value, balance_time = value, item.get("time")
+                break
+        if balance_value is None and pending:
+            value = pending.get("balance")
+            if isinstance(value, (int, float)):
+                balance_value, balance_time = value, pending.get("time")
+
+        with self._submit_lock:
+            running = self._lock.locked()
+            state = (
+                "stopping"
+                if running and self._stop_requested.is_set()
+                else ("running" if running else "idle")
+            )
+            starting = self._workbench_starting and not running
+        return {
+            "state": state,
+            "running": running,
+            "starting": starting,
+            "pending": bool(pending),
+            "pending_detail": (
+                f"{pending.get('time', '时间未知')} · {pending.get('count', '未知')} 次"
+                if pending
+                else None
+            ),
+            "unknown_guard": self._unknown_mail_guard(),
+            "enabled": self._enabled,
+            "error": None,
+            "balance": {"value": balance_value, "time": balance_time},
+            "today": self._summary_for_totals(
+                days.get(datetime.now().astimezone().strftime("%Y-%m-%d"))
+            ),
+            "total": self._summary_for_totals(total),
+            "daily": daily,
+            "prizes": prize_rows[:40],
+            "records": records,
+            "scope": {
+                "limit": 200,
+                "rounds": len(history),
+                "from": history[0].get("time") if history else None,
+                "to": history[-1].get("time") if history else None,
+            },
+            "next_run": self._next_cron_time() if self._enabled else None,
+            "interval": self._interval,
+            "mode": self._mode,
+        }
+
+    def _api_workbench(self):
+        """Bearer GET /workbench：返回本地只读快照。"""
+        return self._build_workbench_snapshot()
+
+    def _api_workbench_start(self):
+        """Bearer POST /workbench/start：排队执行一次抽奖。"""
+        if not (self._cookie_source == "site" or self._cookie):
+            return {"success": False, "message": "未配置 Cookie（且未选择站点管理）"}
+        with self._submit_lock:
+            if self._service_stopping:
+                return {"success": False, "message": "插件服务正在停止"}
+            if self._lock.locked() or self._workbench_starting:
+                return {"success": False, "message": "已有任务运行中"}
+            self._workbench_starting = True
+        thread = threading.Thread(
+            target=copy_context().run,
+            args=(self._run_workbench,),
+            daemon=True,
+            name="baozi-lottery-workbench",
+        )
+        thread.start()
+        return {"success": True, "message": "已排队执行一次抽奖"}
+
+    def _run_workbench(self):
+        """工作台后台任务：结束后释放起始标记。"""
+        try:
+            return self._run()
+        finally:
+            with self._submit_lock:
+                self._workbench_starting = False
+
+    def _api_workbench_stop(self):
+        """Bearer POST /workbench/stop：请求停止当前抽奖。"""
+        return self._stop_run()
 
     def get_form(self):
         def field(component, model, label, hint=None, **kwargs):
