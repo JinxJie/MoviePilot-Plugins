@@ -5,6 +5,7 @@ import brandLogo from '../assets/baozi-mascot.png';
 import SettingsEditor from './SettingsEditor.vue';
 import { cloneConfig, configFromResponse, errorMessage, pluginPath, requestHost } from '../lib/api';
 import { useWorkbench } from '../composables/useWorkbench';
+import { useHostEnvironment } from '../lib/hostEnv';
 import type { FederationProps, PluginConfig } from '../types';
 import '../styles.css';
 
@@ -36,14 +37,30 @@ const viewIcon: Record<ViewName, string> = {
   settings: 'settings',
 };
 
-const theme = ref<'light' | 'dark'>('light');
+// App 客户端主题优先：深色壳里不再渲染整块奶油色面板。
+// 浏览器宿主与旧行为一致，读取 plugins 自己的主题记忆。
+const { host } = useHostEnvironment();
+const themeOverride = ref<'light' | 'dark' | null>(null);
+const theme = computed<'light' | 'dark'>({
+  get: () => themeOverride.value ?? host.value.theme ?? 'light',
+  set: (value) => {
+    themeOverride.value = value;
+  },
+});
+const hostAttributes = computed(() => ({
+  'data-host': host.value.isShell ? 'app' : 'web',
+  'data-platform': host.value.platform,
+}));
 try {
-  const stored = localStorage.getItem('baozilottery_theme');
-  if (stored === 'dark' || stored === 'light') theme.value = stored;
+  if (!host.value.isApp) {
+    const stored = localStorage.getItem('baozilottery_theme');
+    if (stored === 'dark' || stored === 'light') themeOverride.value = stored;
+  }
 } catch {
-  /* 宿主可能禁用 localStorage，保持默认浅色。 */
+  /* 宿主可能禁用 localStorage，保持跟随宿主/默认浅色。 */
 }
-watch(theme, (value) => {
+watch(themeOverride, (value) => {
+  if (!value || host.value.isApp) return;
   try {
     localStorage.setItem('baozilottery_theme', value);
   } catch {
@@ -297,7 +314,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="bz-root" :data-theme="theme">
+  <div class="bz-root" :data-theme="theme" v-bind="hostAttributes">
     <div class="bz-ambient bz-ambient-a" aria-hidden="true" />
     <div class="bz-ambient bz-ambient-b" aria-hidden="true" />
     <div class="bz-ambient bz-ambient-c" aria-hidden="true" />

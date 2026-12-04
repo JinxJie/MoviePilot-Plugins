@@ -1,0 +1,66 @@
+<!doctype html>
+<html
+  lang="zh-CN"
+  data-mp-shell-platform="ios"
+  data-mp-shell-theme="dark"
+  data-mp-shell-viewport="mobile-portrait"
+>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>App plugin-shell 模拟</title>
+    <style>
+      /* 仅用于本地核对 App 客户端外观：规则抄自 MoviePilot-App shared/plugin-shell。
+         注：Vite 会把 <style> 里的 html/body 规则当联邦样式剔掉，基础样式放在 app-host.ts 里设。 */
+      * {
+        box-sizing: border-box;
+      }
+      .sheet {
+        position: relative;
+        min-height: 100vh;
+        overflow: hidden;
+        border-radius: 12px 12px 0 0;
+        background:
+          radial-gradient(120% 80% at 20% 0%, #2b2350 0%, transparent 60%),
+          radial-gradient(100% 70% at 90% 20%, #3a2a5e 0%, transparent 55%),
+          linear-gradient(180deg, #16121f 0%, #0e0b14 100%);
+        box-shadow: inset 0 0 0 1.2px rgb(255 255 255 / 28%);
+      }
+      .grabber {
+        position: absolute;
+        top: 5px;
+        left: 50%;
+        z-index: 50;
+        width: 36px;
+        height: 5px;
+        margin-left: -18px;
+        border-radius: 3px;
+        background: rgb(255 255 255 / 45%);
+      }
+      .mp-shell-root,
+      .mp-shell-mount-stage {
+        background: transparent !important;
+        background-color: transparent !important;
+        background-image: none !important;
+        max-inline-size: 100vw;
+        overflow-x: hidden;
+      }
+      .mp-shell-root {
+        min-block-size: 100vh;
+        padding-block: calc(8px + var(--mp-safe-top)) calc(20px + var(--mp-safe-bottom));
+        padding-inline: calc(12px + var(--mp-safe-left)) calc(12px + var(--mp-safe-right));
+      }
+      img {
+        block-size: auto;
+        max-inline-size: 100%;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="sheet">
+      <div class="grabber"></div>
+      <div id="app" class="mp-shell-root"><div class="mp-shell-mount-stage" id="host"></div></div>
+    </div>
+    <script type="module" src="/src/dev/app-host.ts"></script>
+  </body>
+</html>

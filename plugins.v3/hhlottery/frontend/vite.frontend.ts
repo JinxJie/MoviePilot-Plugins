@@ -1,4 +1,5 @@
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 import type { Plugin as PostcssPlugin, Rule } from 'postcss';
 import federation from '@originjs/vite-plugin-federation';
@@ -192,6 +193,23 @@ const federationRemotePathFix: VitePlugin = {
       if (!LEGACY_STYLESHEETS.includes(currentBase)) {
         delete bundle[stylesheet.fileName];
       }
+    }
+
+    // 5. 入口写入整包内容摘要：App 客户端按 remoteEntry.js 的内容哈希（bundle_hash）
+    //    给全部联邦分片做磁盘缓存命名。文件名固定后入口字节不再变化，
+    //    同版本重建就会一直命中旧缓存；摘要让「代码变了」重新触发下载。
+    const digest = createHash('sha256');
+    for (const item of Object.values(bundle).sort((a, b) =>
+      a.fileName < b.fileName ? -1 : a.fileName > b.fileName ? 1 : 0,
+    )) {
+      digest.update(item.fileName).update('\0');
+      digest.update(item.type === 'chunk' ? item.code : String(item.source ?? '')).update('\0');
+    }
+    const marker = `/* mp-bundle:${digest.digest('hex').slice(0, 16)} */\n`;
+    if (remoteEntry.type === 'asset' && typeof remoteEntry.source === 'string') {
+      remoteEntry.source = marker + remoteEntry.source;
+    } else if (remoteEntry.type === 'chunk') {
+      remoteEntry.code = marker + remoteEntry.code;
     }
   },
 };
