@@ -34,7 +34,7 @@ class HHLottery(_PluginBase):
     # 插件元信息
     plugin_name = "HHCLUB幸运大转盘·焕新版"
     plugin_desc = "HHCLUB 幸运大转盘焕新版 · 抽奖、通知、统计一站打理 · 大奖即时播报、站内信自动清理、Cron 定时运行 · 盈亏统计、奖品总览与命中明细（含占比饼图） · 或者使用我的油猴脚本：HHCLUB 自动抽奖 · 庆典版 https://greasyfork.org/zh-CN/scripts/591722"
-    plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/hhlottery.png"
+    plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/hhlotteryv3.png"
     plugin_version = "3.0.1"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
