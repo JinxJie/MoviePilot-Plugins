@@ -55,6 +55,8 @@ const LEGACY_STYLESHEETS = [
   'styles-1rZ6rTML.css',
   'styles-W8M3KeSW.css',
   'styles-GAleuvvo.css',
+  // 已发布过的样式别名，重建时必须继续保留，否则旧缓存入口会 404。
+  'styles-B8cG4KoO.css',
 ];
 
 // 已发布过的带 hash 依赖 chunk，旧缓存入口仍可能请求它们。
