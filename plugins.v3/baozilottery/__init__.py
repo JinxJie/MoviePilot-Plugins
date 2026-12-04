@@ -694,6 +694,18 @@ def prize_stats(prizes):
     return totals
 
 
+class _BalanceReadUnavailable(RuntimeError):
+    """余额只读请求的网络或临时 HTTP 故障已耗尽一组重试。"""
+
+
+class _DrawNotSubmitted(RuntimeError):
+    """站点已明确拒绝，后续预检中断；没有结果未知的付费请求。"""
+
+
+class _MailError(RuntimeError):
+    """仅携带插件生成的清信阶段及原因，可安全显示给用户。"""
+
+
 class _InviteInventoryUnavailable(RuntimeError):
     """库存初读失败，尚未发送本次回收请求，可稍后重新检查。"""
 
@@ -718,7 +730,7 @@ class BaoziLottery(_PluginBase):
     plugin_name = "包子幸运大转盘"
     plugin_desc = "包子幸运大转盘单抽/官方十连；支持定时或手动运行、魔力护栏、奖品统计、结果通知及自动清理中奖站内信；可选自动回收临时邀请（默认关闭）。抽奖消耗站点魔力。"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/baozilottery.png"
-    plugin_version = "3.0.11"
+    plugin_version = "3.0.12"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "baozilottery_"
@@ -754,6 +766,8 @@ class BaoziLottery(_PluginBase):
         self._grand_stop = False
         self._reserve = 0
         self._interval = 8
+        self._draw_interval = 8
+        self._draw_successes = 0
         self._notify = True
         self._clean_mail = False
         self._auto_reclaim = False
@@ -843,7 +857,7 @@ class BaoziLottery(_PluginBase):
                         self._archive_pending()
                         self._write("unknown_mail_guard", False)
                         logger.info(
-                            "包子未知结果已由用户确认核对，后续运行可恢复中奖邮件清理；历史记录仍保留"
+                            "包子未知结果已由用户确认核对；后续中奖邮件清理仍按自动清理设置执行，历史记录仍保留"
                         )
                 if config.get("onlyonce") and not config.get("stop_current"):
                     threading.Thread(
@@ -982,7 +996,7 @@ class BaoziLottery(_PluginBase):
             ):
                 raise RuntimeError("无法确认站点魔力余额与单次消耗")
             return cost, balance
-        raise RuntimeError(
+        raise _BalanceReadUnavailable(
             f"余额页面读取连续{len(delays)}次失败（{failure}）；请检查站点或代理网络"
         )
 
@@ -1204,7 +1218,6 @@ class BaoziLottery(_PluginBase):
     def _archive_pending(self):
         pending = self.get_data("pending")
         if pending:
-            # 清信保护独立保存，不能随最近 200 条未知记录的截断而丢失。
             self._write("unknown_mail_guard", True)
             unknown = self._stored("unknown_history", [])
             if pending not in unknown:
@@ -1354,7 +1367,7 @@ class BaoziLottery(_PluginBase):
     def _paid_with_refusal_retry(
         self, session, bulk, cost, balance, sent_at, generation
     ):
-        """仅在站点明确临时拒绝且即时及等待后余额、成本均未变时补试。"""
+        """明确拒绝即解除该笔待核对；只读复核通过后才标记并补试。"""
         transient = (
             "站点拒绝：重复",
             "站点拒绝：请稍后",
@@ -1362,11 +1375,35 @@ class BaoziLottery(_PluginBase):
             "站点拒绝：太快",
             "站点拒绝：冷却",
         )
+        marker = self.get_data("pending")
         reason = ""
         retry_after = 0
+
+        def check_balance():
+            try:
+                current_cost, current_balance = self._read_page(session)
+            except (RuntimeError, *_REQUEST_ERRORS) as exc:
+                logger.warning(
+                    "包子明确拒绝后余额复核失败：%s；未再次提交抽奖",
+                    network_error_kind(exc),
+                )
+                raise _DrawNotSubmitted(
+                    "站点已明确拒绝；余额复核失败，未再次提交抽奖，请检查站点或代理网络"
+                ) from None
+            if current_cost != cost or current_balance != balance:
+                raise _DrawNotSubmitted(
+                    "站点已明确拒绝；余额或成本发生变化，已停止且未再次提交抽奖"
+                )
+
         for attempt in range(4):
             if attempt:
-                delay = max(self._interval, 10 * (2 ** (attempt - 1)), retry_after)
+                delay = max(
+                    self._interval,
+                    self._draw_interval,
+                    10 * (2 ** (attempt - 1)),
+                    retry_after,
+                )
+                self._draw_interval = delay
                 logger.warning(
                     "包子站点临时拒绝：%s，等待 %s 秒后重试（%s/3）",
                     reason,
@@ -1376,32 +1413,46 @@ class BaoziLottery(_PluginBase):
                 self._stop_requested.wait(delay)
                 if self._stop_requested.is_set() or generation != self._run_generation:
                     return (None, "配置已变更或收到停止请求"), sent_at
-                current_cost, current_balance = self._read_page(session)
-                if current_cost != cost or current_balance != balance:
-                    raise RuntimeError("拒绝后余额或成本变化，抽奖结果待核对")
+                check_balance()
                 sent_at = time.monotonic()
                 logger.info(
                     "包子抽奖临时拒绝后补试：%s/3，类型=%s，余额=%s",
                     attempt,
                     "十连" if bulk else "单抽",
-                    format_magic(current_balance),
+                    format_magic(balance),
                 )
             # 停止和配置重载与付费提交互斥；只读预检后仍须再次检查。
             with self._submit_lock:
                 if self._stop_requested.is_set() or generation != self._run_generation:
                     return (None, "配置已变更或收到停止请求"), sent_at
+                if attempt:
+                    try:
+                        self._write("pending", marker)
+                    except Exception:  # noqa: BLE001 - 保存失败即视为未提交，不能误报未知消费
+                        raise _DrawNotSubmitted(
+                            "站点已明确拒绝；无法保存重试标记，未再次提交抽奖"
+                        ) from None
+                    if (
+                        self._stop_requested.is_set()
+                        or generation != self._run_generation
+                    ):
+                        self._write("pending", None)
+                        return (None, "配置已变更或收到停止请求"), sent_at
                 result = self._paid(session, bulk)
-            if result[0] is not None or result[1] not in transient:
+            if result[0] is not None:
                 return result, sent_at
+            self._write("pending", None)
+            if result[1] not in transient:
+                return result, sent_at
+            self._draw_successes = 0
             reason, retry_after = result[1:]
-            current_cost, current_balance = self._read_page(session)
-            if current_cost != cost or current_balance != balance:
-                raise RuntimeError("拒绝后余额或成本变化，抽奖结果待核对")
             if retry_after > 300:
                 return (
                     None,
                     f"{reason}；站点要求等待超过 300 秒，已停止本轮，请稍后运行",
                 ), sent_at
+            if attempt < 3:
+                check_balance()
         return (None, f"{reason}，已重试3次"), sent_at
 
     def _notify_result(self, title, lines, *, enabled=None):
@@ -1422,55 +1473,97 @@ class BaoziLottery(_PluginBase):
                 )
 
     def _mail_page(self, session, page=0):
-        """
-        读取收件箱，接受原生格式或可唯一识别的备用删除表单。
-        """
+        """有界重试收件箱只读故障；只接受可唯一识别的同源删除表单。"""
         url = self.BASE + f"/messages.php?action=viewmailbox&box=1&page={page}"
-        response = session.get(url, timeout=20, allow_redirects=False)
-        target = urlsplit(str(getattr(response, "url", "") or url))
         origin = urlsplit(url)
-        if (
-            response.status_code != 200
-            or target.scheme != origin.scheme
-            or target.netloc != origin.netloc
-            or target.path != origin.path
-            or (
-                "moveordel" not in response.text
-                and _mail_form(response.text, url) is None
-            )
-        ):
-            raise RuntimeError("无法确认包子站收件箱格式或登录状态，已跳过清理")
-        return url, response.text
+        generation = self._run_generation
+        failure = "未知错误"
+        retry_after = 0
+        for attempt, delay in enumerate((0, 2, 5, 10, 20), start=1):
+            if delay:
+                if self._stop_requested.is_set() or generation != self._run_generation:
+                    raise _MailError("收件箱只读重试已中止：配置已变更或收到停止请求")
+                delay = max(delay, retry_after)
+                logger.info(
+                    "包子收件箱 GET 只读重试：页码=%s，等待=%s秒，尝试=%s/5",
+                    page,
+                    delay,
+                    attempt,
+                )
+                self._stop_requested.wait(delay)
+                if self._stop_requested.is_set() or generation != self._run_generation:
+                    raise _MailError("收件箱只读重试已中止：配置已变更或收到停止请求")
+            retry_after = 0
+            try:
+                response = session.get(url, timeout=(8, 12), allow_redirects=False)
+            except _REQUEST_ERRORS as exc:
+                failure = network_error_kind(exc)
+                logger.warning(
+                    "包子收件箱 GET 网络失败：页码=%s，尝试=%s/5，原因=%s",
+                    page,
+                    attempt,
+                    failure,
+                )
+                continue
+            if response.status_code in (408, 429, 500, 502, 503, 504):
+                failure = f"HTTP {response.status_code}"
+                retry_after = max(
+                    30 if response.status_code == 429 else 0,
+                    self._retry_after_seconds(response),
+                )
+                if retry_after > 300:
+                    raise _MailError(
+                        "收件箱读取暂停：站点要求等待超过 300 秒，未继续提交删除"
+                    )
+                logger.warning(
+                    "包子收件箱 GET 临时失败：页码=%s，尝试=%s/5，原因=%s",
+                    page,
+                    attempt,
+                    failure,
+                )
+                continue
+            target = urlsplit(str(getattr(response, "url", "") or url))
+            query = parse_qs(target.query)
+            if (
+                response.status_code != 200
+                or target.scheme != origin.scheme
+                or target.netloc != origin.netloc
+                or target.path != origin.path
+                or query.get("action") != ["viewmailbox"]
+                or query.get("box") != ["1"]
+            ):
+                raise _MailError(
+                    f"收件箱读取失败或登录失效（HTTP {response.status_code}），已停止清理"
+                )
+            if _mail_form(response.text, url) is None:
+                raise _MailError(
+                    "收件箱无法唯一确认删除表单，已停止清理；未将未识别页面视为删除成功"
+                )
+            return url, response.text
+        raise _MailError(f"收件箱读取连续5次失败（{failure}），请检查站点或代理网络")
 
-    def _post_mail_batch(self, session, page, url, ids, form=None):
+    def _post_mail_batch(self, session, page, url, ids, form):
         """
-        提交单批删除并读取收件箱核验，未知结果不得触发再次提交。
+        使用已校验的真实表单提交，并只读核验；未知结果不得触发再次提交。
 
-        :param form: 备用真实表单；为 None 时使用既有包子原生参数
+        :param form: 当前收件箱唯一可确认的删除表单，包含隐藏字段
         :return: 仍存在的目标 ID 和最新收件箱内容
-        :raises RuntimeError: 登录失效、核验失败，或提交结果未知且仍有目标
+        :raises _MailError: 登录失效、核验失败，或提交结果未知且仍有目标
         """
         fields = (
             form["fields"] + [(form["name"], mid) for mid in ids] + [form["button"]]
-            if form
-            else [
-                ("action", "moveordel"),
-                *[("messages[]", mid) for mid in ids],
-                ("delete", "删除"),
-                ("box", "1"),
-            ]
         )
         # curl_cffi 的字典列表字段不会自动展开，统一编码为重复键。
         status = None
         try:
             response = session.post(
-                form["url"] if form else self.BASE + "/messages.php",
+                form["url"],
                 data=urlencode(fields),
                 headers={
                     "Referer": url,
                     "Content-Type": "application/x-www-form-urlencoded",
                 },
-                timeout=20,
+                timeout=(8, 20),
                 allow_redirects=False,
             )
             status = response.status_code
@@ -1478,8 +1571,10 @@ class BaoziLottery(_PluginBase):
                 (getattr(response, "headers", None) or {}).get("Location", "")
             )
             if status in (401, 403, 429) or "login.php" in location:
-                raise RuntimeError("站内信删除被拒绝或登录失效，已停止清理")
-        except RuntimeError:
+                raise _MailError(
+                    f"站内信删除提交被拒绝或登录失效（HTTP {status}），已停止清理"
+                )
+        except _MailError:
             raise
         except _REQUEST_ERRORS as exc:
             logger.warning(
@@ -1488,10 +1583,12 @@ class BaoziLottery(_PluginBase):
             )
         try:
             _, after = self._mail_page(session, page)
-        except Exception as exc:
-            raise RuntimeError(
-                "站内信删除结果未知，无法读取收件箱核验，已停止清理"
-            ) from exc
+        except _MailError as exc:
+            raise _MailError(f"站内信删除结果未知；删除后只读核验失败：{exc}") from None
+        except (RuntimeError, *_REQUEST_ERRORS) as exc:
+            raise _MailError(
+                f"站内信删除结果未知；删除后只读核验异常（{network_error_kind(exc)}）"
+            ) from None
         mailbox = _Mailbox()
         mailbox.feed(after)
         controls = _MailForms()
@@ -1505,7 +1602,9 @@ class BaoziLottery(_PluginBase):
         )
         remaining = [mid for mid in ids if mid in present]
         if remaining and status not in (200, 302, 303, 400, 404, 405, 413, 422):
-            raise RuntimeError("站内信删除结果未知，已停止清理，不重发请求")
+            raise _MailError(
+                "站内信删除结果未知：核验目标仍存在，已停止清理，不重发请求"
+            )
         return remaining, after
 
     def _clean_mail_form(self, session, page, url, html, ids):
@@ -1521,17 +1620,17 @@ class BaoziLottery(_PluginBase):
                 chunk = pending[offset : offset + size]
                 form = _mail_form(html, url)
                 if form is None or not set(chunk).issubset(form["ids"]):
-                    raise RuntimeError("无法唯一确认中奖通知删除表单，已停止备用清理")
+                    raise _MailError("无法唯一确认中奖通知删除表单，已停止重试清理")
                 remaining, html = self._post_mail_batch(session, page, url, chunk, form)
                 retry.extend(remaining)
             pending = retry
             if not pending:
                 return
-        raise RuntimeError("备用表单清理后仍有中奖通知，已停止清理")
+        raise _MailError("表单清理多次核验后仍有中奖通知，已停止清理")
 
     def _clean_messages(self, session):
         """
-        优先使用原生清信方式，仅在不兼容或核验仍存在时启用表单备用适配。
+        首次即使用唯一确认的真实删除表单，核验仍存在时缩小批次。
 
         仅清理精确主题的中奖通知；删除引起分页前移时重新扫描首页。
         """
@@ -1544,15 +1643,14 @@ class BaoziLottery(_PluginBase):
             url, html = self._mail_page(session, page)
             mailbox = _Mailbox()
             mailbox.feed(html)
-            ids = lottery_mail_ids(html)
-            native = bool(ids) and "moveordel" in html
-            if not native:
-                form = _mail_form(html, url)
-                ids = form["ids"] if form else ids
-                if not ids and _has_lottery_subject(html):
-                    raise RuntimeError("发现中奖通知但无法唯一识别删除表单，已停止清理")
+            form = _mail_form(html, url)
+            if form is None:
+                raise _MailError("无法唯一确认中奖通知删除表单，已停止清理")
+            ids = form["ids"]
+            if not ids and _has_lottery_subject(html):
+                raise _MailError("发现中奖通知但无法唯一识别删除目标，已停止清理")
             if deleted.intersection(ids):
-                raise RuntimeError("已清理的站内信再次出现，已停止清理，请在站点核对")
+                raise _MailError("已清理的站内信再次出现，已停止清理，请在站点核对")
             if not ids:
                 visited.add(page)
                 pages.update(
@@ -1562,14 +1660,10 @@ class BaoziLottery(_PluginBase):
                 )
                 pages.difference_update(visited)
                 continue
-            remaining = ids
-            if native:
-                remaining, html = self._post_mail_batch(session, page, url, ids)
+            remaining, html = self._post_mail_batch(session, page, url, ids, form)
             if remaining:
                 logger.info(
-                    "包子清信启用真实表单备用适配：页码=%s，剩余 %s 封",
-                    page,
-                    len(remaining),
+                    "包子清信按真实表单重试：页码=%s，剩余 %s 封", page, len(remaining)
                 )
                 self._clean_mail_form(session, page, url, html, remaining)
             deleted.update(ids)
@@ -1593,6 +1687,8 @@ class BaoziLottery(_PluginBase):
             self._run_finished.clear()
             self._run_thread = threading.current_thread()
             generation = self._run_generation
+            self._draw_interval = self._interval
+            self._draw_successes = 0
             clean_mail = self._clean_mail
             notify = self._notify
         session = None
@@ -1606,6 +1702,46 @@ class BaoziLottery(_PluginBase):
         reclaim_retry_at = 0.0
         reclaimed_invites = 0
         reclaim_status = "尚未完成库存检查" if reclaim_active else "未启用"
+
+        def read_balance():
+            nonlocal session
+            for attempt in range(3):
+                try:
+                    return self._read_page(session)
+                except _BalanceReadUnavailable:
+                    if attempt == 2:
+                        raise
+                    delay = 30 * (attempt + 1)
+                    logger.warning(
+                        "包子余额读取暂不可用，进入只读恢复：等待=%s秒，会话恢复=%s/2；期间不提交抽奖",
+                        delay,
+                        attempt + 1,
+                    )
+                    if (
+                        self._stop_requested.is_set()
+                        or generation != self._run_generation
+                    ):
+                        raise RuntimeError(
+                            "配置已变更或收到停止请求，取消余额只读恢复"
+                        ) from None
+                    self._stop_requested.wait(delay)
+                    if (
+                        self._stop_requested.is_set()
+                        or generation != self._run_generation
+                    ):
+                        raise RuntimeError(
+                            "配置已变更或收到停止请求，取消余额只读恢复"
+                        ) from None
+                    replacement = self._session()
+                    previous, session = session, replacement
+                    if previous is not replacement:
+                        try:
+                            previous.close()
+                        except (RuntimeError, *_REQUEST_ERRORS) as exc:
+                            logger.warning(
+                                "包子余额恢复关闭旧会话失败：%s",
+                                network_error_kind(exc),
+                            )
 
         def reclaim_if_enabled(trigger, force=False):
             nonlocal reclaim_active, reclaim_retry_at, reclaimed_invites, reclaim_status
@@ -1648,6 +1784,19 @@ class BaoziLottery(_PluginBase):
                         "包子本轮自动回收已暂停：%s；本轮不再发送回收请求，请核对站点",
                         exc,
                     )
+                except Exception as exc:  # noqa: BLE001 - 实验功能必须与主流程隔离
+                    # 实验功能故障不得影响抽奖、统计、清信和通知，只暂停本轮回收。
+                    reclaim_active = False
+                    reclaim_retry_at = 0
+                    reclaim_status = (
+                        f"回收已暂停（测试功能异常），已确认回收 {reclaimed_invites} 个；"
+                        f"{network_error_kind(exc)}"
+                    )
+                    logger.warning(
+                        "包子本轮自动回收因未预期异常暂停：%s；抽奖继续",
+                        type(exc).__name__,
+                        exc_info=_safe_exception_info(exc),
+                    )
 
         try:
             logger.info(
@@ -1663,7 +1812,7 @@ class BaoziLottery(_PluginBase):
                 self._write("statistics", statistics)
             session = self._session()
             reclaim_if_enabled("抽奖开始")
-            cost, balance = self._read_page(session)
+            cost, balance = read_balance()
             last_balance = balance
             logger.info(
                 "包子抽奖预检：余额=%s 魔力，单抽成本=%s，保留=%s，模式=%s，兜底间隔=%s秒",
@@ -1713,7 +1862,7 @@ class BaoziLottery(_PluginBase):
                     break
                 if reclaim_retry_at:
                     reclaim_if_enabled("库存读取重试")
-                fresh_cost, fresh_balance = self._read_page(session)
+                fresh_cost, fresh_balance = read_balance()
                 last_balance = fresh_balance
                 if fresh_cost != cost:
                     reason = "单次消耗变化，已停止"
@@ -1772,6 +1921,8 @@ class BaoziLottery(_PluginBase):
                     result, last_sent = self._paid_with_refusal_retry(
                         session, bulk, cost, fresh_balance, sent_at, generation
                     )
+                except _DrawNotSubmitted:
+                    raise
                 except RuntimeError as exc:
                     raise RuntimeError(f"抽奖结果待核对，已停止；{exc}") from None
                 except Exception as exc:
@@ -1892,16 +2043,20 @@ class BaoziLottery(_PluginBase):
                         success = True
                         reason = "命中大奖，已按设置停止"
                         break
+                self._draw_successes += 1
+                if self._draw_successes >= 3:
+                    self._draw_interval = max(self._interval, self._draw_interval * 0.8)
+                    self._draw_successes = 0
                 if self._continuous or completed < limit:
-                    gap_seconds = (
-                        duration_ms / 1000
-                        if duration_ms is not None
-                        else self._interval
+                    gap_seconds = max(
+                        self._interval, self._draw_interval, (duration_ms or 0) / 1000
                     )
                     wait_seconds = max(0.05, sent_at + gap_seconds - time.monotonic())
                     logger.info(
                         "包子抽奖排队：%s，目标发送间隔=%.3f秒，剩余等待=%.3f秒",
-                        "响应时长" if duration_ms is not None else "配置兜底",
+                        "配置下限及响应时长"
+                        if duration_ms is not None
+                        else "配置兜底及限流退避",
                         gap_seconds,
                         wait_seconds,
                     )
@@ -1956,10 +2111,15 @@ class BaoziLottery(_PluginBase):
                         mail_status = f"已确认清理 {deleted} 封中奖通知"
                         logger.info("包子中奖站内信确认清理 %s 封", deleted)
                     except Exception as exc:
-                        mail_status = "未能确认完成，请查看插件日志并在站点核对"
+                        detail = (
+                            str(exc)
+                            if isinstance(exc, _MailError)
+                            else f"清理处理异常（{network_error_kind(exc)}）"
+                        )
+                        mail_status = f"未能确认完成：{detail}"
                         logger.warning(
                             "包子站内信清理未完成：%s",
-                            type(exc).__name__,
+                            detail,
                             exc_info=_safe_exception_info(exc),
                         )
                 else:
@@ -2323,8 +2483,8 @@ class BaoziLottery(_PluginBase):
                             field(
                                 "VTextField",
                                 "interval",
-                                "⏱ 自适应模式兜底间隔（秒）",
-                                "正常抽奖按上一抽转盘时长自动排队；首次抽奖、未返回有效时长或接口异常时使用此值，默认 8 秒",
+                                "⏱ 抽奖最小间隔（秒）",
+                                "两笔请求至少间隔此值，默认 8 秒；转盘时长更长或站点限流时延长等待，连续成功后逐步恢复",
                                 type="number",
                                 min="3",
                                 max="300",
@@ -2379,8 +2539,10 @@ class BaoziLottery(_PluginBase):
                             field(
                                 "VSwitch",
                                 "auto_reclaim",
-                                "自动回收临时邀请",
-                                "默认关闭；抽奖开始前及每次抽奖确认后检查实时库存，大于 0 时逐个回收为魔力，不依赖奖品名称；不处理永久邀请",
+                                "自动回收临时邀请（测试功能）",
+                                "默认关闭；【测试功能，不保证稳定性】抽奖开始前及每次抽奖确认后检查实时库存，"
+                                "大于 0 时逐个回收为魔力，不依赖奖品名称；不处理永久邀请。"
+                                "回收异常只会暂停本轮回收，不会中断抽奖、统计、站内信清理和通知",
                             ),
                         ),
                         (
@@ -2423,6 +2585,20 @@ class BaoziLottery(_PluginBase):
                                     "type": "info",
                                     "variant": "tonal",
                                     "text": "支持手动 Cookie 或站点管理；抽中关键词可即时通知，并可选择止损。站内信清理沿用 NexusPHP 请求格式，须在包子站实际验证。",
+                                },
+                            },
+                        )
+                    ],
+                    [
+                        (
+                            12,
+                            {
+                                "component": "VAlert",
+                                "props": {
+                                    "type": "warning",
+                                    "variant": "tonal",
+                                    "text": "自动回收临时邀请为测试功能，不保证稳定性。回收环节异常只会暂停本轮回收，"
+                                    "不会中断自动抽奖、数据统计、站内信清理和通知；请按需开启。",
                                 },
                             },
                         )
