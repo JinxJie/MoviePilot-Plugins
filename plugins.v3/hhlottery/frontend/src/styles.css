@@ -30,12 +30,13 @@
   width: 100%;
   min-width: 320px;
   min-height: 100%;
-  padding: 1px;
-  /* 插件页面自身就是一块面板：根节点补圆角，避免深色底框把四角切成直角。 */
+  padding: 0;
+  /* 插件页面自身就是一块面板：根节点补圆角，避免四角被切成直角。 */
   border-radius: 14px;
   /* clip 不创建滚动容器，顶栏 sticky 才能在宿主弹窗的滚动区里吸顶。 */
   overflow: clip;
-  background: var(--surface);
+  /* 透明底色：宿主弹窗已有自己的背景，这里再铺一层会露出深色边框。 */
+  background: transparent;
   color: var(--text);
   font-family: 'Segoe UI', Tahoma, 'PingFang SC', 'Microsoft YaHei', Arial, sans-serif;
   font-size: 13px;
@@ -170,14 +171,15 @@
   background: #353c58;
 }
 .hhlottery-root .app-shell {
-  width: min(1500px, calc(100% - 48px));
-  min-height: calc(100vh - 48px);
-  margin: 23px auto;
-  /* 站点是「藏青底 + 白面板」，外壳用实色白才能和站点内容区一致。 */
+  /* 铺满根节点：不要再留外边距，否则会露出宿主深色底形成一圈黑框。 */
+  width: 100%;
+  min-height: 100%;
+  margin: 0;
   background: var(--surface-raised);
-  border: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
-  border-radius: 12px;
-  box-shadow: var(--shadow);
+  /* 宿主弹窗自带描边，这里不再叠一条，避免双重边框。 */
+  border: 0;
+  border-radius: inherit;
+  box-shadow: none;
 }
 .hhlottery-root .topbar {
   position: sticky;
@@ -1787,9 +1789,10 @@
 
 @media (max-width: 1180px) {
   .hhlottery-root .app-shell {
-    width: min(100% - 28px, 1080px);
-    margin: 14px auto;
-    min-height: calc(100vh - 28px);
+    /* 与宽屏一致：始终铺满，不额外留边露出宿主底色。 */
+    width: 100%;
+    margin: 0;
+    min-height: 100%;
   }
   .hhlottery-root .topbar {
     gap: 18px;
