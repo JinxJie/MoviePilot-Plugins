@@ -408,7 +408,7 @@ def test_paid_refusal_respects_retry_after_seconds_and_http_date(
 
 
 @pytest.mark.parametrize(
-    "interval,expected", [(8, [120, 20, 60]), (150, [150, 150, 150])]
+    "interval,expected", [(8, [120, 120, 120]), (150, [150, 150, 150])]
 )
 def test_paid_retry_updates_server_wait_for_each_refusal(interval, expected):
     responses = []
@@ -691,17 +691,22 @@ def test_session_disables_environment_proxy_and_preserves_selected_proxy(
     assert session.proxies == expected
 
 
-def test_mail_cleanup_exact_subject_and_verification():
-    def page(ids):
-        return (
-            '<form action="moveordel"><table>'
-            + "".join(
-                f'<tr><td><input name="messages[]" value="{mid}" type="checkbox"></td>'
-                f'<td><a href="messages.php?action=viewmessage&id={mid}">{subject}</a></td></tr>'
-                for mid, subject in ids
-            )
-            + "</table></form>"
+def _native_mail_page(rows, links=""):
+    return (
+        links + '<form method="post" action="messages.php">'
+        '<input type="hidden" name="action" value="moveordel">'
+        '<input type="hidden" name="box" value="1"><table>'
+        + "".join(
+            f'<tr><td><input name="messages[]" value="{mid}" type="checkbox"></td>'
+            f'<td><a href="messages.php?action=viewmessage&id={mid}">{subject}</a></td></tr>'
+            for mid, subject in rows
         )
+        + '</table><button name="delete" value="删除">删除</button></form>'
+    )
+
+
+def test_mail_cleanup_exact_subject_and_verification():
+    page = _native_mail_page
 
     inbox = page(
         [
@@ -765,11 +770,7 @@ def test_mail_cleanup_exact_subject_and_verification():
     empty = MailSession([page([("17", "幸运大转盘 中奖通知")]), page([]), page([])])
     assert obj._clean_messages(empty) == 1
     assert len(empty.posts) == 1
-    for pages, status in [
-        ([inbox, inbox], 200),
-        ([inbox, inbox], 500),
-        (["<html>login</html>"], 200),
-    ]:
+    for pages, status in [([inbox, inbox], 500), (["<html>login</html>"], 200)]:
         attempt = MailSession(pages, status)
         try:
             obj._clean_messages(attempt)
@@ -785,16 +786,8 @@ def test_mail_cleanup_encodes_ids_as_repeated_form_fields(ids):
     from curl_cffi import CurlOpt
     from curl_cffi.requests.utils import set_curl_options
 
-    inbox = (
-        '<form action="moveordel"><table>'
-        + "".join(
-            f'<tr><td><input name="messages[]" value="{mid}" type="checkbox"></td>'
-            f'<td><a href="messages.php?action=viewmessage&id={mid}">幸运大转盘 中奖通知</a></td></tr>'
-            for mid in ids
-        )
-        + "</table></form>"
-    )
-    empty = '<form action="moveordel"><table></table></form>'
+    inbox = _native_mail_page([(mid, module.MAIL_SUBJECT) for mid in ids])
+    empty = _native_mail_page([])
     obj, _ = plugin([])
     session = types.SimpleNamespace(post=MagicMock(return_value=Response(status=302)))
     url = obj.BASE + "/messages.php?action=viewmailbox&box=1&page=0"
@@ -871,13 +864,10 @@ def _mailbox_session(rows, page_size=2):
                 f'<a href="messages.php?action=viewmailbox&amp;box=1&amp;page={number}">{number + 1}</a>'
                 for number in range((len(self.rows) + page_size - 1) // page_size)
             )
-            messages = "".join(
-                f'<tr><td><input name="messages[]" value="{mid}" type="checkbox"></td>'
-                f'<td><a href="messages.php?action=viewmessage&id={mid}">{subject}</a></td></tr>'
-                for mid, subject in self.rows[page * page_size : (page + 1) * page_size]
-            )
             return Response(
-                text=f'{links}<form action="moveordel"><table>{messages}</table></form>'
+                text=_native_mail_page(
+                    self.rows[page * page_size : (page + 1) * page_size], links
+                )
             )
 
         def post(self, url, **kwargs):
@@ -953,20 +943,27 @@ def test_mail_form_fallback_only_submits_remaining_ids_and_refreshes_hidden_fiel
         "messages[]": ["18"],
         "operate": ["remove"],
     }
-    assert "备用适配" in caplog.text
+    assert "按真实表单重试" in caplog.text
     assert all(
         call.kwargs["allow_redirects"] is False for call in session.post.call_args_list
     )
 
 
-def test_native_mail_success_does_not_run_form_fallback():
+def test_mail_first_submission_preserves_real_form_hidden_fields():
     obj, _ = plugin([])
     inbox = _mail_form_page([("17", module.MAIL_SUBJECT)])
     after = _mail_form_page([])
     session = _scripted_mail_session([inbox, after, after], [Response(status=302)])
     assert obj._clean_messages(session) == 1
     session.post.assert_called_once()
-    assert "operate" not in parse_qs(session.post.call_args.kwargs["data"])
+    assert parse_qs(session.post.call_args.kwargs["data"]) == {
+        "action": ["moveordel"],
+        "csrf": ["token-1"],
+        "scope[]": ["one", "two"],
+        "box": ["1"],
+        "messages[]": ["17"],
+        "operate": ["remove"],
+    }
 
 
 @pytest.mark.parametrize("name", ["messages[]", "msg[]", "message_ids[]"])
@@ -1016,7 +1013,13 @@ def test_mail_auth_or_rate_rejection_never_runs_fallback(outcome):
 
 
 @pytest.mark.parametrize(
-    "after", ["<html>login</html>", "<html>temporary error</html>"]
+    "after",
+    [
+        "<html>login</html>",
+        "<html>temporary error</html>",
+        "<html><!--moveordel--></html>",
+        '<form action="moveordel"></form>',
+    ],
 )
 def test_mail_unrecognized_verification_page_is_not_success_or_fallback(after):
     obj, _ = plugin([])
@@ -1065,11 +1068,7 @@ def test_unsafe_or_ambiguous_mail_form_is_never_submitted(change):
     session = _scripted_mail_session([inbox, inbox], [Response()])
     with pytest.raises(RuntimeError, match="无法唯一"):
         obj._clean_messages(session)
-    assert session.post.call_count == (0 if change == "duplicate" else 1)
-    assert all(
-        "delete" in parse_qs(call.kwargs["data"])
-        for call in session.post.call_args_list
-    )
+    session.post.assert_not_called()
 
 
 def test_form_fallback_reduces_batch_only_after_verified_no_change():
@@ -1123,8 +1122,8 @@ def test_mail_cleanup_does_not_stop_after_twenty_batches():
 def test_mail_cleanup_does_not_follow_sent_box_or_foreign_page_links():
     obj, _ = plugin([])
     html = (
-        '<form action="moveordel"><table></table></form>'
-        '<a href="messages.php?action=viewmailbox&amp;box=1&amp;page=0">当前页</a>'
+        _native_mail_page([])
+        + '<a href="messages.php?action=viewmailbox&amp;box=1&amp;page=0">当前页</a>'
         '<a href="messages.php?action=viewmailbox&amp;box=2&amp;page=1">发件箱</a>'
         '<a href="other.php?action=viewmailbox&amp;box=1&amp;page=2">其他页面</a>'
         '<a href="https://other.invalid/messages.php?action=viewmailbox&amp;box=1&amp;page=3">其他站点</a>'
@@ -1140,13 +1139,10 @@ def test_mail_cleanup_does_not_follow_sent_box_or_foreign_page_links():
 
 def test_mail_cleanup_never_resubmits_a_deleted_id_that_reappears_on_another_page():
     obj, _ = plugin([])
-    inbox = (
-        '<form action="moveordel"><tr><input name="messages[]" value="17">'
-        '<a href="messages.php?action=viewmessage&amp;id=17">幸运大转盘 中奖通知</a></tr></form>'
-    )
+    inbox = _native_mail_page([("17", module.MAIL_SUBJECT)])
     empty = (
-        '<form action="moveordel"></form>'
-        '<a href="messages.php?action=viewmailbox&amp;box=1&amp;page=1">下一页</a>'
+        _native_mail_page([])
+        + '<a href="messages.php?action=viewmailbox&amp;box=1&amp;page=1">下一页</a>'
     )
     session = types.SimpleNamespace(
         get=MagicMock(
@@ -1182,20 +1178,8 @@ def test_run_cleans_confirmed_mail_after_stopping(ending, clean_mail):
     }
     obj, session = plugin(responses, **config)
     original_get, original_post = session.get, session.post
-    inbox = (
-        '<form action="moveordel"><table>'
-        '<tr><td><input name="messages[]" value="17" type="checkbox"></td>'
-        '<td><a href="messages.php?action=viewmessage&id=17">幸运大转盘 中奖通知</a></td></tr>'
-        '<tr><td><input name="messages[]" value="18" type="checkbox"></td>'
-        '<td><a href="messages.php?action=viewmessage&id=18">其他邮件</a></td></tr>'
-        "</table></form>"
-    )
-    after = (
-        '<form action="moveordel"><table>'
-        '<tr><td><input name="messages[]" value="18" type="checkbox"></td>'
-        '<td><a href="messages.php?action=viewmessage&id=18">其他邮件</a></td></tr>'
-        "</table></form>"
-    )
+    inbox = _native_mail_page([("17", module.MAIL_SUBJECT), ("18", "其他邮件")])
+    after = _native_mail_page([("18", "其他邮件")])
     pages = iter([inbox, after, after])
     mail_posts, mail_gets = [], []
 
@@ -1363,7 +1347,7 @@ def test_cleanup_failure_keeps_settlement_and_releases_run_lock(notify, caplog):
         assert obj.messages[0]["title"].endswith("抽奖结束")
         assert "本轮消耗：100 魔力" in obj.messages[0]["text"]
         assert (
-            "中奖站内信清理：未能确认完成，请查看插件日志并在站点核对"
+            "中奖站内信清理：未能确认完成：清理处理异常（RuntimeError）"
             in obj.messages[0]["text"]
         )
     assert not obj._lock.locked() and not obj._stop_requested.is_set()
@@ -1624,7 +1608,8 @@ def test_transient_refusal_balance_change_prevents_another_paid_request(
     obj._read_page = MagicMock(side_effect=[(100, value) for value in balances])
     result = obj._run()
     assert not result["success"] and result["count"] == 0 and len(session.posts) == 1
-    assert obj.get_data("pending") and "待核对" in result["message"]
+    assert obj.get_data("pending") is None and "未再次提交" in result["message"]
+    assert "待核对" not in result["message"]
 
 
 def test_transient_refusal_exhaustion_clears_pending_without_counting_consumption():
@@ -1700,7 +1685,7 @@ def test_conversion_requires_explicit_magic_in_response():
     assert stats["勋章中奖次数"] == 2 and stats["改名卡中奖次数"] == 1
 
 
-def test_adaptive_duration_and_send_time_fallback():
+def test_duration_only_extends_configured_minimum_send_interval():
     class Clock:
         def __init__(self):
             self.now = 0.0
@@ -1721,7 +1706,7 @@ def test_adaptive_duration_and_send_time_fallback():
             payload={"ret": 0, "data": {"prize_text": "魔力 5", "duration": 3976}}
         ),
         Response(
-            payload={"ret": 0, "data": {"prize_text": "魔力 5", "duration": 7666}}
+            payload={"ret": 0, "data": {"prize_text": "魔力 5", "duration": 12000}}
         ),
         Response(payload={"ret": 0, "data": {"prize_text": "魔力 5", "duration": -1}}),
         Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}}),
@@ -1742,11 +1727,11 @@ def test_adaptive_duration_and_send_time_fallback():
         result = obj._run()
     assert result["success"] and result["count"] == 4
     assert len(session.posts) == 4
-    assert abs(clock.sent[1] - clock.sent[0] - 3.976) < 0.001
-    assert abs(clock.sent[2] - clock.sent[1] - 7.666) < 0.001
+    assert abs(clock.sent[1] - clock.sent[0] - 8) < 0.001
+    assert abs(clock.sent[2] - clock.sent[1] - 12) < 0.001
     assert abs(clock.sent[3] - clock.sent[2] - 8) < 0.001
     assert abs(clock.waits[0] - 8) < 0.001
-    assert abs(clock.waits[1] - 3.676) < 0.001
+    assert abs(clock.waits[1] - 7.7) < 0.001
     assert module.draw_duration_ms("300000") == 300000
     for invalid in (None, False, 0, -1, 300001, "nan", "inf", "invalid", {}):
         assert module.draw_duration_ms(invalid) is None
@@ -1766,6 +1751,40 @@ def test_stop_during_initial_fallback_prevents_paid_request():
         result = obj._run()
     assert not result["success"] and not session.posts
     assert obj.get_data("pending") is None
+
+
+@pytest.mark.parametrize("stage", ["post", "payload", "notification", "close"])
+def test_exception_logs_keep_redacted_metadata_without_original_traceback(
+    stage, caplog
+):
+    secret = "Cookie: session=never-log-this"
+    response = Response(
+        payload=ValueError(secret)
+        if stage == "payload"
+        else {"ret": 0, "data": {"prize_text": "谢谢参与"}}
+    )
+    obj, session = plugin([response], count=1, mode="single")
+    if stage == "post":
+        session.post = MagicMock(side_effect=TimeoutError(secret))
+    elif stage == "notification":
+        obj.post_message = MagicMock(side_effect=RuntimeError(secret))
+    elif stage == "close":
+        session.close = MagicMock(side_effect=OSError(secret))
+    result = obj._run()
+    assert result["success"] is (stage not in ("post", "payload"))
+    assert bool(obj.get_data("pending")) is (stage in ("post", "payload"))
+    if stage == "post":
+        assert session.post.call_count == 1
+    else:
+        assert len(session.posts) == 1
+    records = [record for record in caplog.records if record.exc_info]
+    assert records
+    for record in records:
+        error_type, error, traceback = record.exc_info
+        assert error_type is RuntimeError
+        assert isinstance(error, RuntimeError) and traceback is None
+        assert secret not in str(error)
+    assert secret not in caplog.text + str(obj.messages) + str(result)
 
 
 def test_diagnostic_logs_redact_untrusted_response():
@@ -1811,40 +1830,6 @@ def test_diagnostic_logs_redact_untrusted_response():
         assert "test=value" not in text
     finally:
         log.removeHandler(handler)
-
-
-@pytest.mark.parametrize("stage", ["post", "payload", "notification", "close"])
-def test_exception_logs_keep_redacted_metadata_without_original_traceback(
-    stage, caplog
-):
-    secret = "Cookie: session=never-log-this"
-    response = Response(
-        payload=ValueError(secret)
-        if stage == "payload"
-        else {"ret": 0, "data": {"prize_text": "谢谢参与"}}
-    )
-    obj, session = plugin([response], count=1, mode="single")
-    if stage == "post":
-        session.post = MagicMock(side_effect=TimeoutError(secret))
-    elif stage == "notification":
-        obj.post_message = MagicMock(side_effect=RuntimeError(secret))
-    elif stage == "close":
-        session.close = MagicMock(side_effect=OSError(secret))
-    result = obj._run()
-    assert result["success"] is (stage not in ("post", "payload"))
-    assert bool(obj.get_data("pending")) is (stage in ("post", "payload"))
-    if stage == "post":
-        assert session.post.call_count == 1
-    else:
-        assert len(session.posts) == 1
-    records = [record for record in caplog.records if record.exc_info]
-    assert records
-    for record in records:
-        error_type, error, traceback = record.exc_info
-        assert error_type is RuntimeError
-        assert isinstance(error, RuntimeError) and traceback is None
-        assert secret not in str(error)
-    assert secret not in caplog.text + str(obj.messages) + str(result)
 
 
 def test_success_bulk_and_single():
@@ -1980,7 +1965,7 @@ def test_duplicate_retry_resets_next_draw_queue_clock():
     with patch.object(module.time, "monotonic", side_effect=lambda: clock[0]):
         result = obj._run()
     assert result["success"] and result["count"] == 2
-    assert len(session.posts) == 3 and waits == [obj._interval, 10, obj._interval - 1]
+    assert len(session.posts) == 3 and waits == [obj._interval, 10, 10 - 1]
 
 
 def test_duplicate_rejection_exhaustion_stops_without_consumption():
@@ -2003,7 +1988,8 @@ def test_duplicate_rejection_changed_balance_never_retries():
     obj._read_page = lambda _: (100, next(balances))
     result = obj._run()
     assert not result["success"] and len(session.posts) == 1
-    assert obj.get_data("pending") and "待核对" in result["message"]
+    assert obj.get_data("pending") is None and "未再次提交" in result["message"]
+    assert "待核对" not in result["message"]
 
 
 def test_duplicate_rejection_stop_during_wait_does_not_retry():
