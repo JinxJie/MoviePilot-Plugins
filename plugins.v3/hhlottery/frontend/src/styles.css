@@ -23,13 +23,24 @@
   --line-strong: #b9bec6;
   --shadow: 0 22px 60px -36px rgb(25 30 50 / 45%), 0 2px 4px rgb(25 30 50 / 6%);
   --shadow-small: 0 8px 24px -16px rgb(25 30 50 / 40%);
+  /* 毛玻璃：半透明底 + 背景模糊，只用于大块容器，输入框与按钮保持实色。 */
+  --glass-bg: rgb(255 255 255 / 42%);
+  --glass-bg-strong: rgb(255 255 255 / 62%);
+  --glass-border: rgb(255 255 255 / 88%);
+  --glass-blur: blur(22px) saturate(190%);
+  --glass-shadow:
+    0 1px 0 rgb(255 255 255 / 70%) inset,
+    0 14px 34px -22px rgb(25 30 50 / 38%);
   --radius: 10px;
   box-sizing: border-box;
   isolation: isolate;
   position: relative;
   width: 100%;
   min-width: 320px;
-  min-height: 100%;
+  /* 宿主弹窗高度随内容自适应；给页面一个稳定下限，避免切换标签时窗口一高一矮。
+     48px 是弹窗上下留白（各 24px），与宿主实际可用高度一致。 */
+  --shell-min-height: calc(100vh - 48px);
+  min-height: var(--shell-min-height);
   padding: 0;
   /* 插件页面自身就是一块面板：根节点补圆角，避免四角被切成直角。 */
   border-radius: 14px;
@@ -126,6 +137,13 @@
   --line-strong: #3f4666;
   --shadow: 0 24px 70px -36px rgb(0 0 0 / 65%), 0 2px 5px rgb(0 0 0 / 15%);
   --shadow-small: 0 10px 26px -16px rgb(0 0 0 / 65%);
+  --glass-bg: rgb(30 37 58 / 46%);
+  --glass-bg-strong: rgb(30 37 58 / 68%);
+  --glass-border: rgb(255 255 255 / 14%);
+  --glass-blur: blur(22px) saturate(170%);
+  --glass-shadow:
+    0 1px 0 rgb(255 255 255 / 8%) inset,
+    0 14px 36px -20px rgb(0 0 0 / 76%);
 }
 .hhlottery-root[data-theme='dark'] .ambient-primary {
   background: #7a3d22;
@@ -173,9 +191,20 @@
 .hhlottery-root .app-shell {
   /* 铺满根节点：不要再留外边距，否则会露出宿主深色底形成一圈黑框。 */
   width: 100%;
-  min-height: 100%;
+  /* 与根节点用同一下限，保证内容较短的标签也撑满弹窗高度。 */
+  min-height: var(--shell-min-height);
   margin: 0;
-  background: var(--surface-raised);
+  /* 纵向弹性布局：内容少的标签把页脚推到底部，留白分布更自然。 */
+  display: flex;
+  flex-direction: column;
+  /* 毛玻璃需要一层可被模糊的彩色底：饱和光斑 + 浅灰蓝渐变。 */
+  background:
+    radial-gradient(820px 560px at 4% -6%, rgb(255 140 92 / 62%), transparent 60%),
+    radial-gradient(760px 580px at 104% 0%, rgb(104 156 255 / 55%), transparent 62%),
+    radial-gradient(820px 620px at 46% 112%, rgb(96 216 178 / 52%), transparent 60%),
+    radial-gradient(560px 420px at 78% 46%, rgb(255 196 120 / 35%), transparent 66%),
+    linear-gradient(165deg, #f2f6fd 0%, #e8eefa 46%, #eef7f4 100%);
+  background-attachment: local;
   /* 宿主弹窗自带描边，这里不再叠一条，避免双重边框。 */
   border: 0;
   border-radius: inherit;
@@ -185,15 +214,17 @@
   position: sticky;
   top: 0;
   z-index: 20;
-  backdrop-filter: blur(10px);
   min-height: 84px;
   display: flex;
   align-items: center;
   gap: 34px;
   padding: 0 34px;
-  border-bottom: 1px solid var(--line);
-  /* 吸顶后内容会从下方滚过，必须是实色背景，否则会透出正文文字。 */
-  background: var(--surface-raised);
+  border-bottom: 1px solid var(--glass-border);
+  /* 吸顶栏也用毛玻璃：模糊足够强，正文滚过时不会透出文字。 */
+  background: var(--glass-bg-strong);
+  /* 宿主 plain 主题以 !important 全局禁用 backdrop-filter，插件容器需同级提权。 */
+  -webkit-backdrop-filter: var(--glass-blur) !important;
+  backdrop-filter: var(--glass-blur) !important;
 }
 .hhlottery-root .brand {
   display: flex;
@@ -346,6 +377,10 @@
 }
 .hhlottery-root main {
   padding: 38px 42px 0;
+  /* 撑满外壳剩余高度，配合页脚 margin-top:auto 把底栏压到底部。 */
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
 }
 .hhlottery-root .error-banner {
   display: flex;
@@ -444,11 +479,23 @@
   background: var(--error-soft);
   color: var(--error);
 }
+.hhlottery-root[data-theme='dark'] .app-shell {
+  background:
+    radial-gradient(820px 560px at 4% -6%, rgb(255 138 92 / 34%), transparent 60%),
+    radial-gradient(760px 580px at 104% 0%, rgb(84 122 220 / 40%), transparent 62%),
+    radial-gradient(820px 620px at 46% 112%, rgb(52 150 128 / 34%), transparent 60%),
+    radial-gradient(560px 420px at 78% 46%, rgb(180 120 60 / 20%), transparent 66%),
+    linear-gradient(165deg, #161b2d 0%, #121728 48%, #141d2a 100%);
+}
 .hhlottery-root .panel {
-  border: 1px solid var(--line);
+  /* 毛玻璃面板：半透明底 + 背景模糊，版式与尺寸保持不变。 */
+  border: 1px solid var(--glass-border);
   border-radius: var(--radius);
-  background: var(--surface-raised);
-  box-shadow: var(--shadow-small);
+  background: var(--glass-bg);
+  /* 宿主 plain 主题以 !important 全局禁用 backdrop-filter，插件容器需同级提权。 */
+  -webkit-backdrop-filter: var(--glass-blur) !important;
+  backdrop-filter: var(--glass-blur) !important;
+  box-shadow: var(--glass-shadow);
 }
 .hhlottery-root .hero-grid {
   display: grid;
@@ -459,7 +506,12 @@
   position: relative;
   min-height: 278px;
   overflow: hidden;
-  background: linear-gradient(120deg, var(--surface-tint), var(--surface-raised) 64%);
+  /* 保留暖色渐变观感，但改为半透明以透出毛玻璃底。 */
+  background: linear-gradient(
+    120deg,
+    color-mix(in srgb, var(--surface-tint) 72%, transparent),
+    color-mix(in srgb, var(--surface-raised) 42%, transparent) 64%
+  );
 }
 .hhlottery-root .hero-panel::after {
   content: '';
@@ -1150,7 +1202,11 @@
   font-size: 8px;
 }
 .hhlottery-root .summary-card {
-  background: linear-gradient(150deg, var(--surface-tint), var(--surface-raised));
+  background: linear-gradient(
+    150deg,
+    color-mix(in srgb, var(--surface-tint) 68%, transparent),
+    color-mix(in srgb, var(--surface-raised) 40%, transparent)
+  );
 }
 .hhlottery-root .summary-card h2 {
   margin-top: 10px;
@@ -1367,10 +1423,13 @@
   position: sticky;
   top: 18px;
   padding: 23px 14px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--glass-border);
   border-radius: var(--radius);
-  background: var(--surface-raised);
-  box-shadow: var(--shadow-small);
+  background: var(--glass-bg);
+  /* 宿主 plain 主题以 !important 全局禁用 backdrop-filter，插件容器需同级提权。 */
+  -webkit-backdrop-filter: var(--glass-blur) !important;
+  backdrop-filter: var(--glass-blur) !important;
+  box-shadow: var(--glass-shadow);
 }
 .hhlottery-root .settings-toc h2 {
   margin: 8px 0 18px;
@@ -1710,6 +1769,8 @@
   display: flex;
   justify-content: space-between;
   gap: 15px;
+  /* 内容较短时把底栏推到底部，避免下方留下大块突兀空白。 */
+  margin-top: auto;
   padding: 28px 0 18px;
   color: var(--subtle);
   font-size: 7px;
@@ -1792,7 +1853,7 @@
     /* 与宽屏一致：始终铺满，不额外留边露出宿主底色。 */
     width: 100%;
     margin: 0;
-    min-height: 100%;
+    min-height: var(--shell-min-height);
   }
   .hhlottery-root .topbar {
     gap: 18px;
@@ -1815,6 +1876,10 @@
   }
 }
 @media (max-width: 820px) {
+  /* 窄屏下弹窗占满整屏，不再有 24px 上下留白。 */
+  .hhlottery-root {
+    --shell-min-height: 100vh;
+  }
   .hhlottery-root .app-shell {
     width: 100%;
     margin: 0;

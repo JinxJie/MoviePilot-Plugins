@@ -188,6 +188,10 @@ const federationRemotePathFix: VitePlugin = {
           bundle[fileName] = { ...stylesheet, fileName };
         }
       }
+      // 引用已全部改写为 styles.css，删掉本次带 hash 的样式，避免每次构建新增文件。
+      if (!LEGACY_STYLESHEETS.includes(currentBase)) {
+        delete bundle[stylesheet.fileName];
+      }
     }
   },
 };
