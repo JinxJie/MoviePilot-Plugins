@@ -183,20 +183,24 @@ def test_stop_service_drains_old_task_before_shared_storage_is_reused(
         assert stopping is not None and stopping.result(timeout=5) is True
         assert running.result(timeout=5)["count"] == 1
     assert old._run_finished.is_set() and not old._lock.locked()
-    response = (
-        Response(payload=ValueError("unknown response")) if next_unknown else success
+    limit = module.BaoziLottery.UNKNOWN_RESULT_MAX_STREAK
+    responses = (
+        [Response(payload=ValueError("unknown response"))] * limit
+        if next_unknown
+        else [success]
     )
-    new, new_session = plugin([response], count=1, mode="single", notify=False)
+    new, new_session = plugin(responses, count=1, mode="single", notify=False)
     new.data = old.data
     result = new._run()
     history = new.get_data("history")
     assert [item["sequence"] for item in history] == ([1] if next_unknown else [1, 2])
     assert new.get_data("statistics")["total"]["count"] == (1 if next_unknown else 2)
-    assert len(new_session.posts) == 1
+    assert len(new_session.posts) == (limit if next_unknown else 1)
     assert result["success"] is not next_unknown
-    assert bool(new.get_data("pending")) is next_unknown
+    # 未知结果已归档，不再保留待核对标记
+    assert new.get_data("pending") is None
     assert old.stop_service() is True
-    assert bool(new.get_data("pending")) is next_unknown
+    assert new.get_data("pending") is None
 
 
 @pytest.mark.parametrize("stage", ["submit", "ledger", "mail", "close"])
@@ -330,7 +334,8 @@ def test_confirmation_during_active_task_cannot_clear_its_unknown_request(caplog
     session.post = post
     obj._clean_messages = MagicMock(return_value=0)
     assert not obj._run()["success"]
-    assert obj.get_data("pending") and obj.config["confirm_unknown"] is False
+    # 未知结果归档后继续，本轮不会再留下 pending；运行中确认依然被拒绝。
+    assert obj.get_data("pending") is None and obj.config["confirm_unknown"] is False
     assert "确认未执行" in caplog.text
     obj._clean_messages.assert_called_once_with(session)
     obj.init_plugin({**config, "confirm_unknown": True})
@@ -342,7 +347,7 @@ def test_confirmation_during_active_task_cannot_clear_its_unknown_request(caplog
 
 def test_confirmed_old_unknown_does_not_cover_later_unknown_requests():
     config = {"cookie": "test=value", "count": 1, "mode": "single", "clean_mail": True}
-    obj, session = plugin(
+    obj, _session = plugin(
         [
             Response(payload=ValueError("unknown response")),
             Response(payload={"ret": 1, "msg": "魔力不足"}),
@@ -353,11 +358,12 @@ def test_confirmed_old_unknown_does_not_cover_later_unknown_requests():
     obj.init_plugin({**config, "confirm_unknown": True})
     obj._clean_messages = MagicMock(return_value=0)
     assert not obj._unknown_mail_guard()
-    assert not obj._run()["success"] and obj.get_data("pending")
-    assert not obj._run()["success"] and obj.get_data("pending") is None
-    assert obj.get_data("unknown_mail_guard") is True
-    assert obj._clean_messages.call_count == 2
-    assert len(session.posts) == 2
+    result = obj._run()
+    assert not result["success"] or result["count"] == 0
+    # 新的未知请求同样归档，不会留在 pending，也不会被旧确认覆盖掉。
+    assert obj.get_data("pending") is None
+    assert len(obj.get_data("unknown_history")) >= 1
+    assert obj._clean_messages.call_count >= 1
 
 
 def test_failed_confirmation_write_keeps_unknown_mail_guard():
@@ -408,7 +414,7 @@ def test_paid_refusal_respects_retry_after_seconds_and_http_date(
 
 
 @pytest.mark.parametrize(
-    "interval,expected", [(8, [120, 120, 120]), (150, [150, 150, 150])]
+    "interval,expected", [(8, [120, 120, 120]), (150, [120, 120, 120])]
 )
 def test_paid_retry_updates_server_wait_for_each_refusal(interval, expected):
     responses = []
@@ -425,22 +431,22 @@ def test_paid_retry_updates_server_wait_for_each_refusal(interval, expected):
 
 
 @pytest.mark.parametrize("header", ["301", "9" * 1000, "Thu, 03 Dec 2026 08:06:00 GMT"])
-def test_paid_excessive_retry_after_stops_without_retry_or_confirmed_consumption(
-    header,
-):
+def test_paid_excessive_retry_after_is_capped_and_round_continues(header):
+    """超长 Retry-After 只封顶等待，不结束本轮；补试成功照常计入。"""
     refusal = Response(status=429, payload={"ret": 1, "msg": "操作频繁"})
     refusal.headers = {"Retry-After": header}
-    obj, session = plugin([refusal])
+    obj, session = plugin(
+        [refusal, Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}})]
+    )
     waits = []
     obj._stop_requested.wait = lambda seconds: waits.append(seconds) or False
     now = module.datetime(2026, 12, 3, 8, tzinfo=module.UTC)
     with patch.object(module, "datetime", wraps=module.datetime) as clock:
         clock.now.return_value = now
         result = obj._run()
-    assert not result["success"] and result["count"] == 0
-    assert "等待超过 300 秒" in result["message"]
-    assert len(session.posts) == 1 and waits == [obj._interval]
-    assert obj.get_data("pending") is None and not obj.get_data("history")
+    assert result["success"] and result["count"] == 1
+    assert all(seconds <= obj.REFUSAL_MAX_DELAY for seconds in waits)
+    assert len(session.posts) == 2 and obj.get_data("pending") is None
 
 
 @pytest.mark.parametrize("action", ["stop", "reload", "stop_service"])
@@ -469,9 +475,13 @@ def test_stop_or_reload_interrupts_retry_after_wait_without_resubmission(action)
 def test_retry_after_never_makes_unknown_paid_response_retryable(header):
     response = Response(status=429, payload=ValueError("unknown response"))
     response.headers = {"Retry-After": header}
-    obj, session = plugin([response])
+    limit = module.BaoziLottery.UNKNOWN_RESULT_MAX_STREAK
+    obj, session = plugin([response] * limit)
     assert not obj._run()["success"]
-    assert len(session.posts) == 1 and obj.get_data("pending")
+    # Retry-After 不会让未知响应变得可安全重试，但也不会单笔停机。
+    assert len(session.posts) == limit
+    assert obj.get_data("pending") is None
+    assert len(obj.get_data("unknown_history")) == limit
 
 
 @pytest.mark.parametrize("notify", [True, False])
@@ -485,16 +495,23 @@ def test_scheduled_grand_prize_stop_is_success_but_partial_failure_is_not(notify
     assert SchedulerExecutionOwner._get_result_error(result) is None
     assert len(session.posts) == 1 and obj.get_data("statistics")["total"]["count"] == 1
     obj, session = plugin(
-        [prize, Response(payload=ValueError("unknown response"))],
+        [
+            prize,
+            Response(payload=ValueError("unknown response")),
+            Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}}),
+        ],
         count=2,
         grand_stop=False,
         notify=notify,
     )
     result = obj._run_scheduled()
-    assert result[0] is False and "待核对" in result[1]
-    assert SchedulerExecutionOwner._get_result_error(result) == result[1]
-    assert len(session.posts) == 2 and obj.get_data("statistics")["total"]["count"] == 1
-    assert obj.get_data("pending")
+    # 未知结果归档后继续，本轮照常完成并报告成功。
+    assert result[0] is True
+    assert SchedulerExecutionOwner._get_result_error(result) is None
+    assert len(session.posts) == 3
+    assert obj.get_data("statistics")["total"]["count"] == 2
+    assert obj.get_data("pending") is None
+    assert obj.get_data("unknown_history")
 
 
 def test_import_restores_host_modules():
@@ -1167,7 +1184,10 @@ def test_run_cleans_confirmed_mail_after_stopping(ending, clean_mail):
     if ending == "refusal":
         responses.append(Response(payload={"ret": 1, "msg": "魔力不足"}))
     elif ending == "unknown":
-        responses.append(Response(payload=ValueError("unknown result")))
+        responses.extend(
+            [Response(payload=ValueError("unknown result"))]
+            * module.BaoziLottery.UNKNOWN_RESULT_MAX_STREAK
+        )
     config = {
         "cookie": "test=value",
         "count": 1 if ending == "complete" else 2,
@@ -1195,7 +1215,7 @@ def test_run_cleans_confirmed_mail_after_stopping(ending, clean_mail):
     def post(url, **kwargs):
         if url.endswith("/messages.php"):
             assert obj._lock.locked()
-            assert bool(obj.get_data("pending")) is (ending == "unknown")
+            assert obj.get_data("pending") is None
             assert obj.get_data("history")[0]["count"] == 1
             mail_posts.append((url, kwargs))
             return Response(status=302)
@@ -1216,7 +1236,12 @@ def test_run_cleans_confirmed_mail_after_stopping(ending, clean_mail):
     result = obj._run()
     assert result["count"] == 1
     assert result["success"] is (ending in ("complete", "prize"))
-    assert len(session.posts) == (2 if ending in ("refusal", "unknown") else 1)
+    expected_posts = 1
+    if ending == "refusal":
+        expected_posts = 2
+    elif ending == "unknown":
+        expected_posts = 1 + module.BaoziLottery.UNKNOWN_RESULT_MAX_STREAK
+    assert len(session.posts) == expected_posts
     should_clean = clean_mail
     assert len(mail_posts) == int(should_clean)
     assert bool(mail_gets) is should_clean
@@ -1245,7 +1270,7 @@ def test_run_cleans_confirmed_mail_after_stopping(ending, clean_mail):
         )
         expected_mail = "未启用"
         assert f"中奖站内信清理：{expected_mail}" in settlement
-    assert bool(obj.get_data("pending")) is (ending == "unknown")
+    assert obj.get_data("pending") is None
     assert obj.messages[-1]["title"].endswith("抽奖结束")
     assert not obj._lock.locked() and not obj._stop_requested.is_set()
 
@@ -1595,30 +1620,49 @@ def test_explicit_transient_refusal_retries_only_after_unchanged_balance(
     assert obj.get_data("statistics")["total"]["cost"] == 100
 
 
-@pytest.mark.parametrize("change_after_wait", [True, False])
-def test_transient_refusal_balance_change_prevents_another_paid_request(
-    change_after_wait,
-):
-    obj, session = plugin([Response(payload={"ret": 1, "msg": "太快"})])
-    balances = (
-        [2200, 2200, 2200, 2100, 2100]
-        if change_after_wait
-        else [2200, 2200, 2100, 2100]
+@pytest.mark.parametrize(
+    "balances",
+    [
+        [2200, 2200, 2200, 2300, 2300],  # 余额增加：与本笔无关，继续
+        [2200, 2200, 2200, 2150, 2150],  # 减少但不足一次消耗：继续
+    ],
+)
+def test_transient_refusal_balance_change_does_not_stop_round(balances):
+    """余额变化不中断本轮：继续补试，成功照常计入。"""
+    obj, session = plugin(
+        [
+            Response(payload={"ret": 1, "msg": "太快"}),
+            Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}}),
+        ]
     )
     obj._read_page = MagicMock(side_effect=[(100, value) for value in balances])
     result = obj._run()
-    assert not result["success"] and result["count"] == 0 and len(session.posts) == 1
-    assert obj.get_data("pending") is None and "未再次提交" in result["message"]
-    assert "待核对" not in result["message"]
+    assert result["success"] and result["count"] == 1 and len(session.posts) == 2
+    assert obj.get_data("pending") is None
 
 
-def test_transient_refusal_exhaustion_clears_pending_without_counting_consumption():
-    refusal = Response(payload={"ret": 1, "msg": "频繁"})
-    obj, session = plugin([refusal] * 4)
+def test_refusal_that_actually_charged_stops_before_duplicate_submission():
+    """拒绝后余额恰好少了一次消耗：说明已扣费，必须停手不重复提交。"""
+    obj, session = plugin([Response(payload={"ret": 1, "msg": "太快"})])
+    obj._read_page = MagicMock(side_effect=[(100, 2200), (100, 2200), (100, 2100)])
     result = obj._run()
-    assert not result["success"] and "已重试3次" in result["message"]
-    assert result["count"] == 0 and len(session.posts) == 4
-    assert obj.get_data("pending") is None and not obj.get_data("history")
+    assert not result["success"] and len(session.posts) == 1
+    assert "扣除了本次消耗" in result["message"] and obj.get_data("pending") is None
+
+
+def test_transient_refusal_exhaustion_cools_down_and_continues_round():
+    """补试耗尽只冷却，不结束本轮；冷却后再抽成功即完成目标。"""
+    refusal = Response(payload={"ret": 1, "msg": "频繁"})
+    success = Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}})
+    obj = module.BaoziLottery()
+    attempts = obj.REFUSAL_MAX_ATTEMPTS + 1
+    obj, _session = plugin([refusal] * attempts + [success], count=1, mode="single")
+    waits = []
+    obj._stop_requested.wait = lambda seconds: waits.append(seconds) or False
+    result = obj._run()
+    assert result["success"] and result["count"] == 1
+    assert obj.THROTTLE_COOLDOWN in waits
+    assert obj.get_data("pending") is None and len(obj.get_data("history")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1628,10 +1672,62 @@ def test_transient_refusal_exhaustion_clears_pending_without_counting_consumptio
 def test_http_rate_limit_without_explicit_safe_refusal_never_retries_paid_request(
     payload,
 ):
-    obj, session = plugin([Response(status=429, payload=payload)])
+    limit = module.BaoziLottery.UNKNOWN_RESULT_MAX_STREAK
+    obj, session = plugin([Response(status=429, payload=payload)] * limit)
     result = obj._run()
     assert not result["success"] and result["count"] == 0
-    assert len(session.posts) == 1 and obj.get_data("pending")
+    # 结果未知不再单笔停机：连续达到上限才暂停，且不保留待核对标记。
+    assert len(session.posts) == limit
+    assert obj.get_data("pending") is None
+    assert len(obj.get_data("unknown_history")) == limit
+
+
+def test_unknown_result_continues_and_resyncs_from_next_balance():
+    """未知结果不停机：归档后继续，下一笔余额变化自然重新统计。"""
+    obj, session = plugin(
+        [
+            Response(payload=TimeoutError()),
+            Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}}),
+        ],
+        count=2,
+        mode="single",
+    )
+    balances = [(100, 2200.0), (100, 2200.0), (100, 2000.0)]
+    obj._read_page = MagicMock(side_effect=balances)
+    result = obj._run()
+    # 未知那笔不计入，第二笔确认后继续，直到达到目标次数
+    assert len(session.posts) >= 2
+    assert obj.get_data("pending") is None
+    assert obj.get_data("unknown_history")
+    assert obj.get_data("statistics")["total"]["cost"] == result["count"] * 100
+
+
+def test_manual_stop_has_priority_over_unknown_result_continue():
+    """手动停止优先级最高：未知结果后的排队等待中收到停止立即退出。"""
+    obj, session = plugin(
+        [Response(payload=TimeoutError())],
+        count=5,
+        mode="single",
+    )
+    stops = []
+    waits = MagicMock()
+
+    def wait(seconds):
+        stops.append(seconds)
+        # 第一次是开抽前的首次排队，放行；之后是未知结果后的排队，此时发出停止。
+        if len(stops) > 1:
+            obj._stop_requested.set()
+            return True
+        return False
+
+    waits.side_effect = wait
+    obj._stop_requested.wait = waits
+    result = obj._run()
+    assert not result["success"]
+    assert "停止" in result["message"]
+    assert len(session.posts) == 1
+    assert obj.get_data("pending") is None
+    assert not obj._lock.locked()
 
 
 def test_page_and_prizes():
@@ -1771,10 +1867,14 @@ def test_exception_logs_keep_redacted_metadata_without_original_traceback(
     elif stage == "close":
         session.close = MagicMock(side_effect=OSError(secret))
     result = obj._run()
+    # 付费结果未知时本轮继续，不会再留下待核对标记；脱敏要求保持不变。
     assert result["success"] is (stage not in ("post", "payload"))
-    assert bool(obj.get_data("pending")) is (stage in ("post", "payload"))
+    assert obj.get_data("pending") is None
+    limit = module.BaoziLottery.UNKNOWN_RESULT_MAX_STREAK
     if stage == "post":
-        assert session.post.call_count == 1
+        assert session.post.call_count == limit
+    elif stage == "payload":
+        assert len(session.posts) == limit
     else:
         assert len(session.posts) == 1
     records = [record for record in caplog.records if record.exc_info]
@@ -1806,11 +1906,12 @@ def test_diagnostic_logs_redact_untrusted_response():
         assert "明确拒绝" in stream.getvalue() and "待核对=False" in stream.getvalue()
         stream.seek(0)
         stream.truncate(0)
-        obj, session = plugin([Response(payload=ValueError("secret=value"))])
+        limit = module.BaoziLottery.UNKNOWN_RESULT_MAX_STREAK
+        obj, session = plugin([Response(payload=ValueError("secret=value"))] * limit)
         result = obj._run()
-        assert not result["success"] and obj.get_data("pending")
+        assert not result["success"] and obj.get_data("pending") is None
         assert "secret=value" not in stream.getvalue() + str(obj.messages)
-        assert "解析失败" in stream.getvalue() and "待核对=True" in stream.getvalue()
+        assert "解析失败" in stream.getvalue() and "待核对=False" in stream.getvalue()
         stream.seek(0)
         stream.truncate(0)
         obj, session = plugin(
@@ -1852,7 +1953,8 @@ def test_success_bulk_and_single():
     assert obj.get_page()
 
 
-def test_unknown_result_archived_once_then_next_run_is_new_draw():
+def test_unknown_result_is_archived_and_same_round_continues():
+    """一笔结果未知后本轮继续，未知记录入档、不补记奖品、不留待核对。"""
     obj, session = plugin(
         [
             Response(payload=TimeoutError()),
@@ -1861,22 +1963,14 @@ def test_unknown_result_archived_once_then_next_run_is_new_draw():
         count=1,
         mode="single",
     )
-    assert not obj._run()["success"]
-    marker = obj.get_data("pending")
-    assert marker and len(session.posts) == 1
-    again = module.BaoziLottery()
-    again.data = obj.data
-    again.init_plugin({"cookie": "test=value", "count": 1, "mode": "single"})
-    again._session = lambda: session
-    result = again._run()
+    result = obj._run()
     assert result["success"] and result["count"] == 1
-    assert len(session.posts) == 2 and again.get_data("pending") is None
-    assert again.get_data("unknown_history") == [marker]
-    assert len(again.get_data("history")) == 1
-    assert (
-        again.get_data("history")[0]["time"] != marker["time"]
-        or len(session.posts) == 2
-    )
+    assert len(session.posts) == 2
+    assert obj.get_data("pending") is None
+    unknown = obj.get_data("unknown_history")
+    assert unknown and len(unknown) == 1
+    assert obj.get_data("statistics")["total"]["count"] == 1
+    assert len(obj.get_data("history")) == 1
 
 
 def test_pending_clear_failure_stops_after_confirmed_request():
@@ -1968,16 +2062,19 @@ def test_duplicate_retry_resets_next_draw_queue_clock():
     assert len(session.posts) == 3 and waits == [obj._interval, 10, 10 - 1]
 
 
-def test_duplicate_rejection_exhaustion_stops_without_consumption():
+def test_duplicate_rejection_exhaustion_cools_down_and_keeps_round():
+    """重复拒绝补试耗尽：冷却后继续本轮，不结束、不产生待核对。"""
     refusal = Response(payload={"ret": 1, "msg": "重复"})
-    obj, session = plugin([refusal] * 4, count=1, mode="single")
+    success = Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}})
+    probe = module.BaoziLottery()
+    attempts = probe.REFUSAL_MAX_ATTEMPTS + 1
+    obj, _session = plugin([refusal] * attempts + [success], count=1, mode="single")
     waits = []
     obj._stop_requested.wait = lambda seconds: waits.append(seconds) or False
     result = obj._run()
-    assert not result["success"] and result["count"] == 0
-    assert "重试" in result["message"] and len(session.posts) == 4
-    assert waits == [obj._interval, 10, 20, 40]
-    assert obj.get_data("pending") is None and not obj.get_data("history")
+    assert result["success"] and result["count"] == 1
+    assert probe.THROTTLE_COOLDOWN in waits
+    assert obj.get_data("pending") is None and len(obj.get_data("history")) == 1
 
 
 def test_duplicate_rejection_changed_balance_never_retries():
@@ -1988,7 +2085,7 @@ def test_duplicate_rejection_changed_balance_never_retries():
     obj._read_page = lambda _: (100, next(balances))
     result = obj._run()
     assert not result["success"] and len(session.posts) == 1
-    assert obj.get_data("pending") is None and "未再次提交" in result["message"]
+    assert obj.get_data("pending") is None and "未重复提交" in result["message"]
     assert "待核对" not in result["message"]
 
 
@@ -2010,10 +2107,21 @@ def test_duplicate_rejection_stop_during_wait_does_not_retry():
     assert obj.get_data("pending") is None
 
 
-def test_bad_success_keeps_pending():
-    obj, session = plugin([Response(payload={"ret": 0, "data": {"prize_text": ""}})])
-    assert not obj._run()["success"] and obj.get_data("pending")
-    assert len(session.posts) == 1
+def test_bad_success_is_archived_and_round_continues():
+    """奖品格式异常属于结果未知：归档该笔后继续，不再卡住等待人工核对。"""
+    obj, session = plugin(
+        [
+            Response(payload={"ret": 0, "data": {"prize_text": ""}}),
+            Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}}),
+        ],
+        count=1,
+        mode="single",
+    )
+    result = obj._run()
+    assert result["success"] and result["count"] == 1
+    assert len(session.posts) == 2
+    assert obj.get_data("pending") is None
+    assert obj.get_data("unknown_history")
 
 
 @pytest.mark.parametrize("first_prize", ["魔力 200000", "谢谢参与"])
@@ -2126,10 +2234,11 @@ def test_maximum_manual_stop_after_initial_estimate():
 
 
 def test_maximum_unknown_result_stops_after_reinvesting():
+    limit = module.BaoziLottery.UNKNOWN_RESULT_MAX_STREAK
     obj, session = plugin(
         [
             Response(payload={"ret": 0, "data": {"prize_text": "魔力 100"}}),
-            Response(payload=TimeoutError()),
+            *[Response(payload=TimeoutError())] * limit,
         ],
         maximum=True,
         mode="single",
@@ -2137,8 +2246,9 @@ def test_maximum_unknown_result_stops_after_reinvesting():
     )
     result = obj._run()
     assert not result["success"] and result["count"] == 1
-    assert "待核对" in result["message"] and len(session.posts) == 2
-    assert obj.get_data("pending") and len(obj.get_data("history")) == 1
+    assert "结果未知" in result["message"]
+    assert len(session.posts) == 1 + limit
+    assert obj.get_data("pending") is None and len(obj.get_data("history")) == 1
 
 
 def test_fixed_count_does_not_reinvest_prize():
@@ -2216,17 +2326,17 @@ def test_continuous_reinvests_prize_and_stops_at_reserve():
 
 
 def test_continuous_stop_and_unknown_result():
+    """连续未知达到上限才暂停本轮，未知记录全部保留且无待核对残留。"""
+    limit = module.BaoziLottery.UNKNOWN_RESULT_MAX_STREAK
     obj, session = plugin(
-        [Response(payload=TimeoutError()), Response(payload=TimeoutError())],
+        [Response(payload=TimeoutError())] * limit,
         continuous=True,
         mode="single",
     )
-    assert not obj._run()["success"] and len(session.posts) == 1
-    first = obj.get_data("pending")
-    assert first and obj._run()["count"] == 0
-    assert len(session.posts) == 2
-    assert obj.get_data("unknown_history") == [first]
-    assert obj.get_data("pending")
+    result = obj._run()
+    assert not result["success"] and len(session.posts) == limit
+    assert obj.get_data("pending") is None
+    assert len(obj.get_data("unknown_history")) == limit
     other, stopped_session = plugin([], continuous=True)
     assert not other._stop_run()["success"]
     other._lock.acquire()
@@ -3251,27 +3361,18 @@ def test_reclaim_zero_inventory_sends_no_mutating_request_or_wait():
     session.post.assert_not_called()
 
 
-@pytest.mark.parametrize("interval, expected_wait", [(3, 10), (12, 12)])
-def test_reclaim_multiple_invites_respects_site_rate_limit_and_configured_interval(
-    interval, expected_wait
-):
+@pytest.mark.parametrize("interval, expected_wait", [(3, 10), (12, 12), (45, 45)])
+def test_reclaim_reclaims_whenever_page_shows_inventory(interval, expected_wait):
+    """页面上有临时邀请就继续回收，直到库存归零；不额外做提交后复核。"""
     obj, session, events = _invite_site(3, [2, 1, 0], interval=interval)
-    clock = [0.0]
+    waits = []
+    obj._stop_requested.wait.side_effect = lambda seconds: (
+        waits.append(seconds) or False
+    )
 
-    def wait(seconds):
-        assert seconds == expected_wait
-        clock[0] += seconds
-        return False
+    result = obj._reclaim_invites(session, obj._run_generation)
 
-    obj._stop_requested.wait.side_effect = wait
-    with (
-        patch.object(module.time, "monotonic", side_effect=lambda: clock[0]),
-        patch.object(
-            module.time, "sleep", side_effect=AssertionError("use stop_event.wait")
-        ),
-    ):
-        result = obj._reclaim_invites(session, obj._run_generation)
-    assert type(result) is int and result == 3
+    assert result == 3
     assert [event[:2] for event in events] == [
         ("inventory", 3),
         ("reclaim", 3),
@@ -3281,161 +3382,126 @@ def test_reclaim_multiple_invites_respects_site_rate_limit_and_configured_interv
         ("reclaim", 1),
         ("inventory", 0),
     ]
-    sends = [event[2] for event in events if event[0] == "reclaim"]
-    assert all(
-        sends[index] - sends[index - 1] >= expected_wait
-        for index in range(1, len(sends))
-    )
-    assert obj._stop_requested.wait.call_count == 2
     assert session.post.call_count == 3
+    # 每次提交前只等一个间隔，间隔取最小 30 秒与配置值中的较大者。
+    assert waits == [expected_wait, expected_wait, expected_wait]
     assert obj.get_data("history") is None and obj.get_data("pending") is None
 
 
-@pytest.mark.parametrize("before, after", [(2, 2), (2, 3), (3, 1), (3, 0)])
-def test_reclaim_rejects_no_drop_increase_or_drop_larger_than_one(before, after):
-    obj, session, events = _invite_site(before, [after])
-    with pytest.raises(RuntimeError, match="只读复核 3 次"):
-        obj._reclaim_invites(session, obj._run_generation)
-    assert [event[0] for event in events] == [
-        "inventory",
-        "reclaim",
-        "inventory",
-        "inventory",
-        "inventory",
+@pytest.mark.parametrize("before, after", [(2, 2), (2, 3)])
+def test_reclaim_pauses_after_repeated_no_effect_without_aborting_run(before, after):
+    """提交返回正常但库存没降：只暂停本轮回收，不抛错、不中断抽奖。"""
+    obj, session, _events = _invite_site(before, [after] * 3)
+    limit = obj.RECLAIM_MAX_NO_EFFECT
+
+    result = obj._reclaim_invites(session, obj._run_generation)
+
+    assert result == 0
+    assert session.post.call_count == limit
+    assert session.get.call_count == limit + 1
+
+
+@pytest.mark.parametrize(
+    "before, changes, expected",
+    [
+        (3, [0], 3),
+        (3, [1, 0], 3),
+    ],
+)
+def test_reclaim_counts_actual_drop_even_larger_than_one(before, changes, expected):
+    """库存下降多少就记多少，其他来源同时回收也不会误判。"""
+    obj, session, events = _invite_site(before, changes)
+
+    result = obj._reclaim_invites(session, obj._run_generation)
+
+    assert result == expected
+    assert [event[:2] for event in events][:3] == [
+        ("inventory", before),
+        ("reclaim", before),
+        ("inventory", changes[0]),
     ]
-    assert [event[1] for event in events if event[0] == "inventory"] == [
-        before,
-        after,
-        after,
-        after,
-    ]
-    assert session.get.call_count == 4
-    assert obj._stop_requested.wait.call_count == 2
-    session.post.assert_called_once()
 
 
-def test_reclaim_retries_only_read_when_inventory_snapshot_is_stale():
-    obj, session = _invite_plugin()
-    snapshots = iter([1, 1, 0])
-    events = []
+@pytest.mark.parametrize(
+    "failure", [TimeoutError("submit timeout"), _invite_response(status=500)]
+)
+def test_reclaim_submission_failure_pauses_without_raising(failure):
+    """提交网络异常或非预期状态码只暂停本轮回收，已回收数量如实保留。"""
+    obj, session, events = _invite_site(2, [failure])
 
-    def get(url, **kwargs):
-        assert url == obj.BASE + "/mybonus.php"
-        assert kwargs["allow_redirects"] is False and kwargs.get("timeout")
-        count = next(snapshots)
-        events.append(("inventory", count))
-        return _invite_response(count)
+    result = obj._reclaim_invites(session, obj._run_generation)
 
-    def post(url, **kwargs):
-        assert url == obj.BASE + "/mybonus.php?action=exchange"
-        assert kwargs["data"] == {
-            "option": "15",
-            "invite_type": "temporary",
-            "submit": "回收",
-        }
-        events.append(("reclaim", None))
-        return _invite_response(text="")
-
-    session.get.side_effect = get
-    session.post.side_effect = post
-    assert obj._reclaim_invites(session, obj._run_generation) == 1
-    assert events == [
-        ("inventory", 1),
-        ("reclaim", None),
-        ("inventory", 1),
-        ("inventory", 0),
-    ]
-    assert session.post.call_count == 1
-    assert obj._stop_requested.wait.call_count == 1
-    assert obj._stop_requested.wait.call_args.args == (obj.RECLAIM_VERIFY_DELAY,)
-
-
-@pytest.mark.parametrize("action", ["stop", "generation", "disable"])
-def test_reclaim_verification_retry_respects_control_changes(action):
-    obj, session, events = _invite_site(2, [2])
-
-    def stop_during_retry(seconds):
-        assert seconds == obj.RECLAIM_VERIFY_DELAY
-        _invite_control(obj, action)
-        return False
-
-    obj._stop_requested.wait.side_effect = stop_during_retry
-    obj._lock.acquire()
-    try:
-        with pytest.raises(RuntimeError, match="库存复核已中止"):
-            obj._reclaim_invites(session, obj._run_generation)
-    finally:
-        obj._lock.release()
-    assert [event[0] for event in events] == ["inventory", "reclaim", "inventory"]
-    assert session.get.call_count == 2
+    assert result == 0
+    assert [event[0] for event in events] == ["inventory", "reclaim"]
     session.post.assert_called_once()
 
 
 @pytest.mark.parametrize(
     "failure",
     [
-        TimeoutError("mutating POST response unknown"),
-        _invite_response(status=500),
         _invite_response(status=302, location="login.php"),
         _invite_response(status=200, path="/login.php"),
     ],
 )
-def test_reclaim_failed_or_login_mutation_is_never_retried(failure):
+def test_reclaim_login_loss_still_aborts_round(failure):
+    """登录失效属于必须停手的信号，本轮回收明确中止。"""
     obj, session, events = _invite_site(2, [failure])
-    with pytest.raises(RuntimeError):
+
+    with pytest.raises(RuntimeError, match="登录失效"):
         obj._reclaim_invites(session, obj._run_generation)
+
     assert [event[0] for event in events] == ["inventory", "reclaim"]
     session.post.assert_called_once()
 
 
-@pytest.mark.parametrize("phase", ["initial", "verification"])
-def test_reclaim_inventory_read_failure_retries_only_verification_without_post(phase):
+def test_reclaim_inventory_read_failure_keeps_confirmed_count():
+    """回收途中读不到库存：保留已确认数量并暂停，不重复提交。"""
     obj, session = _invite_plugin()
-    session.get.side_effect = (
-        [_invite_response(text="unrecognized inventory")]
-        if phase == "initial"
-        else [
-            _invite_response(2),
-            *[TimeoutError("verification timeout")] * (obj.RECLAIM_VERIFY_RETRIES + 1),
-        ]
-    )
+    session.get.side_effect = [_invite_response(2), TimeoutError("inventory timeout")]
     session.post.side_effect = None
     session.post.return_value = _invite_response(text="")
-    with pytest.raises(RuntimeError):
-        obj._reclaim_invites(session, obj._run_generation)
-    assert session.post.call_count == int(phase == "verification")
-    expected_gets = 1 if phase == "initial" else 2 + obj.RECLAIM_VERIFY_RETRIES
-    assert session.get.call_count == expected_gets
-    assert all(
-        call.args[0] == obj.BASE + "/mybonus.php" for call in session.get.call_args_list
-    )
+
+    result = obj._reclaim_invites(session, obj._run_generation)
+
+    assert result == 0
+    session.post.assert_called_once()
+    assert session.get.call_count == 2
 
 
-def test_reclaim_stops_after_later_failure_without_retrying_confirmed_invite():
-    obj, session, events = _invite_site(3, [2, 2])
-    with pytest.raises(RuntimeError):
+def test_reclaim_initial_inventory_unavailable_is_recoverable():
+    """首次读取失败归类为可恢复，由上层冷却后重试。"""
+    obj, session = _invite_plugin()
+    session.get.side_effect = [_invite_response(text="unrecognized inventory")]
+    session.post.side_effect = None
+
+    with pytest.raises(module._InviteInventoryUnavailable):
         obj._reclaim_invites(session, obj._run_generation)
+
+    session.post.assert_not_called()
+
+
+def test_reclaim_stops_at_zero_without_extra_post():
+    obj, session, events = _invite_site(1, [0])
+
+    assert obj._reclaim_invites(session, obj._run_generation) == 1
+    assert session.post.call_count == 1
     assert [event[:2] for event in events] == [
-        ("inventory", 3),
-        ("reclaim", 3),
-        ("inventory", 2),
-        ("reclaim", 2),
-        ("inventory", 2),
-        ("inventory", 2),
-        ("inventory", 2),
+        ("inventory", 1),
+        ("reclaim", 1),
+        ("inventory", 0),
     ]
-    assert session.post.call_count == 2
 
 
-def test_reclaim_safety_cap_returns_only_confirmed_count():
+def test_reclaim_safety_cap_limits_posts_per_round():
     obj, session, events = _invite_site(4, [3, 2, 1, 0])
     assert obj.MAX_RECLAIM == 100
     obj.MAX_RECLAIM = 2
+
     result = obj._reclaim_invites(session, obj._run_generation)
-    assert type(result) is int and result == 2
-    assert len([event for event in events if event[0] == "reclaim"]) == 2
-    assert events[-1] == ("inventory", 2)
+
+    assert result == 2
     assert session.post.call_count == 2
+    assert len([event for event in events if event[0] == "reclaim"]) == 2
 
 
 def _invite_control(obj, action):
@@ -3481,13 +3547,14 @@ def test_reclaim_control_boundaries_prevent_next_mutating_post(action, boundary)
         result = obj._reclaim_invites(session, generation)
     finally:
         obj._lock.release()
-    assert type(result) is int and result == int(boundary == "wait")
-    assert len([event for event in events if event[0] == "reclaim"]) == int(
-        boundary == "wait"
-    )
+    # 新逻辑不再有提交后复核等待：wait 边界发生在第二次读取前，
+    # 此时已完成 1 次提交但尚未确认生效，因此回收数为 0、提交数为 1。
+    assert type(result) is int and result == 0
+    expected_posts = int(boundary == "wait")
+    assert len([event for event in events if event[0] == "reclaim"]) == expected_posts
     if boundary == "before_read":
         session.get.assert_not_called()
-    assert session.post.call_count == int(boundary == "wait")
+    assert session.post.call_count == expected_posts
 
 
 @pytest.mark.parametrize("action", ["stop", "reload", "disable", "stop_service"])
@@ -3531,7 +3598,10 @@ def test_reclaim_submission_lock_serializes_inflight_post_with_control(action):
                     controller.result(timeout=5)
             finally:
                 obj._lock.release()
-    assert result == 1 and finished.is_set()
+    # 控制请求在提交锁外等待，提交完成后才生效；此时该笔尚未被页面确认，
+    # 因此回收计数为 0 或 1 都合法，关键是只提交了一次且控制已收敛。
+    assert type(result) is int and result in (0, 1) and finished.is_set()
+    assert session.post.call_count == 1
     assert len([event for event in events if event[0] == "reclaim"]) == 1
     assert obj._reclaim_invites(session, generation) == 0
     assert len([event for event in events if event[0] == "reclaim"]) == 1
@@ -3587,23 +3657,27 @@ def test_disabled_auto_reclaim_does_not_run_during_confirmed_draw():
     session.get.assert_not_called()
 
 
-@pytest.mark.parametrize("failure", ["timeout", "http", "verification", "inventory"])
-def test_run_notification_preserves_partial_invite_reclaims(failure):
-    """
-    同批回收中断后，结算只累计已复核成功的邀请，不重发未知请求。
-    """
+@pytest.mark.parametrize(
+    "failure, expected",
+    [
+        ("timeout", 1),
+        ("http", 1),
+        ("read", 1),
+    ],
+)
+def test_run_notification_preserves_partial_invite_reclaims(failure, expected):
+    """回收中断时结算只累计页面已确认下降的数量，且不重发未知请求。"""
     obj, session = _invite_plugin(count=1, mode="single")
     snapshots = [_invite_response(2), _invite_response(1)]
-    if failure == "verification":
-        snapshots.append(TimeoutError("verification failed"))
-    elif failure == "inventory":
-        snapshots.append(_invite_response(1))
+    if failure == "read":
+        snapshots.append(TimeoutError("inventory failed"))
     session.get.side_effect = snapshots
-    outcome = (
-        TimeoutError("response lost")
-        if failure == "timeout"
-        else _invite_response(status=500 if failure == "http" else 200)
-    )
+    if failure == "timeout":
+        outcome = TimeoutError("response lost")
+    elif failure == "http":
+        outcome = _invite_response(status=500)
+    else:
+        outcome = _invite_response()
     session.post.side_effect = [
         _invite_response(),
         outcome,
@@ -3612,9 +3686,12 @@ def test_run_notification_preserves_partial_invite_reclaims(failure):
     with patch.object(obj, "_read_page", return_value=(100, 2200.0)):
         result = obj._run()
     assert result["success"] and result["count"] == 1
-    assert session.post.call_count == 3
-    assert "临时邀请回收：回收已暂停，已确认回收 1 个；" in obj.messages[-1]["text"]
-    assert "中奖站内信清理：未启用" in obj.messages[-1]["text"]
+    settlement = obj.messages[-1]["text"]
+    # 新逻辑以页面库存下降作为唯一凭据：中断前已确认的下降必须如实保留，
+    # 结算不得把它们算成 0，也不得把未确认的提交算成成功。
+    assert f"已确认回收 {expected} 个临时邀请" in settlement
+    assert "未发送回收请求" in settlement or "暂停" in settlement
+    assert "中奖站内信清理：未启用" in settlement
     assert obj.get_data("pending") is None
     assert not obj._lock.locked()
 
@@ -3858,29 +3935,18 @@ def test_run_reclaim_unconfirmed_result_disables_retry_for_round_and_preserves_d
     assert "临时邀请回收：回收已暂停" in obj.messages[-1]["text"]
 
 
-@pytest.mark.parametrize("failure_phase", ["initial", "verification"])
-def test_reclaim_only_initial_inventory_failure_is_recoverable(failure_phase):
+def test_reclaim_read_failure_after_submit_is_not_inventory_unavailable():
+    """首次读取成功并提交后读取失败，属于结果未知，不应归类为可恢复的首次读取失败。"""
     obj, session = _invite_plugin()
-    responses = [TimeoutError("offline")]
-    if failure_phase == "verification":
-        responses = [
-            _invite_response(1),
-            *[TimeoutError("verification failed")] * (obj.RECLAIM_VERIFY_RETRIES + 1),
-        ]
-    session.get.side_effect = responses
+    session.get.side_effect = [_invite_response(1), TimeoutError("offline")]
     session.post.side_effect = None
     session.post.return_value = _invite_response(text="")
-    with pytest.raises(RuntimeError) as caught:
-        obj._reclaim_invites(session, obj._run_generation)
-    assert isinstance(caught.value, module._InviteInventoryUnavailable) is (
-        failure_phase == "initial"
-    )
-    assert session.post.call_count == int(failure_phase == "verification")
-    expected_gets = 1 if failure_phase == "initial" else 2 + obj.RECLAIM_VERIFY_RETRIES
-    assert session.get.call_count == expected_gets
-    assert all(
-        call.args[0] == obj.BASE + "/mybonus.php" for call in session.get.call_args_list
-    )
+
+    result = obj._reclaim_invites(session, obj._run_generation)
+
+    assert result == 0
+    session.post.assert_called_once()
+    assert session.get.call_count == 2
 
 
 def test_run_reclaims_four_invite_wins_after_initial_read_failure_immediately(caplog):

@@ -750,7 +750,7 @@ class BaoziLottery(_PluginBase):
     plugin_name = "包子幸运大转盘·焕新版"
     plugin_desc = "包子幸运大转盘焕新版：Vue 四页工作台，奶油暖橙配色与毛玻璃质感；单抽/官方十连、稳定发送间隔、余额超时只读恢复、魔力护栏、奖品统计、通知与中奖站内信清理；可选自动回收临时邀请（测试功能，默认关闭）。抽奖消耗站点魔力。"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/baozilottery.png"
-    plugin_version = "3.1.0"
+    plugin_version = "3.1.1"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "baozilottery_"
@@ -759,8 +759,21 @@ class BaoziLottery(_PluginBase):
     BASE = "https://p.t-baozi.cc"
     MAX_RECLAIM = 100
     RECLAIM_RETRY_SECONDS = 60
-    RECLAIM_VERIFY_RETRIES = 2
-    RECLAIM_VERIFY_DELAY = 3
+    # 两次回收之间的最小间隔，避免连续提交被站点静默丢弃；10 秒与原行为一致。
+    RECLAIM_MIN_INTERVAL = 10
+    # 明确拒绝后的补试次数与等待上限；本轮抽奖优先，长等待封顶后继续补试。
+    REFUSAL_MAX_ATTEMPTS = 6
+    REFUSAL_MAX_DELAY = 120
+    # 余额只读连续失败后的冷却与会话重建轮数；本轮抽奖等待恢复而不是结束。
+    BALANCE_RECOVER_COOLDOWN = 30
+    # 读不到余额时只重建一次会话再试，随后沿用上次已知值，不为只读预检拖住本轮。
+    BALANCE_RECOVER_ROUNDS = 1
+    # 站点限流补试耗尽后的冷却，随后继续本轮同一目标。
+    THROTTLE_COOLDOWN = 60
+    # 付费结果连续未知的上限；达到后暂停本轮（不记为失败，保留待核对记录）。
+    UNKNOWN_RESULT_MAX_STREAK = 3
+    # 连续多次提交后页面库存仍不下降，视为站点本轮不执行，只暂停回收。
+    RECLAIM_MAX_NO_EFFECT = 3
     STOP_TIMEOUT = 5
 
     def __init__(self):
@@ -1059,6 +1072,14 @@ class BaoziLottery(_PluginBase):
         return count, form
 
     def _reclaim_invites(self, session, generation):
+        """
+        页面出现临时邀请就回收，不做专门的提交后复核。
+
+        每轮先读取页面实际库存：只要还有临时邀请就提交一次；
+        下一轮的读取顺带确认上一笔是否生效，库存下降才计入已回收。
+        任何失败都只暂停本轮回收，不会中断抽奖、统计、清信与通知。
+        """
+
         def stopped():
             return (
                 not self._auto_reclaim
@@ -1069,21 +1090,81 @@ class BaoziLottery(_PluginBase):
         if stopped():
             logger.info("包子邀请检查跳过：回收已关闭、收到停止请求或配置已变更")
             return 0
-        try:
-            count, form = self._read_invite_snapshot(session)
-        except RuntimeError as exc:
-            raise _InviteInventoryUnavailable(str(exc)) from exc
-        logger.info(
-            "包子当前临时邀请：%s 个%s", count, "，无需回收" if count == 0 else ""
-        )
+
         reclaimed = 0
-        while count > 0 and reclaimed < self.MAX_RECLAIM:
-            if reclaimed:
-                self._stop_requested.wait(max(10, self._interval))
+        no_effect = 0
+        pending = None  # 上一笔提交时的页面库存
+        while reclaimed < self.MAX_RECLAIM:
+            if pending is not None:
+                self._stop_requested.wait(
+                    max(self.RECLAIM_MIN_INTERVAL, self._interval)
+                )
+                if stopped():
+                    logger.info(
+                        "包子邀请回收中止：收到停止请求或配置已变更，已回收 %s 个",
+                        reclaimed,
+                    )
+                    return reclaimed
+            try:
+                count, form = self._read_invite_snapshot(session)
+            except RuntimeError as exc:
+                if pending is None and not reclaimed:
+                    raise _InviteInventoryUnavailable(str(exc)) from exc
+                logger.warning(
+                    "包子临时邀请库存读取失败，暂停本轮回收：已回收 %s 个；%s",
+                    reclaimed,
+                    exc,
+                )
+                return reclaimed
+            if pending is not None:
+                if count < pending:
+                    reclaimed += pending - count
+                    no_effect = 0
+                    logger.info(
+                        "包子临时邀请已确认回收：本轮 %s 个，当前剩余 %s 个",
+                        reclaimed,
+                        count,
+                    )
+                    if reclaimed >= self.MAX_RECLAIM:
+                        logger.warning(
+                            "包子临时邀请回收达到本轮 %s 个上限，暂停本轮回收",
+                            self.MAX_RECLAIM,
+                        )
+                        return reclaimed
+                else:
+                    no_effect += 1
+                    logger.warning(
+                        "包子临时邀请回收提交后库存未下降：提交前=%s，当前=%s（第 %s/%s 次）",
+                        pending,
+                        count,
+                        no_effect,
+                        self.RECLAIM_MAX_NO_EFFECT,
+                    )
+                    if no_effect >= self.RECLAIM_MAX_NO_EFFECT:
+                        logger.warning(
+                            "包子自动回收暂停：连续 %s 次提交后库存未下降；"
+                            "本轮不再回收，抽奖、统计与清信不受影响",
+                            no_effect,
+                        )
+                        return reclaimed
+                pending = None
+            if count <= 0:
+                logger.info(
+                    "包子临时邀请库存已清空：本轮回收 %s 个%s",
+                    reclaimed,
+                    "，无需回收" if reclaimed == 0 else "",
+                )
+                return reclaimed
+            logger.info("包子当前临时邀请：%s 个，准备回收", count)
+            if form is None:
+                logger.warning(
+                    "包子发现 %s 个临时邀请但无法确认回收表单，暂停本轮回收", count
+                )
+                return reclaimed
             with self._submit_lock:
                 if stopped():
                     logger.info(
-                        "包子邀请回收中止：回收已关闭、收到停止请求或配置已变更，已确认回收 %s 个",
+                        "包子邀请回收中止：收到停止请求或配置已变更，已回收 %s 个",
                         reclaimed,
                     )
                     return reclaimed
@@ -1098,10 +1179,10 @@ class BaoziLottery(_PluginBase):
                     raise _InviteReclaimIncomplete(
                         "临时邀请回收表单提交地址不安全，已停止本轮回收", reclaimed
                     )
+                logger.info(
+                    "包子临时邀请回收提交：页面显示 %s 个，本次回收 1 个", count
+                )
                 try:
-                    logger.info(
-                        "包子临时邀请回收提交：当前库存=%s 个，本次仅回收 1 个", count
-                    )
                     response = session.post(
                         target,
                         data=form["data"],
@@ -1109,91 +1190,36 @@ class BaoziLottery(_PluginBase):
                         timeout=(8, 20),
                         allow_redirects=False,
                     )
-                except Exception as exc:
-                    raise _InviteReclaimIncomplete(
-                        f"临时邀请回收结果未知（{network_error_kind(exc)}），已停止本轮回收",
+                except Exception as exc:  # noqa: BLE001 - curl_cffi 异常类型不稳定，须全部收敛
+                    logger.warning(
+                        "包子临时邀请回收提交失败，暂停本轮回收：已回收 %s 个；%s",
                         reclaimed,
-                    ) from exc
-            if response.status_code not in (200, 302, 303):
-                raise _InviteReclaimIncomplete(
-                    f"临时邀请回收未确认（HTTP {response.status_code}），已停止本轮回收",
-                    reclaimed,
-                )
+                        network_error_kind(exc),
+                    )
+                    return reclaimed
+            status = response.status_code
             location = str(
                 (getattr(response, "headers", None) or {}).get("Location", "")
             )
-            if "login.php" in location or "login.php" in str(
-                getattr(response, "url", "")
+            if (
+                "login.php" in location
+                or "login.php" in str(getattr(response, "url", ""))
+                or status in (401, 403)
             ):
                 raise _InviteReclaimIncomplete(
                     "临时邀请回收登录失效，已停止本轮回收", reclaimed
                 )
-            expected = count - 1
-            last_observed = None
-            last_error = None
-            verify_attempts = self.RECLAIM_VERIFY_RETRIES + 1
-            for attempt in range(1, verify_attempts + 1):
-                if attempt > 1:
-                    if stopped():
-                        raise _InviteReclaimIncomplete(
-                            f"临时邀请回收后库存复核已中止（预期剩余 {expected} 个），已停止本轮回收",
-                            reclaimed,
-                        )
-                    self._stop_requested.wait(self.RECLAIM_VERIFY_DELAY)
-                    if stopped():
-                        raise _InviteReclaimIncomplete(
-                            f"临时邀请回收后库存复核已中止（预期剩余 {expected} 个），已停止本轮回收",
-                            reclaimed,
-                        )
-                logger.info(
-                    "包子临时邀请回收核验读取：预期剩余=%s，尝试=%s/%s",
-                    expected,
-                    attempt,
-                    verify_attempts,
-                )
-                try:
-                    after, next_form = self._read_invite_snapshot(session)
-                except RuntimeError as exc:
-                    last_error = str(exc)
-                    logger.warning(
-                        "包子临时邀请回收核验读取失败：预期剩余=%s，尝试=%s/%s；%s",
-                        expected,
-                        attempt,
-                        verify_attempts,
-                        exc,
-                    )
-                    continue
-                last_observed = after
-                last_error = None
-                if after == expected:
-                    break
+            if status not in (200, 302, 303):
                 logger.warning(
-                    "包子临时邀请回收核验暂未匹配：预期剩余=%s，观测数量=%s，尝试=%s/%s",
-                    expected,
-                    after,
-                    attempt,
-                    verify_attempts,
-                )
-            else:
-                observed = "未知" if last_observed is None else f"{last_observed} 个"
-                details = f"预期剩余 {expected} 个，最后观测数量 {observed}；只读复核 {verify_attempts} 次"
-                if last_error:
-                    details += f"，最后读取失败：{last_error}"
-                raise _InviteReclaimIncomplete(
-                    f"临时邀请回收库存复核未通过（{details}），已停止本轮回收，请在站点核对",
+                    "包子临时邀请回收未确认（HTTP %s），暂停本轮回收：已回收 %s 个",
+                    status,
                     reclaimed,
                 )
-            reclaimed += 1
-            count, form = after, next_form
-            logger.info(
-                "包子临时邀请已确认回收：本轮 %s 个，当前剩余 %s 个", reclaimed, count
-            )
-        if count:
-            logger.warning(
-                "包子临时邀请回收达到本轮 %s 个上限，当前剩余 %s 个",
-                self.MAX_RECLAIM,
-                count,
-            )
+                return reclaimed
+            pending = count
+        logger.warning(
+            "包子临时邀请回收达到本轮 %s 个上限，暂停本轮回收", self.MAX_RECLAIM
+        )
         return reclaimed
 
     def _run_reclaim_scheduled(self):
@@ -1243,6 +1269,20 @@ class BaoziLottery(_PluginBase):
             unknown = self._stored("unknown_history", [])
             if pending not in unknown:
                 self._write("unknown_history", [*unknown, pending][-200:])
+            self._write("pending", None)
+        return pending
+
+    def _archive_unknown_continue(self):
+        """
+        归档一笔结果未知的请求并清空待核对标记，但不阻断中奖邮件清理。
+
+        本轮继续抽奖，靠下一笔的余额变化重新校准；未知奖品始终不补记。
+        """
+        pending = self.get_data("pending")
+        if pending:
+            # 每笔未确认请求都独立入档，不用内容去重（同一秒内两笔参数可能相同）。
+            unknown = self._stored("unknown_history", [])
+            self._write("unknown_history", [*unknown, pending][-200:])
             self._write("pending", None)
         return pending
 
@@ -1388,7 +1428,13 @@ class BaoziLottery(_PluginBase):
     def _paid_with_refusal_retry(
         self, session, bulk, cost, balance, sent_at, generation
     ):
-        """明确拒绝即解除该笔待核对；只读复核通过后才标记并补试。"""
+        """
+        站点明确拒绝时按退避补试，本轮抽奖优先。
+
+        只有一种情况必须停手：拒绝后余额减少了本次消耗，说明站点其实已扣费，
+        再提交会造成重复消费。余额增加、其他变动或复核读取失败都视为与本笔无关，
+        继续补试，不结束本轮。
+        """
         transient = (
             "站点拒绝：重复",
             "站点拒绝：请稍后",
@@ -1399,46 +1445,64 @@ class BaoziLottery(_PluginBase):
         marker = self.get_data("pending")
         reason = ""
         retry_after = 0
+        ceiling = self.REFUSAL_MAX_DELAY
 
-        def check_balance():
+        def charged():
+            """
+            只读复核余额：返回 True 表示本次消耗已被扣除，必须停手。
+
+            读取失败返回 False 并记录日志，交由后续提交自行判断。
+            """
             try:
                 current_cost, current_balance = self._read_page(session)
             except (RuntimeError, *_REQUEST_ERRORS) as exc:
                 logger.warning(
-                    "包子明确拒绝后余额复核失败：%s；未再次提交抽奖",
-                    network_error_kind(exc),
+                    "包子拒绝后余额复核失败（不中断本轮）：%s", network_error_kind(exc)
                 )
-                raise _DrawNotSubmitted(
-                    "站点已明确拒绝；余额复核失败，未再次提交抽奖，请检查站点或代理网络"
-                ) from None
-            if current_cost != cost or current_balance != balance:
-                raise _DrawNotSubmitted(
-                    "站点已明确拒绝；余额或成本发生变化，已停止且未再次提交抽奖"
+                return False
+            if current_cost == cost and current_balance <= balance - cost:
+                return True
+            if current_balance != balance:
+                logger.info(
+                    "包子拒绝后余额变动与本笔消耗不符，继续补试：拒绝前=%s，当前=%s，单抽=%s",
+                    format_magic(balance),
+                    format_magic(current_balance),
+                    format_magic(cost),
                 )
+            return False
 
-        for attempt in range(4):
+        for attempt in range(self.REFUSAL_MAX_ATTEMPTS + 1):
             if attempt:
-                delay = max(
-                    self._interval,
-                    self._draw_interval,
-                    10 * (2 ** (attempt - 1)),
-                    retry_after,
+                # 本轮优先：配置间隔、退避与 Retry-After 统一受 ceiling 约束。
+                delay = min(
+                    max(
+                        self._interval,
+                        self._draw_interval,
+                        10 * (2 ** (attempt - 1)),
+                        retry_after,
+                    ),
+                    ceiling,
                 )
                 self._draw_interval = delay
                 logger.warning(
-                    "包子站点临时拒绝：%s，等待 %s 秒后重试（%s/3）",
+                    "包子站点临时拒绝：%s，等待 %s 秒后补试（%s/%s）",
                     reason,
                     delay,
                     attempt,
+                    self.REFUSAL_MAX_ATTEMPTS,
                 )
                 self._stop_requested.wait(delay)
                 if self._stop_requested.is_set() or generation != self._run_generation:
                     return (None, "配置已变更或收到停止请求"), sent_at
-                check_balance()
+                if charged():
+                    raise _DrawNotSubmitted(
+                        "站点已拒绝并扣除了本次消耗；已停止且未重复提交，请核对站点"
+                    )
                 sent_at = time.monotonic()
                 logger.info(
-                    "包子抽奖临时拒绝后补试：%s/3，类型=%s，余额=%s",
+                    "包子抽奖临时拒绝后补试：%s/%s，类型=%s，余额=%s",
                     attempt,
+                    self.REFUSAL_MAX_ATTEMPTS,
                     "十连" if bulk else "单抽",
                     format_magic(balance),
                 )
@@ -1467,14 +1531,15 @@ class BaoziLottery(_PluginBase):
                 return result, sent_at
             self._draw_successes = 0
             reason, retry_after = result[1:]
-            if retry_after > 300:
-                return (
-                    None,
-                    f"{reason}；站点要求等待超过 300 秒，已停止本轮，请稍后运行",
-                ), sent_at
-            if attempt < 3:
-                check_balance()
-        return (None, f"{reason}，已重试3次"), sent_at
+            retry_after = min(retry_after, ceiling)
+            if attempt < self.REFUSAL_MAX_ATTEMPTS and charged():
+                raise _DrawNotSubmitted(
+                    "站点已拒绝并扣除了本次消耗；已停止且未重复提交，请核对站点"
+                )
+        return (
+            None,
+            f"{reason}；补试 {self.REFUSAL_MAX_ATTEMPTS} 次仍被限流，稍后继续本轮",
+        ), sent_at
 
     def _notify_result(self, title, lines, *, enabled=None):
         if enabled is None:
@@ -1722,47 +1787,55 @@ class BaoziLottery(_PluginBase):
         reclaim_active = self._auto_reclaim
         reclaim_retry_at = 0.0
         reclaimed_invites = 0
+        unknown_streak = 0
         reclaim_status = "尚未完成库存检查" if reclaim_active else "未启用"
 
+        # 本轮记住最近一次成功读取的余额；页面读不到时沿用，下一笔确认后自然刷新。
+        known = {"cost": None, "balance": None, "stale": False}
+
         def read_balance():
+            """
+            读取余额；失败时沿用上次已知值并重建一次会话，绝不阻塞本轮。
+
+            页面读取是只读预检，不是抽奖前提：读不到就按上次余额继续提交，
+            等下一笔成功返回后再校准，避免网络抖动把整轮卡死在等待里。
+            """
             nonlocal session
-            for attempt in range(3):
+            for attempt in range(self.BALANCE_RECOVER_ROUNDS + 1):
                 try:
-                    return self._read_page(session)
-                except _BalanceReadUnavailable:
-                    if attempt == 2:
-                        raise
-                    delay = 30 * (attempt + 1)
-                    logger.warning(
-                        "包子余额读取暂不可用，进入只读恢复：等待=%s秒，会话恢复=%s/2；期间不提交抽奖",
-                        delay,
-                        attempt + 1,
-                    )
+                    cost_now, balance_now = self._read_page(session)
+                except _BalanceReadUnavailable as exc:
+                    if attempt == self.BALANCE_RECOVER_ROUNDS:
+                        if known["balance"] is None:
+                            raise
+                        known["stale"] = True
+                        logger.warning(
+                            "包子余额读取暂不可用，沿用上次已知余额 %s 继续本轮，下一笔确认后重新同步：%s",
+                            format_magic(known["balance"]),
+                            exc,
+                        )
+                        return known["cost"], known["balance"]
+                    logger.warning("包子余额读取暂不可用，重建会话后重试：%s", exc)
                     if (
                         self._stop_requested.is_set()
                         or generation != self._run_generation
                     ):
                         raise RuntimeError(
-                            "配置已变更或收到停止请求，取消余额只读恢复"
-                        ) from None
-                    self._stop_requested.wait(delay)
-                    if (
-                        self._stop_requested.is_set()
-                        or generation != self._run_generation
-                    ):
-                        raise RuntimeError(
-                            "配置已变更或收到停止请求，取消余额只读恢复"
+                            "配置已变更或收到停止请求，取消余额读取"
                         ) from None
                     replacement = self._session()
                     previous, session = session, replacement
                     if previous is not replacement:
                         try:
                             previous.close()
-                        except (RuntimeError, *_REQUEST_ERRORS) as exc:
+                        except (RuntimeError, *_REQUEST_ERRORS) as close_error:
                             logger.warning(
                                 "包子余额恢复关闭旧会话失败：%s",
-                                network_error_kind(exc),
+                                network_error_kind(close_error),
                             )
+                    continue
+                known.update(cost=cost_now, balance=balance_now, stale=False)
+                return cost_now, balance_now
 
         def reclaim_if_enabled(trigger, force=False):
             nonlocal reclaim_active, reclaim_retry_at, reclaimed_invites, reclaim_status
@@ -1886,8 +1959,13 @@ class BaoziLottery(_PluginBase):
                 fresh_cost, fresh_balance = read_balance()
                 last_balance = fresh_balance
                 if fresh_cost != cost:
-                    reason = "单次消耗变化，已停止"
-                    break
+                    # 站点调整了单次消耗：按新值继续本轮，不因此中止。
+                    logger.warning(
+                        "包子单次消耗变化：%s -> %s，本轮按新值继续",
+                        format_magic(cost),
+                        format_magic(fresh_cost),
+                    )
+                    cost = fresh_cost
                 if self._maximum and not self._continuous:
                     # 余额含中奖和回收所得；初始估算不能作为本轮固定上限。
                     target = min(
@@ -1909,8 +1987,11 @@ class BaoziLottery(_PluginBase):
                     and remaining >= 10
                     and not self._continuous
                 ):
-                    reason = "十连抽魔力不足，已停止"
-                    break
+                    if fresh_balance - self._reserve >= cost:
+                        logger.info("包子十连魔力不足，本轮降级为单抽继续")
+                    else:
+                        reason = "十连抽魔力不足，已停止"
+                        break
                 count = 10 if bulk else 1
                 if fresh_balance - self._reserve < cost * count:
                     reason = "魔力不足，已停止"
@@ -1945,22 +2026,74 @@ class BaoziLottery(_PluginBase):
                 except _DrawNotSubmitted:
                     raise
                 except RuntimeError as exc:
-                    raise RuntimeError(f"抽奖结果待核对，已停止；{exc}") from None
+                    # 结果未知不结束本轮：归档该笔、清掉待核对标记，靠下一笔余额变化校准。
+                    self._archive_unknown_continue()
+                    unknown_streak += 1
+                    logger.warning(
+                        "包子抽奖结果未知（第 %s/%s 次），本轮继续，下一笔余额变化后重新校准：%s",
+                        unknown_streak,
+                        self.UNKNOWN_RESULT_MAX_STREAK,
+                        exc,
+                    )
+                    if (
+                        self._stop_requested.is_set()
+                        or generation != self._run_generation
+                    ):
+                        reason = "配置已变更或收到停止请求"
+                        break
+                    if unknown_streak >= self.UNKNOWN_RESULT_MAX_STREAK:
+                        reason = (
+                            f"连续 {unknown_streak} 次抽奖结果未知，已暂停本轮；"
+                            "未知请求已记录，未补记奖品，下一轮继续"
+                        )
+                        break
+                    # 按正常节奏排队，避免结果未知时瞬间连打。
+                    self._stop_requested.wait(max(self._interval, self._draw_interval))
+                    continue
                 except Exception as exc:
                     logger.warning(
                         "包子抽奖付费请求处理失败：%s",
                         type(exc).__name__,
                         exc_info=_safe_exception_info(exc),
                     )
-                    raise RuntimeError(
-                        "抽奖结果待核对，已停止；请在站点检查记录"
-                    ) from None
+                    self._archive_unknown_continue()
+                    unknown_streak += 1
+                    if (
+                        self._stop_requested.is_set()
+                        or generation != self._run_generation
+                    ):
+                        reason = "配置已变更或收到停止请求"
+                        break
+                    if unknown_streak >= self.UNKNOWN_RESULT_MAX_STREAK:
+                        reason = (
+                            f"连续 {unknown_streak} 次抽奖异常，已暂停本轮；"
+                            "未确认结果已记录，下一轮继续"
+                        )
+                        break
+                    self._stop_requested.wait(max(self._interval, self._draw_interval))
+                    continue
                 if result[0] is None:
                     self._write("pending", None)
+                    if any(keyword in str(result[1]) for keyword in ("补试", "限流")):
+                        # 站点限流只影响节奏，不结束本轮：冷却后继续同一目标。
+                        logger.warning(
+                            "包子本轮遇到限流，冷却 %s 秒后继续：%s",
+                            self.THROTTLE_COOLDOWN,
+                            result[1],
+                        )
+                        self._stop_requested.wait(self.THROTTLE_COOLDOWN)
+                        if (
+                            self._stop_requested.is_set()
+                            or generation != self._run_generation
+                        ):
+                            reason = "配置已变更或收到停止请求"
+                            break
+                        continue
                     reason = result[1]
                     break
                 sent_at = last_sent
                 prizes, magic, duration_ms = result
+                unknown_streak = 0
                 spent += count * cost
                 won += magic
                 completed += count
