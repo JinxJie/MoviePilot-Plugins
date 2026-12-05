@@ -358,7 +358,7 @@ onBeforeUnmount(() => {
           aria-label="站点签到工作台"
           @click.prevent="switchView('signin')"
         >
-          <span class="brand-mark">N</span>
+          <span class="brand-mark"><span class="brand-disc">NS</span></span>
           <span class="brand-copy"><strong>NODESEEK</strong><small>自动签到工作台</small></span>
         </a>
         <nav class="main-nav" aria-label="主要导航" role="tablist">
