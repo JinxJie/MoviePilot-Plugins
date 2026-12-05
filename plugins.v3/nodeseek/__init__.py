@@ -50,7 +50,7 @@ class NodeSeek(_PluginBase):
     # 插件元信息
     plugin_name = "NodeSeek签到·焕新版"
     plugin_desc = "NodeSeek 论坛每日自动签到 · Vue 两页工作台 · 鸡腿收益统计、签到记录与消息通知"
-    plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/nodeseekv3.png"
+    plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/nodeseekv3.png?h=7758cca1"
     plugin_version = "3.1.0"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"

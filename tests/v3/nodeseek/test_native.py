@@ -200,7 +200,11 @@ def test_version_index_and_release_mode_stay_unchanged():
     entry = json.loads((ROOT / "package.v3.json").read_text(encoding="utf-8"))["NodeSeek"]
     assert entry["version"] == NodeSeek.plugin_version == "3.1.0"
     assert entry["name"] == NodeSeek.plugin_name == "NodeSeek签到·焕新版"
-    assert entry["icon"].endswith("/icons/nodeseekv3.png")
+    assert entry["icon"].startswith(
+        "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/nodeseekv3.png?h="
+    )
+    # 换图标但版本不变，靠图标地址的指纹参数让浏览器与市场重新取图。
+    assert NodeSeek.plugin_icon == entry["icon"]
     assert entry["system_version"] == ">=3.0.0"
     # 联邦前端要求 release=true（仓库 CSS 门禁）。
     assert entry["release"] is True
