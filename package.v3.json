@@ -118,6 +118,7 @@
     "icon": "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/forumsigninv3.png",
     "author": "JinxJie",
     "level": 2,
+    "release": true,
     "system_version": ">=3.0.0",
     "history": {
       "v3.1.0": "焕新版工作台：状态 / 设置两页，毛玻璃亮暗双主题，站点卡片与签到记录（筛选、分页、近期站点记录）；只在保存后更新状态，打开页面不访问站点；适配官方 App 客户端（满幅、安全区、跟随系统深浅色）。签到逻辑与配置项不变。",
