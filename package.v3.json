@@ -19,7 +19,7 @@
     "description": "NodeSeek 论坛每日自动签到：状态 / 设置两页工作台，展示鸡腿收益、本月签到与签到记录，适配官方 App 客户端；curl_cffi 模拟 Chrome 指纹绕过 Cloudflare，支持备用登录与消息通知。",
     "labels": "签到,自动化,论坛",
     "version": "3.1.0",
-    "icon": "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/nodeseekv3.png",
+    "icon": "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/nodeseekv3.png?h=7758cca1",
     "author": "JinxJie",
     "level": 2,
     "release": true,
