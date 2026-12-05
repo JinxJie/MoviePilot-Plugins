@@ -10,7 +10,7 @@ JinxJie 的 [MoviePilot](https://github.com/jxxghp/MoviePilot) 第三方插件�
 |------|------|------|------|
 | HHCLUB 自动抽奖（V2） | [`plugins.v2/hhlottery`](plugins.v2/hhlottery) | 1.0.8 | 定时自动抽奖、大奖通知、盈亏统计、站内信清理 |
 | HHCLUB幸运大转盘·焕新版（V3） | [`plugins.v3/hhlottery`](plugins.v3/hhlottery) | 3.0.1 | Vue 联邦工作台四页合一；累计盈亏独立记账；通知文案全面焕新 |
-| NodeSeek 自动签到（V3） | [`plugins.v3/nodeseek`](plugins.v3/nodeseek) | 3.0.1 | 每日签到、鸡腿收益统计、签到记录与消息通知 |
+| NodeSeek签到·焕新版 | V3 | 3.1.0 | [`plugins.v3/nodeseek`](plugins.v3/nodeseek) | 状态 / 设置两页工作台、每日签到、鸡腿收益统计与官方 App 适配 |
 | 癫影自动签到（V3） | [`plugins.v3/dian115sign`](plugins.v3/dian115sign) | 3.0.2 | 普通签与运气签、转盘待核对后继续剩余计划、结束查询积分与次数 |
 | 癫影娱乐（V3） | [`plugins.v3/dian115wheel`](plugins.v3/dian115wheel) | 3.1.2 | 转盘、大富翁独立游玩，过程日志、积分护栏及结果记录 |
 | 包子幸运大转盘·焕新版 | [`plugins.v3/baozilottery`](plugins.v3/baozilottery) | 3.1.1 | Vue 四页工作台；单抽与官方十连抽、稳定发送间隔、余额超时只读恢复、结果待核对保护、魔力护栏、中奖统计及通知 |
@@ -89,12 +89,12 @@ V3 迁移通过 `package.v2.json` 的 `v3: false` 明确保留旧 V2 发布入�
 </details>
 
 <details>
-<summary>2. 📌 NodeSeek 自动签到（NodeSeek · V3）</summary>
+<summary>2. 📌 NodeSeek签到·焕新版（NodeSeek · V3）</summary>
 
-**v3.0.1 · 签到自动化 · NodeSeek 论坛**
+**v3.1.0 · 签到自动化 · NodeSeek 论坛**
 
 **功能：**
-NodeSeek 论坛每日自动签到，使用 curl_cffi 模拟 Chrome 浏览器指纹绕过 Cloudflare 拦截，支持鸡腿收益统计、签到历史记录和消息通知。
+NodeSeek 论坛每日自动签到，使用 curl_cffi 模拟 Chrome 浏览器指纹绕过 Cloudflare 拦截，支持鸡腿收益统计、签到历史记录和消息通知。V3 起提供 Vue 联邦「状态 / 设置」两页工作台，并适配官方 App 客户端的满幅布局与系统深浅色。
 
 **标签：**
 论坛签到、每日定时、自动化、数据统计、消息通知
@@ -102,8 +102,10 @@ NodeSeek 论坛每日自动签到，使用 curl_cffi 模拟 Chrome 浏览器指�
 **特点：**
 - 📅 支持 Cron 定时自动签到（默认每天 00:30，可自定义）
 - 🛡️ 使用 curl_cffi 模拟 Chrome 指纹，绕过 Cloudflare 拦截
-- 🍗 鸡腿收益统计：累计签到天数、累计鸡腿、本月签到
-- 📋 签到历史记录（最近 12 条）
+- 🍗 鸡腿收益统计：累计签到天数、累计鸡腿、当前鸡腿、本月签到
+- 📋 工作台状态页：站点状况一览、近期记录就地展开、签到记录按结果筛选并分页（最多 300 条）
+- ⚙️ 工作台设置页：任务开关、签到时间、Cookie、备用登录与验证码服务，吸底保存
+- 🔒 打开页面与刷新数据只读本地缓存，不会访问站点或触发签到
 - 🔔 通知：签到成功 / 今日已签到 / 签到失败 / Cookie 失效
 - ⌨️ 命令 `/nodeseek` 与 API `/nodeseek/sign` 手动签到
 - 🌐 V3 原生浏览器上下文可作为 Cookie 无效时的回退路径；支持系统代理。
@@ -118,6 +120,7 @@ NodeSeek 论坛每日自动签到，使用 curl_cffi 模拟 Chrome 浏览器指�
 本插件仅通过站点现有接口执行签到操作，不会修改任何站点数据。站点规则、接口或防护策略变更可能导致功能异常，请自行评估后使用；因使用本插件产生的任何问题，开发者不承担责任。
 
 **更新说明：**
+- v3.1.0：焕新版：状态 / 设置两页工作台，只读本地缓存，签到记录可筛选分页，并适配官方 App 客户端满幅与深浅色；插件更名并启用金色 N 图标。签到逻辑与配置项不变。
 - v3.0.1：修复 Cookie 规范化与会话浏览器回退；浏览器继承系统代理，备用登录动态读取验证码 sitekey 并保留真实失败原因。
 - v3.0.0：新增 MoviePilot V3 原生实现，使用 app.sdk 稳定接口、托管浏览器上下文与 pyproject.toml 依赖声明。
 
@@ -351,7 +354,7 @@ MoviePilot-Plugins/
 │   ├── baozilottery/           # 包子幸运大转盘（V3）
 │   ├── forumsignin/            # PT论坛签到（V3）
 │   ├── hdhavensign/            # 栖影自动签到（V3）
-│   └── nodeseek/               # NodeSeek 自动签到（V3）
+│   └── nodeseek/               # NodeSeek签到·焕新版
 ├── scripts/                    # 插件测试与依赖检查脚本
 ├── tests/                      # CI 检查及 V1/V2/V3 插件测试
 ├── LICENSE                     # 开源许可证

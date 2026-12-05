@@ -191,3 +191,11 @@ yarn.lock
 !plugins.v3/forumsignin/frontend/src/lib/api.ts
 !plugins.v3/forumsignin/frontend/src/lib/hostEnv.ts
 !plugins.v3/forumsignin/frontend/src/lib/hostEnv.spec.ts
+
+# NodeSeek Vue federation source files
+!plugins.v3/nodeseek/frontend/build/
+!plugins.v3/nodeseek/frontend/build/remote-entry.html
+!plugins.v3/nodeseek/frontend/src/lib/
+!plugins.v3/nodeseek/frontend/src/lib/api.ts
+!plugins.v3/nodeseek/frontend/src/lib/hostEnv.ts
+!plugins.v3/nodeseek/frontend/src/lib/hostEnv.spec.ts
