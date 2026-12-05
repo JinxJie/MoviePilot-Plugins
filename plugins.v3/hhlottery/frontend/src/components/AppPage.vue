@@ -230,7 +230,7 @@ function statusFor(record: RoundRecord): string {
 }
 
 function statusClass(record: RoundRecord): string {
-  if (record.pnl < 0) return 'badge-warning';
+  if (record.pnl < 0) return 'badge-error';
   return record.stop_reason ? 'badge-success' : 'badge-primary';
 }
 
@@ -604,16 +604,21 @@ onBeforeUnmount(() => {
                   <h2>每日净收益</h2>
                   <p>实际 daily 数据 · 最近 {{ dailyBars.length }} 个有记录日期</p>
                 </div>
-                <span class="badge" :class="chartTotal < 0 ? 'badge-warning' : 'badge-success'"
+                <span class="badge" :class="chartTotal < 0 ? 'badge-error' : 'badge-success'"
                   >{{ formatSigned(chartTotal) }} 豆</span
                 >
               </div>
-              <div class="chart-total">{{ formatSigned(chartTotal) }} <span>豆</span></div>
+              <div class="chart-total" :class="chartTotal < 0 ? 'negative' : 'positive'">
+                {{ formatSigned(chartTotal) }}
+                <span>豆</span>
+              </div>
               <div v-if="dailyBars.length" class="bar-chart" role="img" aria-label="每日净收益趋势">
                 <div class="chart-gridlines"><span>高</span><span>0</span></div>
                 <div class="bars">
                   <div v-for="entry in dailyBars" :key="entry.date" class="bar-group">
-                    <b>{{ formatSigned(entry.pnl) }}</b
+                    <b :class="entry.pnl < 0 ? 'negative' : 'positive'">{{
+                      formatSigned(entry.pnl)
+                    }}</b
                     ><i
                       :class="{ 'bar-negative': entry.pnl < 0 }"
                       :style="{ height: `${entry.height}%` }"
@@ -626,7 +631,7 @@ onBeforeUnmount(() => {
             <article class="panel summary-card">
               <span class="section-kicker">TODAY &amp; RETAINED</span>
               <h2>统计摘要</h2>
-              <div class="summary-number">
+              <div class="summary-number" :class="snapshot.today.pnl < 0 ? 'negative' : 'positive'">
                 {{ formatSigned(snapshot.today.pnl)
                 }}<span>今日净收益 · {{ formatNumber(snapshot.today.rounds) }} 轮</span>
               </div>

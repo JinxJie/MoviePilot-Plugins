@@ -595,13 +595,14 @@
   color: var(--bz-subtle);
   font-size: 10.5px;
 }
-.bz-up {
+/* 正负语义色带根类提权：必须压过 .bz-chip strong、.bz-table td、.bz-chart-value 的默认色。 */
+.bz-root .bz-up {
   color: var(--bz-green);
 }
-.bz-down {
+.bz-root .bz-down {
   color: var(--bz-red);
 }
-.bz-flat {
+.bz-root .bz-flat {
   color: var(--bz-muted);
 }
 
@@ -732,7 +733,12 @@
   width: 100%;
   max-width: 34px;
   border-radius: 6px 6px 3px 3px;
-  background: linear-gradient(180deg, var(--bz-orange-bright), var(--bz-orange));
+  /* 盈亏柱正绿负红：正值绿，负值由 .is-negative 切红，零值中性，不用主题橙。 */
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--bz-green) 65%, var(--bz-paper)),
+    var(--bz-green)
+  );
   min-height: 4px;
   transition: height 0.25s ease;
 }
