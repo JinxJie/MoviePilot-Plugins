@@ -4,7 +4,13 @@ import AppPage from '../AppPage.vue';
 import Config from '../Config.vue';
 import SettingsEditor from '../SettingsEditor.vue';
 import { previewConfig, previewPluginId, previewSnapshot } from '../../dev/fixtures';
-import type { HostApi, PluginConfig, WorkbenchSnapshot } from '../../types';
+import type {
+  DailySummary,
+  HostApi,
+  PluginConfig,
+  RoundRecord,
+  WorkbenchSnapshot,
+} from '../../types';
 
 function makeApi() {
   let currentConfig: PluginConfig = { ...previewConfig };
@@ -271,6 +277,93 @@ describe('HHLottery federation frontend', () => {
     expect(wrapper.text()).toContain('1 张');
     expect(wrapper.text()).toContain('100 豆');
     expect(wrapper.text()).toContain('4 数量');
+    wrapper.unmount();
+  });
+
+  it('paints every signed value green for positive and red for negative', async () => {
+    beforeMount();
+    const { api, setSnapshot } = makeApi();
+    const daily = (pnl: number[]): DailySummary[] =>
+      Array.from({ length: 7 }, (_, index) => ({
+        date: `day-${index + 1}`,
+        count: 1,
+        cost: 1,
+        earned: 1,
+        pnl: pnl[index] ?? 0,
+      }));
+    const record = (number: number, pnl: number): RoundRecord => ({
+      number,
+      time: `2026-12-0${number} 00:05:00`,
+      count: 1,
+      cost: 100,
+      earned: 100 + pnl,
+      pnl,
+      balance: 960,
+      stop_reason: '',
+      wins: 0,
+    });
+    const base: WorkbenchSnapshot = {
+      ...structuredClone(previewSnapshot),
+      records: [record(3, -60), record(2, 0), record(1, 150)],
+    };
+    setSnapshot({ ...base, daily: daily([7, -4, 0, 5, 1, -2, 3]) });
+    const wrapper = mount(AppPage, { props: { api, pluginId: previewPluginId } });
+    await flushPromises();
+    await selectView(wrapper, '统计').trigger('click');
+
+    // 柱体与柱顶数值同色：负值红，其余（含 0）绿。
+    const bars = wrapper.findAll('.bar-group');
+    expect(bars.map((bar) => bar.get('i').classes())).toEqual([
+      [],
+      ['bar-negative'],
+      [],
+      [],
+      [],
+      ['bar-negative'],
+      [],
+    ]);
+    expect(bars.map((bar) => bar.get('b').classes())).toEqual(
+      [7, -4, 0, 5, 1, -2, 3].map((value) => [value < 0 ? 'negative' : 'positive']),
+    );
+    // 区间合计 +10：徽章与大数值都是绿。
+    expect(wrapper.get('.chart-card .badge').classes()).toEqual(['badge', 'badge-success']);
+    expect(wrapper.get('.chart-total').classes()).toEqual(['chart-total', 'positive']);
+    expect(wrapper.get('.summary-number').classes()).toEqual(['summary-number', 'positive']);
+
+    // 记录页：盈亏单元格与结束原因徽章正绿负红，负值不再用警告色。
+    await selectView(wrapper, '抽奖记录').trigger('click');
+    const signedCells = wrapper.findAll('tbody td.negative, tbody td.positive');
+    expect(signedCells.map((cell) => [cell.text(), cell.classes()])).toEqual([
+      ['-60 豆', ['negative']],
+      ['0 豆', ['positive']],
+      ['+150 豆', ['positive']],
+    ]);
+    expect(wrapper.findAll('tbody .badge').map((badge) => badge.classes())).toEqual([
+      ['badge', 'badge-error'],
+      ['badge', 'badge-primary'],
+      ['badge', 'badge-primary'],
+    ]);
+    expect(wrapper.find('.badge-warning').exists()).toBe(false);
+
+    // 区间与今日转负：合计徽章、大数值、摘要一起切红。
+    setSnapshot({
+      ...base,
+      today: { ...base.today, pnl: -1200 },
+      daily: daily([-7, 4, 0, -5, -1, -2, -3]),
+    });
+    await selectView(wrapper, '统计').trigger('click');
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text().includes('刷新数据'))!
+      .trigger('click');
+    await flushPromises();
+    expect(wrapper.get('.chart-card .badge').classes()).toEqual(['badge', 'badge-error']);
+    expect(wrapper.get('.chart-total').text()).toContain('-14');
+    expect(wrapper.get('.chart-total').classes()).toEqual(['chart-total', 'negative']);
+    expect(wrapper.get('.summary-number').classes()).toEqual(['summary-number', 'negative']);
+    expect(
+      wrapper.findAll('.bar-group i').map((bar) => bar.classes().includes('bar-negative')),
+    ).toEqual([true, false, false, true, true, true, true]);
     wrapper.unmount();
   });
 

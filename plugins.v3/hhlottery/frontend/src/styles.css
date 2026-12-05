@@ -1080,6 +1080,10 @@
   background: var(--success-soft);
   color: var(--success);
 }
+.hhlottery-root .badge-error {
+  background: var(--error-soft);
+  color: var(--error);
+}
 .hhlottery-root .badge-primary {
   background: var(--primary-soft);
   color: var(--primary);
@@ -1087,10 +1091,6 @@
 .hhlottery-root .badge-muted {
   background: var(--surface-soft);
   color: var(--muted);
-}
-.hhlottery-root .badge-warning {
-  background: var(--warning-soft);
-  color: var(--warning);
 }
 .hhlottery-root .schedule-footnote {
   display: flex;
@@ -1187,15 +1187,17 @@
   width: min(28px, 55%);
   min-height: 6px;
   border-radius: 6px 6px 2px 2px;
+  /* 盈亏柱正绿负红：正值走 success，负值由 .bar-negative 切到 error，不用主题橙。 */
   background: linear-gradient(
     to top,
-    color-mix(in srgb, var(--primary) 65%, var(--info)),
-    var(--primary)
+    color-mix(in srgb, var(--success) 65%, var(--success-soft)),
+    var(--success)
   );
-  box-shadow: 0 6px 12px -8px var(--primary);
+  box-shadow: 0 6px 12px -8px var(--success);
 }
 .hhlottery-root .bar-group i.bar-negative {
   background: linear-gradient(to top, var(--error), #f29a9c);
+  box-shadow: 0 6px 12px -8px var(--error);
 }
 .hhlottery-root .bar-group small {
   color: var(--subtle);
