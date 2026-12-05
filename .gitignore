@@ -184,3 +184,10 @@ yarn.lock
 !plugins.v3/baozilottery/frontend/src/lib/api.spec.ts
 !plugins.v3/baozilottery/frontend/src/lib/hostEnv.ts
 !plugins.v3/baozilottery/frontend/src/lib/hostEnv.spec.ts
+# ForumSignin Vue federation source files
+!plugins.v3/forumsignin/frontend/build/
+!plugins.v3/forumsignin/frontend/build/remote-entry.html
+!plugins.v3/forumsignin/frontend/src/lib/
+!plugins.v3/forumsignin/frontend/src/lib/api.ts
+!plugins.v3/forumsignin/frontend/src/lib/hostEnv.ts
+!plugins.v3/forumsignin/frontend/src/lib/hostEnv.spec.ts
