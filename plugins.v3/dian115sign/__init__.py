@@ -53,7 +53,7 @@ class Dian115Sign(_PluginBase):
     # 插件元信息
     plugin_name = "癫影签到·焕新版"
     plugin_desc = "癫影每日自动签到 · 普通签/运气签 · 失败按间隔自动重试 · 签到后可选最大抽奖 · 两页工作台"
-    plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/dian115sign.png"
+    plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/dian115sign.png?v=3.1.0"
     plugin_version = "3.1.0"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
