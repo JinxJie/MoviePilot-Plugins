@@ -16,15 +16,16 @@ import random
 import re
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.sdk.config import settings
 from app.sdk.logging import logger
-from app.schemas.types import EventType, MessageType as NotificationType
+from app.schemas.types import EventType, NotificationType
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
-from app.sdk.plugin import _PluginBase
+from app.plugins import _PluginBase
 from app.sdk.browser import launch_browser_context
 
 try:
@@ -47,10 +48,10 @@ class NodeSeek(_PluginBase):
     """
 
     # 插件元信息
-    plugin_name = "NodeSeek 自动签到"
-    plugin_desc = "NodeSeek 论坛每日自动签到 · curl_cffi 浏览器指纹过 Cloudflare · 鸡腿收益统计、签到记录与消息通知"
-    plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/nodeseek.png"
-    plugin_version = "3.0.1"
+    plugin_name = "NodeSeek签到·焕新版"
+    plugin_desc = "NodeSeek 论坛每日自动签到 · Vue 两页工作台 · 鸡腿收益统计、签到记录与消息通知"
+    plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/nodeseekv3.png"
+    plugin_version = "3.1.0"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "nodeseek_"
@@ -213,12 +214,27 @@ class NodeSeek(_PluginBase):
                 "endpoint": self._api_records,
                 "methods": ["GET"],
             },
+            {
+                "path": "/workbench",
+                "summary": "读取签到工作台缓存",
+                "description": "只读返回 NodeSeek 本地签到状态与历史记录，不访问站点",
+                "endpoint": self._api_workbench,
+                "methods": ["GET"],
+                "auth": "bear",
+            },
         ]
 
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
         """返回插件配置表单"""
         from .config_form import build_form
         return build_form()
+
+    @staticmethod
+    def get_render_mode() -> Tuple[str, str]:
+        """有联邦构建产物时使用 Vue 工作台，否则回退原生 Vuetify 页面。"""
+        if (Path(__file__).parent / "dist" / "assets" / "remoteEntry.js").is_file():
+            return "vue", "dist/assets"
+        return "vuetify", ""
 
     def get_page(self) -> List[dict]:
         """统计页面：签到概况 KPI + 最近签到记录"""
@@ -1004,4 +1020,108 @@ class NodeSeek(_PluginBase):
             "code": 1,
             "message": "success",
             "data": list(reversed(records[-30:])),
+        }
+
+    def _api_workbench(self) -> dict:
+        """API：只读返回本地缓存的签到状态，不访问 NodeSeek 或返回凭证。"""
+        records = [item for item in self._load_records() if isinstance(item, dict)]
+        now = datetime.now()
+        today = now.strftime("%Y-%m-%d")
+        month = now.strftime("%Y-%m")
+        successful = [record for record in records if record.get("success")]
+
+        def number(value: Any) -> int:
+            """历史记录可能缺字段或存了非数字；统一成整数，0 仍是有效数据。"""
+            try:
+                return int(value or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        success_days = {
+            str(record.get("date") or "")[:10]
+            for record in successful
+            if record.get("date")
+        }
+        month_days = {
+            str(record.get("date") or "")[:10]
+            for record in successful
+            if str(record.get("date") or "").startswith(month)
+        }
+        today_signed = any(
+            (record.get("success") or record.get("already"))
+            and str(record.get("date") or "")[:10] == today
+            for record in records
+        )
+        last = records[-1] if records else {}
+        last_status = (
+            "签到成功" if last.get("success")
+            else "已签到" if last.get("already")
+            else "签到失败" if last
+            else "尚未执行"
+        )
+        last_tone = (
+            "success" if last.get("success") or last.get("already")
+            else "error" if last
+            else "grey"
+        )
+        total_gain = sum(number(record.get("gain")) for record in successful)
+        total_current = number(last.get("current")) if last else 0
+        ready = bool(self._cookie or (self._accounts and self._client_key))
+        updated_at = (
+            f"{last.get('date', '')} {last.get('time', '')}".strip()
+            if last else ""
+        )
+        overview = [
+            {"label": "累计签到", "value": str(len(success_days))},
+            {"label": "累计鸡腿", "value": f"{total_gain:,}"},
+            {"label": "当前鸡腿", "value": f"{total_current:,}" if last else "—"},
+            {"label": "本月签到", "value": str(len(month_days))},
+            {"label": "今日状态", "value": "已签到" if today_signed else "未签到"},
+            {"label": "最近结果", "value": str(last.get("message") or last_status) if last else "—"},
+        ]
+        recent_records = list(reversed(records[-10:]))
+        recent = {
+            "headers": ["日期", "结果", "鸡腿收益", "当前鸡腿"],
+            "rows": [
+                [
+                    str(record.get("date") or "—"),
+                    "签到成功" if record.get("success") else "已签到" if record.get("already") else "签到失败",
+                    f"+{number(record.get('gain')):,}" if record.get("success") else "—",
+                    f"{number(record.get('current')):,}",
+                ]
+                for record in recent_records
+            ],
+        }
+        forum = {
+            "key": "nodeseek",
+            "title": "NodeSeek",
+            "icon": "🍗",
+            "enabled": self._enabled,
+            "ready": ready,
+            "running": self._running,
+            "cron": self._cron,
+            "today": "已签到" if today_signed else "未签到",
+            "status": "执行中…" if self._running else last_status,
+            "tone": "warning" if self._running else last_tone,
+            "updated_at": updated_at,
+            "overview": overview,
+            "recent": recent,
+        }
+        safe_records = [
+            {
+                "forum": "NodeSeek",
+                "time": f"{record.get('date') or ''} {record.get('time') or ''}".strip(),
+                "status": "success" if record.get("success") else "already" if record.get("already") else "failed",
+                "message": str(record.get("message") or ""),
+                "reward": f"+{number(record.get('gain')):,}" if record.get("success") else "",
+                "points": f"{number(record.get('current')):,}",
+                "streak": "",
+            }
+            for record in reversed(records[-300:])
+        ]
+        return {
+            "enabled": self._enabled,
+            "updated_at": updated_at,
+            "forums": [forum],
+            "records": safe_records,
         }
