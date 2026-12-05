@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Dict, List
 
 from app.sdk.config import settings
@@ -68,10 +69,10 @@ def _fmt(value) -> str:
 
 
 class ForumSignin(_PluginBase):
-    plugin_name = "PT论坛签到"
+    plugin_name = "PT论坛签到·焕新版"
     plugin_desc = "药丸、蜂巢、蓝影三PT论坛统一自动签到：独立启用与周期、失败自动重试、按论坛展示签到数据与结果通知。"
-    plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/forumsignin.png"
-    plugin_version = "3.0.0"
+    plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/forumsigninv3.png"
+    plugin_version = "3.1.0"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "forumsignin_"
@@ -736,8 +737,51 @@ class ForumSignin(_PluginBase):
     def get_command(self) -> List[Dict[str, Any]]:
         return []
 
+    @staticmethod
+    def get_render_mode() -> tuple[str, str]:
+        """联邦产物可用时展示焕新版工作台，否则保留声明式页面。"""
+        if (Path(__file__).parent / "dist/assets/remoteEntry.js").is_file():
+            return "vue", "dist/assets"
+        return "vuetify", ""
+
+    def _api_workbench(self) -> dict:
+        """只读取本地缓存，不访问论坛，也不返回签到凭证。"""
+        forums = []
+        for key in FORUM_KEYS:
+            state = self.get_data(f"state_{key}")
+            state = state if isinstance(state, dict) else {}
+            forum = self._forums.get(key) or {}
+            status, tone = self._status_chip(state)
+            headers, rows = self._forum_recent_rows(key, state)
+            forums.append({
+                "key": key,
+                "title": FORUM_TITLES[key],
+                "icon": FORUM_ICONS[key],
+                "enabled": bool(forum.get("enabled")),
+                "ready": self._forum_ready(key),
+                "running": self._forum_locks[key].locked(),
+                "cron": str(forum.get("cron") or ""),
+                "today": self._today_text(state),
+                "status": status,
+                "tone": tone,
+                "updated_at": str(state.get("updated_at") or ""),
+                "overview": [{"label": label, "value": str(value)}
+                             for _, label, value in self._forum_overview_rows(key, state)],
+                "recent": {"headers": list(headers), "rows": [list(row) for row in rows]},
+            })
+        with self._history_lock:
+            history = self.get_data("history")
+            fields = ("forum", "time", "status", "message", "reward", "points", "streak")
+            records = [{field: row.get(field) for field in fields}
+                       for row in (history if isinstance(history, list) else [])[:MAX_HISTORY]
+                       if isinstance(row, dict)]
+        return {"enabled": self._enabled, "forums": forums, "records": records,
+                "updated_at": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")}
+
     def get_api(self) -> List[Dict[str, Any]]:
-        return []
+        return [{"path": "/workbench", "summary": "PT论坛签到·焕新版工作台快照",
+                 "description": "读取本地缓存的论坛状态与签到记录",
+                 "endpoint": self._api_workbench, "methods": ["GET"], "auth": "bear"}]
 
     def stop_service(self):
         """停用插件：置停止标记、清理待执行任务，并等待在途请求收敛（有界 10 秒）。
