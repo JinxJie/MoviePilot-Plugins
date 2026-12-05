@@ -4,6 +4,7 @@ import importlib.util
 import sys
 import types
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import unittest
@@ -33,17 +34,17 @@ class Base:
         self.notices.append(value)
 
 
-def load(proxy=None):
+def load(proxy: Any = None, legacy_page: bool = True) -> Any:
     modules = {name: types.ModuleType(name) for name in (
-        "app", "app.sdk.plugin", "app.sdk", "app.sdk.config", "app.sdk.logging",
+        "app", "app.plugins", "app.sdk", "app.sdk.config", "app.sdk.logging",
         "app.schemas", "app.schemas.types", "apscheduler", "apscheduler.triggers",
         "apscheduler.triggers.cron")}
-    modules["app.sdk.plugin"]._PluginBase = Base
+    modules["app.plugins"]._PluginBase = Base
     modules["app.sdk.config"].settings = types.SimpleNamespace(PROXY=proxy)
     modules["app.sdk.logging"].logger = types.SimpleNamespace(
         info=lambda *a: None, warning=lambda *a: None, error=lambda *a: None, debug=lambda *a: None)
     modules["app.schemas.types"].EventType = types.SimpleNamespace(PluginAction="plugin")
-    modules["app.schemas.types"].MessageType = types.SimpleNamespace(Plugin="plugin")
+    modules["app.schemas.types"].NotificationType = types.SimpleNamespace(Plugin="plugin")
     modules["apscheduler.triggers.cron"].CronTrigger = types.SimpleNamespace(from_crontab=lambda x: x)
     with patch.dict(sys.modules, modules):
         spec = importlib.util.spec_from_file_location("dian115sign_v3", PLUGIN / "__init__.py",
@@ -52,6 +53,8 @@ def load(proxy=None):
         sys.modules[spec.name] = mod
         spec.loader.exec_module(mod)
         mod._test_modules = modules
+        if legacy_page:
+            mod.Dian115Sign.get_render_mode = staticmethod(lambda: ("vuetify", None))
         return mod
 
 
@@ -352,12 +355,16 @@ def test_native_lifecycle_and_existing_form():
     with patch.dict(sys.modules, {**mod._test_modules, mod.__name__: mod}):
         form, defaults = plugin.get_form()
     assert form and defaults["maximum_wheel"] is False
-    assert plugin.plugin_version == "3.0.2"
+    assert defaults["retry"] == 2 and defaults["retry_interval"] == 10
+    assert plugin.plugin_version == "3.1.0"
     assert plugin.get_state() is False
     assert plugin.get_service() == []
     assert plugin.get_command()[0]["event"] == "plugin"
-    assert {api["path"] for api in plugin.get_api()} == {"/signin", "/account"}
+    assert {api["path"] for api in plugin.get_api()} == {"/signin", "/account", "/workbench"}
     assert next(api for api in plugin.get_api() if api["path"] == "/signin")["methods"] == ["POST"]
+    workbench = next(api for api in plugin.get_api() if api["path"] == "/workbench")
+    assert workbench["methods"] == ["GET"] and workbench["auth"] == "bear"
+    assert workbench["endpoint"].__name__ == "_api_workbench"
     assert all(not (api["endpoint"].__code__.co_flags & 0x08) for api in plugin.get_api())
     plugin._fetch_me = lambda: {'points': 100}
     plugin._wheel_request = lambda *a, **k: {'items': {'daily_wheel': {'used_today': 0, 'max_plays': 20}}}
@@ -1252,3 +1259,369 @@ def test_success_notification_final_quota_get_failure_is_not_stale():
         plugin._sign_job(manual=True)
     text = plugin.notices[0]['text']
     assert '今日已用：获取失败' in text and '💰 当前余额：98' in text
+
+
+def test_workbench_defaults_and_config_are_local_without_credentials() -> None:
+    from datetime import date
+
+    plugin = load().Dian115Sign()
+    snapshot = plugin._api_workbench()
+    # updated_at 是快照生成时间，其余字段保持严格比对。
+    assert len(snapshot.pop('updated_at')) == 19
+    assert snapshot == {
+        'records': [], 'account': None, 'enabled': False, 'lucky_mode': False,
+        'maximum_wheel': False, 'cron': '30 9 * * *', 'today': date.today().isoformat(),
+        'configured': False, 'running': False,
+        'retry': {'count': 2, 'interval': 10, 'budget': 3, 'attempts': 0, 'next_at': None},
+        'wheel': {'records': [], 'last': None, 'pending_history': []},
+    }
+    plugin.init_plugin({'token': 'secret-token', 'email': 'login@example.test',
+                        'password': 'secret-password', 'enabled': True, 'lucky_mode': True,
+                        'maximum_wheel': True, 'cron': '0 8 * * *'})
+    with patch.multiple(plugin, _fetch_me=unittest.mock.DEFAULT, _wheel_request=unittest.mock.DEFAULT,
+                        _login_with_password=unittest.mock.DEFAULT, _ensure_token=unittest.mock.DEFAULT,
+                        _do_sign=unittest.mock.DEFAULT, _wheel_run=unittest.mock.DEFAULT,
+                        _http=unittest.mock.DEFAULT, save_data=unittest.mock.DEFAULT,
+                        update_config=unittest.mock.DEFAULT) as mocks:
+        snapshot = plugin._api_workbench()
+        for mock in mocks.values():
+            mock.assert_not_called()
+    assert snapshot['enabled'] and snapshot['lucky_mode'] and snapshot['maximum_wheel']
+    assert snapshot['cron'] == '0 8 * * *' and snapshot['account'] is None
+    assert all(secret not in str(snapshot) for secret in ('secret-token', 'secret-password', 'login@example.test'))
+
+
+def test_workbench_reads_saved_records_in_date_time_order_without_mutation() -> None:
+    import copy
+
+    plugin = load().Dian115Sign()
+    plugin.save_data('dian115_records', [
+        {'date': '2026-12-03', 'time': '22:00:00', 'balance': 20},
+        {'date': '2026-12-04', 'time': '08:00:00', 'balance': 25},
+        {'date': '2026-12-04', 'time': '10:00:00', 'balance': 30},
+    ])
+    wheel = [{'date': '2026-12-04T10:01:00', 'label': '+3 积分', 'points': 3, 'cost': 5, 'vip_days': 0}]
+    marker = {'date': '2026-12-04', 'status': '结果待核对', 'uncertain': True,
+              'used_before': 1, 'points_before': 30, 'reserved_used': 2, 'budget_before': 25, 'cost': 5}
+    history = [{'date': '2026-12-03', 'uncertain': True}]
+    plugin.save_data('dian115_wheel_records', wheel)
+    plugin.save_data('dian115_wheel_last', marker)
+    plugin.save_data('dian115_wheel_pending_history', history)
+    before = copy.deepcopy(plugin.data)
+    snapshot = plugin._api_workbench()
+    assert [row['balance'] for row in snapshot['records']] == [30, 25, 20]
+    assert snapshot['wheel'] == {'records': wheel, 'last': marker, 'pending_history': history}
+    assert snapshot['account'] is None and 'error' not in snapshot
+    snapshot['records'][0]['balance'] = 999
+    snapshot['wheel']['records'][0]['points'] = 999
+    snapshot['wheel']['last']['uncertain'] = False
+    snapshot['wheel']['pending_history'][0]['date'] = 'changed'
+    assert plugin.data == before
+    plugin.save_data('dian115_records', [{'date': '2026-12-05', 'balance': 40}])
+    assert plugin._api_workbench()['records'] == [{'date': '2026-12-05', 'balance': 40}]
+
+
+def test_workbench_uses_only_explicit_account_success_cache_and_clears_on_reinit() -> None:
+    plugin = load().Dian115Sign()
+    info = {'nickname': '测试账户', 'email': 'account@example.test', 'points': 120,
+            'consecutive_signin': 3, 'last_signin_date': '2026-12-04',
+            'token': 'server-token', 'password': 'server-password'}
+    with patch.object(plugin, '_fetch_me', return_value=info) as fetch:
+        assert plugin._api_workbench()['account'] is None
+        fetch.assert_not_called()
+        response = plugin._api_account()
+        assert response == {'code': 0, 'msg': '', 'data': {
+            'nickname': '测试账户', 'email': 'account@example.test', 'points': 120,
+            'consecutive': 3, 'last_signin_date': '2026-12-04'}}
+        account = plugin._api_workbench()['account']
+        assert account == response['data']
+        fetch.assert_called_once_with()
+        response['data']['points'] = 999
+        account['points'] = 888
+        assert plugin._api_workbench()['account']['points'] == 120
+        fetch.return_value = None
+        assert plugin._api_account()['code'] == 1
+        assert plugin._api_workbench()['account']['points'] == 120
+    plugin.init_plugin({'email': 'new@example.test', 'password': 'different'})
+    assert plugin._api_workbench()['account'] is None
+    assert load().Dian115Sign()._api_workbench()['account'] is None
+
+
+def test_workbench_malformed_storage_is_read_only_and_json_serializable() -> None:
+    import copy
+    import json
+
+    plugin = load().Dian115Sign()
+    invalid: Any
+    for invalid in ('legacy', 7, False, {}, [None, 'legacy', 1]):
+        plugin.data = {key: copy.deepcopy(invalid) for key in (
+            'dian115_records', 'dian115_wheel_records', 'dian115_wheel_pending_history')}
+        plugin.data['dian115_wheel_last'] = ['invalid']
+        before = copy.deepcopy(plugin.data)
+        snapshot = plugin._api_workbench()
+        assert snapshot['records'] == [] and snapshot['account'] is None
+        assert snapshot['wheel'] == {'records': [], 'last': None, 'pending_history': []}
+        assert snapshot['error'] == '部分本地数据读取失败或格式无效'
+        json.dumps(snapshot, allow_nan=False)
+        assert plugin.data == before
+    plugin.data = {'dian115_records': [None, {'date': {'invalid': 1}, 'award': float('nan')},
+                                     {'date': '2026-12-04', 'balance': 50}],
+                   'dian115_wheel_records': [{'label': ['invalid'], 'points': float('inf')}]}
+    snapshot = plugin._api_workbench()
+    assert snapshot['records'][0]['balance'] == 50
+    assert snapshot['records'][1] == {'date': None, 'award': None}
+    assert snapshot['wheel']['records'] == [{'label': None, 'points': None}]
+    assert 'error' in snapshot
+    json.dumps(snapshot, allow_nan=False)
+
+
+def test_workbench_storage_errors_are_partial_and_do_not_expose_exception_text() -> None:
+    plugin = load().Dian115Sign()
+    plugin.save_data('dian115_records', [{'date': '2026-12-04', 'balance': 50}])
+    original = plugin.get_data
+    def get(key: str) -> Any:
+        if key == 'dian115_wheel_records':
+            raise RuntimeError('Cookie=secret-token password=secret-password')
+        return original(key)
+    with patch.object(plugin, 'get_data', side_effect=get), patch.object(plugin, 'save_data') as save:
+        snapshot = plugin._api_workbench()
+        save.assert_not_called()
+    assert snapshot['records'] == [{'date': '2026-12-04', 'balance': 50}]
+    assert snapshot['wheel']['records'] == [] and snapshot['error']
+    assert 'secret-token' not in str(snapshot) and 'secret-password' not in str(snapshot)
+
+
+def test_workbench_filters_credentials_from_nested_storage_and_account() -> None:
+    import json
+
+    plugin = load().Dian115Sign()
+    plugin._token, plugin._password = 'secret-token', 'secret-password'
+    plugin._proof, plugin._wheel_proof = 'secret-proof', 'secret-wheel-proof'
+    plugin._proxy = 'http://user:secret-proxy@localhost'
+    credentials = {'token': plugin._token, 'password': plugin._password,
+                   'cookie': 'arbitrary-cookie', 'private_key': {'value': 'private-key'},
+                   'headers': {'Authorization': 'arbitrary-auth'}}
+    plugin.save_data('dian115_records', [{'date': '2026-12-04', 'balance': credentials, **credentials}])
+    plugin.save_data('dian115_wheel_records', [{'label': plugin._token, **credentials}])
+    marker = {'date': '2026-12-04', 'error': f'{plugin._password} {plugin._proof} {plugin._wheel_proof} {plugin._proxy}',
+              **credentials}
+    plugin.save_data('dian115_wheel_last', marker)
+    plugin.save_data('dian115_wheel_pending_history', [marker])
+    with patch.object(plugin, '_fetch_me', return_value={'nickname': plugin._token,
+                                                       'email': 'account@example.test', **credentials}):
+        plugin._api_account()
+    snapshot = plugin._api_workbench()
+    text = json.dumps(snapshot)
+    assert snapshot['account']['email'] == 'account@example.test'
+    assert snapshot['records'][0]['balance'] is None
+    for secret in (plugin._token, plugin._password, plugin._proof, plugin._wheel_proof, plugin._proxy,
+                   'arbitrary-cookie', 'private-key', 'arbitrary-auth'):
+        assert secret not in text
+
+
+def test_render_mode_requires_built_vue_entry_and_preserves_legacy_fallback(tmp_path: Path) -> None:
+    mod = load(legacy_page=False)
+    plugin = mod.Dian115Sign()
+    with patch.object(mod, '__file__', str(tmp_path / '__init__.py')):
+        assert plugin.get_render_mode() == ('vuetify', None)
+        assets = tmp_path / 'dist' / 'assets'
+        assets.mkdir(parents=True)
+        assert plugin.get_render_mode() == ('vuetify', None)
+        (assets / 'remoteEntry.js').write_text('export {};', encoding='utf-8')
+        assert plugin.get_render_mode() == ('vue', 'dist/assets')
+        with patch.object(plugin, '_fetch_me') as fetch, patch.object(plugin, '_wheel_request') as wheel:
+            assert plugin.get_page() == []
+            fetch.assert_not_called()
+            wheel.assert_not_called()
+        with patch.dict(sys.modules, {**mod._test_modules, mod.__name__: mod}):
+            form, defaults = plugin.get_form()
+        assert form and defaults['maximum_wheel'] is False
+        (assets / 'remoteEntry.js').unlink()
+        assert plugin.get_render_mode() == ('vuetify', None)
+        assert plugin.get_page()
+
+
+class _FakeTimer:
+    """替代 threading.Timer：只记录参数，由测试显式触发回调。"""
+
+    created = []
+
+    def __init__(self, delay, function):
+        self.delay = delay
+        self.function = function
+        self.daemon = False
+        self.cancelled = False
+        self.started = False
+        _FakeTimer.created.append(self)
+
+    def start(self):
+        self.started = True
+
+    def cancel(self):
+        self.cancelled = True
+
+
+def _retry_plugin(mod, retry=2, interval=10, notify=True):
+    plugin = mod.Dian115Sign()
+    plugin._token = 'fake'
+    plugin._enabled = True
+    plugin._notify = notify
+    plugin._retry = retry
+    plugin._retry_interval = interval
+    plugin._ensure_token = lambda force=False: True
+    return plugin
+
+
+def test_retry_defaults_and_config_clamping():
+    mod = load()
+    plugin = mod.Dian115Sign()
+    assert plugin._retry == 2 and plugin._retry_interval == 10
+    plugin.init_plugin({'token': 'fake', 'retry': 9, 'retry_interval': 0})
+    assert plugin._retry == 5 and plugin._retry_interval == 1
+    plugin.init_plugin({'token': 'fake', 'retry': -3, 'retry_interval': 999})
+    assert plugin._retry == 0 and plugin._retry_interval == 240
+    plugin.init_plugin({'token': 'fake', 'retry': 'bad', 'retry_interval': None})
+    assert plugin._retry == 2 and plugin._retry_interval == 10
+    with patch.dict(sys.modules, {**mod._test_modules, mod.__name__: mod}):
+        _, defaults = plugin.get_form()
+    assert defaults['retry'] == 2 and defaults['retry_interval'] == 10
+
+
+def test_failed_sign_schedules_interval_retries_and_notifies_once():
+    mod = load()
+    plugin = _retry_plugin(mod)
+    plugin._do_sign = lambda manual=False: {'ok': False, 'msg': '网络波动', 'date': '2026-12-05'}
+    with patch.object(mod.threading, 'Timer', _FakeTimer):
+        _FakeTimer.created = []
+        plugin._sign_job()
+        assert len(_FakeTimer.created) == 1
+        first = _FakeTimer.created[0]
+        assert first.delay == 600 and first.started and not first.cancelled
+        assert plugin._attempts() == 1 and plugin.notices == []
+        first.function()
+        assert len(_FakeTimer.created) == 2 and plugin.notices == []
+        _FakeTimer.created[1].function()
+        # 第 3 次尝试已用尽当日预算（默认 2 次重试），不再安排新定时器。
+        assert len(_FakeTimer.created) == 2
+        assert plugin._attempts() == 3
+    assert len(plugin.notices) == 1
+    assert plugin.notices[0]['title'].startswith('癫影签到失败')
+    assert '已自动重试 2 次（间隔 10 分钟）' in plugin.notices[0]['text']
+    assert plugin.get_data(plugin.RETRY_DATA_KEY) == {'date': '2026-12-05', 'count': 3}
+
+
+def test_zero_retry_fails_immediately_without_timer():
+    mod = load()
+    plugin = _retry_plugin(mod, retry=0)
+    plugin._do_sign = lambda manual=False: {'ok': False, 'msg': '网络波动', 'date': '2026-12-05'}
+    with patch.object(mod.threading, 'Timer', _FakeTimer):
+        _FakeTimer.created = []
+        plugin._sign_job()
+        assert _FakeTimer.created == []
+    assert len(plugin.notices) == 1
+    assert '未自动重试：已设为不重试' in plugin.notices[0]['text']
+
+
+def test_auth_failure_without_password_never_schedules_retry():
+    mod = load()
+    plugin = _retry_plugin(mod)
+    plugin._password = ''
+    plugin._do_sign = lambda manual=False: {'ok': False, 'msg': '登录已失效，请重新登录',
+                                            'date': '2026-12-05'}
+    with patch.object(mod.threading, 'Timer', _FakeTimer):
+        _FakeTimer.created = []
+        plugin._sign_job()
+        assert _FakeTimer.created == []
+    assert '登录态或凭据问题' in plugin.notices[0]['text']
+
+
+def test_stop_service_cancels_pending_retry_and_blocks_fire():
+    mod = load()
+    plugin = _retry_plugin(mod)
+    plugin._do_sign = lambda manual=False: {'ok': False, 'msg': '网络波动', 'date': '2026-12-05'}
+    with patch.object(mod.threading, 'Timer', _FakeTimer):
+        _FakeTimer.created = []
+        plugin._sign_job()
+        pending = _FakeTimer.created[0]
+        plugin.stop_service()
+        assert pending.cancelled and plugin._stopped
+        pending.function()
+        # 已被停用取代的定时器触发时不再执行签到。
+        assert len(_FakeTimer.created) == 1 and plugin._attempts() == 1
+    assert plugin.notices == []
+
+
+def test_config_save_resumes_pending_retry_and_zero_retry_cancels_it():
+    mod = load()
+    plugin = _retry_plugin(mod)
+    plugin._do_sign = lambda manual=False: {'ok': False, 'msg': '网络波动', 'date': '2026-12-05'}
+    with patch.object(mod.threading, 'Timer', _FakeTimer):
+        _FakeTimer.created = []
+        plugin._sign_job()
+        pending = _FakeTimer.created[0]
+        # 保存与重试无关的配置：恢复原定时间的延迟重试。
+        plugin.init_plugin({'token': 'fake', 'enabled': True, 'retry': 2, 'retry_interval': 10})
+        assert pending.cancelled and len(_FakeTimer.created) == 2
+        resumed = _FakeTimer.created[1]
+        assert resumed.started and resumed.delay >= 5
+        # 把重试次数改为 0：待执行的重试直接取消，不再恢复。
+        plugin.init_plugin({'token': 'fake', 'enabled': True, 'retry': 0, 'retry_interval': 10})
+        assert resumed.cancelled and len(_FakeTimer.created) == 2
+
+
+def test_daily_retry_budget_survives_restart():
+    mod = load()
+    first = _retry_plugin(mod)
+    today = __import__('datetime').date.today().isoformat()
+    first._do_sign = lambda manual=False: {'ok': False, 'msg': '网络波动', 'date': today}
+    with patch.object(mod.threading, 'Timer', _FakeTimer):
+        _FakeTimer.created = []
+        first._sign_job()
+        _FakeTimer.created[0].function()
+        _FakeTimer.created[1].function()
+    assert first._attempts() == 3
+    second = _retry_plugin(mod)
+    second.data = first.data
+    second._do_sign = lambda manual=False: {'ok': True, 'date': today}
+    with patch.object(mod.threading, 'Timer', _FakeTimer):
+        _FakeTimer.created = []
+        second._sign_job()
+        assert _FakeTimer.created == []
+    assert second.notices == [] and second._attempts() == 3
+
+
+def test_successful_manual_sign_cancels_pending_retry_and_resets_attempts():
+    mod = load()
+    today = __import__('datetime').date.today().isoformat()
+    plugin = _retry_plugin(mod)
+    plugin._do_sign = lambda manual=False: {'ok': False, 'msg': '网络波动', 'date': today}
+    with patch.object(mod.threading, 'Timer', _FakeTimer):
+        _FakeTimer.created = []
+        plugin._sign_job()
+        pending = _FakeTimer.created[0]
+        plugin._do_sign = lambda manual=False: {'ok': True, 'already': True, 'msg': '今日已签到',
+                                                'date': today, 'balance': 10}
+        plugin._sign_job(manual=True)
+        assert pending.cancelled and len(_FakeTimer.created) == 1
+    assert plugin.get_data(plugin.RETRY_DATA_KEY) is None
+    assert '今日已完成签到，无需重复操作' in plugin.notices[0]['text']
+
+
+def test_api_signin_refuses_concurrent_run_and_never_retries():
+    mod = load()
+    plugin = _retry_plugin(mod)
+    plugin._do_sign = lambda manual=False: {'ok': False, 'msg': '网络波动', 'date': '2026-12-05'}
+    with patch.object(mod.threading, 'Timer', _FakeTimer):
+        _FakeTimer.created = []
+        plugin._sign_lock.acquire()
+        try:
+            busy = plugin._api_signin()
+        finally:
+            plugin._sign_lock.release()
+        assert busy['code'] == 1 and '已有签到任务在执行' in busy['msg']
+        assert _FakeTimer.created == []
+        response = plugin._api_signin()
+        assert response['code'] == 1 and response['msg'] == '网络波动'
+        # 手动按钮只做一次尝试，不进入自动重试队列。
+        assert _FakeTimer.created == []
+    assert plugin.notices == []
