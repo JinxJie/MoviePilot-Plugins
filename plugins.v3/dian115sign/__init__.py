@@ -22,10 +22,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from app.sdk.config import settings
 from app.sdk.logging import logger
-from app.schemas.types import EventType, MessageType as NotificationType
+from app.schemas.types import EventType, NotificationType
 from apscheduler.triggers.cron import CronTrigger
 
-from app.sdk.plugin import _PluginBase
+from app.plugins import _PluginBase
 
 try:
     from curl_cffi import requests as curl_requests
@@ -51,10 +51,10 @@ class Dian115Sign(_PluginBase):
     """
 
     # 插件元信息
-    plugin_name = "癫影自动签到"
-    plugin_desc = "癫影每日自动签到 · 普通签/运气签 · 可选签到后最大抽奖 · 积分统计和结果通知"
+    plugin_name = "癫影签到·焕新版"
+    plugin_desc = "癫影每日自动签到 · 普通签/运气签 · 失败按间隔自动重试 · 签到后可选最大抽奖 · 两页工作台"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/dian115sign.png"
-    plugin_version = "3.0.2"
+    plugin_version = "3.1.0"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "dian115sign_"
@@ -90,6 +90,12 @@ class Dian115Sign(_PluginBase):
     }
     PROOF_RETRY_CODES = ("browser_proof_required", "browser_proof_invalid")
 
+    # 失败重试：次数上限、间隔范围（分钟）与当日尝试计数的存储键
+    RETRY_MAX = 5
+    RETRY_INTERVAL_MIN = 1
+    RETRY_INTERVAL_MAX = 240
+    RETRY_DATA_KEY = "dian115_retry"
+
     # curl_cffi 浏览器指纹回退链：
     # 从各版本都原生支持的老目标开始（0.5.x 只有 chrome99~110/edge/safari；
     # 新版虽有 chrome124+ 但老 libcurl 实现的 TLS 细节可能被 WAF 识别）
@@ -104,7 +110,8 @@ class Dian115Sign(_PluginBase):
         self._lucky_mode = False
         self._cron = "30 9 * * *"
         self._notify = False
-        self._retry = 3
+        self._retry = 2
+        self._retry_interval = 10
         self._proxy = ""
         self._use_system_proxy = True
         self._onlyonce = False
@@ -117,6 +124,13 @@ class Dian115Sign(_PluginBase):
         self._visitor_id = str(uuid.uuid4())
         self._last_error = ""
         self._wheel_lock = threading.Lock()
+        # 失败重试：同一时刻只跑一个签到任务；延迟重试用独立定时器，不占用调度线程。
+        self._sign_lock = threading.Lock()
+        self._retry_timer: Optional[threading.Timer] = None
+        self._retry_next_at = 0.0
+        self._retry_generation = 0
+        self._attempts_today: Optional[Dict[str, Any]] = None
+        self._stopped = False
         self._wheel_session_id = ""
         self._wheel_signature_version = 1
         self._maximum_wheel = False
@@ -124,10 +138,15 @@ class Dian115Sign(_PluginBase):
         self._wheel_key = None
         self._wheel_proof = ""
         self._wheel_skew = 0
+        self._account_cache: Optional[Dict[str, Any]] = None
 
     # ======================== 配置项声明 ========================
 
     def init_plugin(self, config: dict = None):
+        # 保存配置时宿主会在同一实例上重新初始化：解除停止标记，并记住此前安排的延迟重试。
+        resume_at = self._cancel_retry()
+        self._stopped = False
+        self._account_cache = None
         if config:
             self._enabled = config.get("enabled") or False
             self._token = self._extract_token((config.get("token") or "").strip())
@@ -141,12 +160,16 @@ class Dian115Sign(_PluginBase):
             self._cron = config.get("cron") or "30 9 * * *"
             self._notify = config.get("notify")
             self._notify = False if self._notify is None else self._notify
-            self._retry = config.get("retry")
-            self._retry = 3 if self._retry is None else int(self._retry)
+            self._retry = self._clamp_int(config.get("retry"), 2, 0, self.RETRY_MAX)
+            self._retry_interval = self._clamp_int(
+                config.get("retry_interval"), 10, self.RETRY_INTERVAL_MIN, self.RETRY_INTERVAL_MAX)
             self._use_system_proxy = config.get("use_system_proxy")
             self._use_system_proxy = True if self._use_system_proxy is None else bool(self._use_system_proxy)
             self._proxy = (config.get("proxy") or "").strip()
             self._onlyonce = config.get("onlyonce") or False
+            # 改动与重试无关的配置（如通知开关）不应让已安排的延迟重试失效。
+            if resume_at and self._enabled and self._retry > 0:
+                self._arm_retry(max(5.0, resume_at - time.time()), "配置已更新，恢复待执行的重试")
 
             # 手动立即运行一次
             if self._onlyonce:
@@ -168,10 +191,20 @@ class Dian115Sign(_PluginBase):
             "cron": self._cron,
             "notify": self._notify,
             "retry": self._retry,
+            "retry_interval": self._retry_interval,
             "proxy": getattr(self, "_proxy", ""),
             "use_system_proxy": getattr(self, "_use_system_proxy", True),
             "onlyonce": self._onlyonce,
         })
+
+    @staticmethod
+    def _clamp_int(value: Any, default: int, low: int, high: int) -> int:
+        """把配置值收进 [low, high]；缺失或无法解析时取默认值。"""
+        try:
+            number = int(float(value))
+        except (TypeError, ValueError, OverflowError):
+            return default
+        return max(low, min(high, number))
 
     @property
     def _mode(self) -> str:
@@ -275,6 +308,12 @@ class Dian115Sign(_PluginBase):
                 "methods": ["GET"],
                 "auth": "bear",
             },
+            {
+                "path": "/workbench",
+                "endpoint": self._api_workbench,
+                "methods": ["GET"],
+                "auth": "bear",
+            },
         ]
 
     def get_service(self) -> List[Dict[str, Any]]:
@@ -292,15 +331,22 @@ class Dian115Sign(_PluginBase):
         return []
 
     def stop_service(self):
-        pass
+        """停用或重载插件：取消待执行的延迟重试，并拦截之后触发的签到。"""
+        self._stopped = True
+        self._cancel_retry()
 
     def _api_signin(self) -> Dict[str, Any]:
-        """API：立即签到"""
+        """API：立即签到（单次尝试，不安排重试）"""
         if not self._token and not self._has_password():
             return {"code": 1, "msg": "未配置 Token 或邮箱密码"}
-        if not self._ensure_token():
-            return {"code": 1, "msg": self._last_error or "登录失败"}
-        result = self._do_sign(manual=True)
+        if not self._sign_lock.acquire(blocking=False):
+            return {"code": 1, "msg": "已有签到任务在执行，请稍后刷新本地数据查看结果"}
+        try:
+            if not self._ensure_token():
+                return {"code": 1, "msg": self._last_error or "登录失败"}
+            result = self._do_sign(manual=True)
+        finally:
+            self._sign_lock.release()
         code = 0 if result.get("ok") else 1
         msg = result.get("msg") or ("成功" if result.get("ok") else "失败")
         return {"code": code, "msg": msg, "data": {k: v for k, v in result.items() if k not in ("ok", "msg")}}
@@ -310,13 +356,101 @@ class Dian115Sign(_PluginBase):
         info = self._fetch_me()
         if info is None:
             return {"code": 1, "msg": "获取失败，请检查 Token"}
-        return {"code": 0, "msg": "", "data": {
+        data = {
             "nickname": info.get("nickname"),
             "email": info.get("email"),
             "points": info.get("points"),
             "consecutive": info.get("consecutive_signin"),
             "last_signin_date": info.get("last_signin_date"),
-        }}
+        }
+        self._account_cache = data.copy()
+        return {"code": 0, "msg": "", "data": data}
+
+    def _api_workbench(self) -> Dict[str, Any]:
+        """只读本地快照；页面加载不登录、不查询站点，也不执行签到或抽奖。"""
+        errors: List[bool] = []
+        secrets = [value for value in (self._token, self._password, self._proxy,
+                                       self._proof, self._wheel_proof)
+                   if isinstance(value, str) and value]
+
+        def read(key: str) -> Any:
+            try:
+                return self.get_data(key)
+            except Exception:
+                errors.append(True)
+                return None
+
+        def fields(row: Any, names: Tuple[str, ...]) -> Optional[Dict[str, Any]]:
+            if not isinstance(row, dict):
+                errors.append(True)
+                return None
+            result = {}
+            for name in names:
+                if name not in row:
+                    continue
+                value = row[name]
+                if value is not None and not isinstance(value, (str, int, float, bool)):
+                    errors.append(True)
+                    value = None
+                if isinstance(value, float) and not float("-inf") < value < float("inf"):
+                    errors.append(True)
+                    value = None
+                if isinstance(value, str):
+                    for secret in secrets:
+                        value = value.replace(secret, "[已隐藏]")
+                result[name] = value
+            return result
+
+        def rows(value: Any, names: Tuple[str, ...]) -> List[Dict[str, Any]]:
+            if value is None:
+                return []
+            if not isinstance(value, list):
+                errors.append(True)
+                return []
+            return [item for row in value if (item := fields(row, names)) is not None]
+
+        records = rows(read("dian115_records"), (
+            "date", "time", "success", "already", "award", "balance", "streak", "mode", "tier", "multiplier"))
+        records.sort(key=lambda row: (str(row.get("date") or ""), str(row.get("time") or "")), reverse=True)
+        account = fields(self._account_cache, (
+            "nickname", "email", "points", "consecutive", "last_signin_date")) if self._account_cache is not None else None
+        marker_fields = ("date", "status", "error", "uncertain", "blocked", "rejected", "used_before",
+                         "points_before", "reserved_used", "budget_before", "cost")
+        last = read("dian115_wheel_last")
+        snapshot = {
+            "records": records,
+            "account": account,
+            "enabled": bool(self._enabled),
+            "lucky_mode": bool(self._lucky_mode),
+            "maximum_wheel": bool(self._maximum_wheel),
+            "cron": self._cron,
+            "today": datetime.now().strftime("%Y-%m-%d"),
+            "configured": bool(self._token or self._has_password()),
+            "running": self._sign_lock.locked(),
+            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "retry": self._retry_snapshot(),
+            "wheel": {
+                "records": rows(read("dian115_wheel_records"), ("date", "cost", "label", "points", "vip_days")),
+                "last": fields(last, marker_fields) if last is not None else None,
+                "pending_history": rows(read("dian115_wheel_pending_history"), marker_fields),
+            },
+        }
+        if errors:
+            snapshot["error"] = "部分本地数据读取失败或格式无效"
+        return snapshot
+
+    def _retry_snapshot(self) -> Dict[str, Any]:
+        """只读的失败重试状态：配置值、当日已尝试次数与待执行重试的时间。"""
+        next_at = None
+        if self._retry_next_at > time.time():
+            next_at = datetime.fromtimestamp(self._retry_next_at).strftime("%Y-%m-%d %H:%M")
+        return {
+            "count": self._retry,
+            "interval": self._retry_interval,
+            "budget": self._retry + 1,
+            "attempts": self._attempts(),
+            "next_at": next_at,
+        }
 
     # ======================== HTTP 客户端 ========================
 
@@ -1201,15 +1335,121 @@ class Dian115Sign(_PluginBase):
 
     # ======================== 定时任务 ========================
 
-    def _sign_job(self, manual: bool = False):
-        """定时签到任务入口"""
+    def _attempts(self) -> int:
+        """当日已尝试次数（首次 + 重试）；按日期缓存，跨日自动归零。"""
+        today = datetime.now().strftime("%Y-%m-%d")
+        state = self._attempts_today
+        if not isinstance(state, dict) or state.get("date") != today:
+            stored = None
+            try:
+                stored = self.get_data(self.RETRY_DATA_KEY)
+            except Exception as e:
+                logger.warning(f"癫影读取当日重试次数失败：{type(e).__name__}")
+            count = 0
+            if isinstance(stored, dict) and stored.get("date") == today:
+                count = self._clamp_int(stored.get("count"), 0, 0, 99)
+            state = {"date": today, "count": count}
+            self._attempts_today = state
+        return int(state["count"])
+
+    def _save_attempts(self, state: Optional[Dict[str, Any]]) -> None:
+        try:
+            self.save_data(self.RETRY_DATA_KEY, state)
+        except Exception as e:
+            # 存储失败只影响重启后的次数延续，进程内仍按内存计数限制重试。
+            logger.warning(f"癫影保存当日重试次数失败：{type(e).__name__}")
+
+    def _bump_attempts(self) -> int:
+        state = self._attempts_today
+        state["count"] = int(state["count"]) + 1
+        self._save_attempts(dict(state))
+        return int(state["count"])
+
+    def _reset_attempts(self) -> None:
+        self._attempts_today = {"date": datetime.now().strftime("%Y-%m-%d"), "count": 0}
+        self._save_attempts(None)
+
+    def _cancel_retry(self) -> float:
+        """取消待执行的延迟重试，返回原定触发时间（没有则返回 0）。"""
+        self._retry_generation += 1
+        pending_at, self._retry_next_at = self._retry_next_at, 0.0
+        timer, self._retry_timer = self._retry_timer, None
+        if timer is not None:
+            timer.cancel()
+        return pending_at
+
+    def _arm_retry(self, delay_seconds: float, log: str) -> None:
+        generation = self._retry_generation
+        self._retry_next_at = time.time() + delay_seconds
+
+        def _fire():
+            # 已被新一轮签到、配置保存或停用取代的旧定时器不再执行。
+            if generation != self._retry_generation or self._stopped:
+                return
+            self._retry_next_at = 0.0
+            self._retry_timer = None
+            self._sign_job(retrying=True)
+
+        timer = threading.Timer(delay_seconds, _fire)
+        timer.daemon = True
+        self._retry_timer = timer
+        timer.start()
+        logger.info(log)
+
+    def _schedule_retry(self, attempt: int, msg: str) -> bool:
+        """失败后按间隔安排一次延迟重试；当日尝试（首次 + 重试）用尽即停。"""
+        budget = self._retry + 1
+        if self._stopped or self._retry <= 0 or attempt >= budget:
+            return False
+        delay_seconds = max(60, self._retry_interval * 60)
+        self._cancel_retry()
+        self._arm_retry(
+            delay_seconds,
+            f"癫影第 {attempt} 次签到失败：{msg}，{delay_seconds // 60} 分钟后重试"
+            f"（当日尝试 {attempt}/{budget}）",
+        )
+        return True
+
+    def _failure_is_final(self, msg: str) -> bool:
+        """凭据错误、或没有邮箱密码可续期时的登录态失效：重试也无法解决。"""
+        auth_dead = any(k in msg for k in ("登录已失效", "登录已被吊销", "请先登录", "未登录"))
+        cred_dead = any(k in msg for k in ("邮箱或密码错误", "password_mismatch", "turnstile", "人机验证"))
+        return cred_dead or (auth_dead and not self._has_password())
+
+    def _sign_job(self, manual: bool = False, retrying: bool = False):
+        """签到任务入口：定时、手动、延迟重试各执行一次尝试，同一时刻只跑一个。"""
+        if self._stopped:
+            logger.info("癫影签到：插件已停止，取消本次签到")
+            return
         if not self._token and not self._has_password():
             logger.warning("癫影签到：未配置 Token 或邮箱密码，无法执行签到")
             return
         # 手动测试不要求「启用插件」开关
         if not manual and not self._enabled:
             return
-        logger.info(f"癫影自动签到开始（{'手动' if manual else '定时'}），模式：{'运气签' if self._mode == self.SIGN_MODE_LUCKY else '普通签'}")
+        if not self._sign_lock.acquire(blocking=False):
+            logger.info("癫影签到：已有签到任务在执行，跳过本次触发")
+            return
+        try:
+            self._sign_attempt(manual=manual, retrying=retrying)
+        finally:
+            self._sign_lock.release()
+
+    def _sign_attempt(self, manual: bool, retrying: bool) -> None:
+        budget = self._retry + 1
+        if not retrying:
+            # 新一轮签到取代此前安排的重试；手动触发视为重新开始，重新计数。
+            self._cancel_retry()
+            if manual:
+                self._reset_attempts()
+        attempts = self._attempts()
+        if attempts >= budget:
+            logger.info(f"癫影当日尝试已达 {attempts} 次上限，今日不再重试")
+            return
+        attempt = self._bump_attempts()
+        trigger = "手动" if manual else ("重试" if retrying else "定时")
+        logger.info(f"癫影自动签到开始（{trigger}，当日第 {attempt}/{budget} 次），"
+                    f"模式：{'运气签' if self._mode == self.SIGN_MODE_LUCKY else '普通签'}")
 
         if not self._ensure_token():
             result = {
@@ -1217,41 +1457,44 @@ class Dian115Sign(_PluginBase):
                 "msg": self._last_error or "登录失败",
                 "date": datetime.now().strftime("%Y-%m-%d"),
             }
-            logger.error(f"癫影签到最终失败：{result['msg']}")
+        else:
+            result = self._do_sign(manual=manual)
+            msg = str(result.get("msg") or "")
+            # 登录态失效且配了邮箱密码：立即重新登录再试一次，不必等到下一个间隔。
+            auth_dead = any(k in msg for k in ("登录已失效", "登录已被吊销", "请先登录", "未登录"))
+            if not result.get("ok") and auth_dead and self._has_password():
+                if self._ensure_token(force=True):
+                    logger.info("癫影已重新登录，重试签到")
+                    result = self._do_sign(manual=manual)
+                else:
+                    result = {
+                        "ok": False,
+                        "msg": self._last_error or "重新登录失败",
+                        "date": datetime.now().strftime("%Y-%m-%d"),
+                    }
+
+        if not result.get("ok"):
+            msg = str(result.get("msg") or "")
+            if self._failure_is_final(msg):
+                result["stop_reason"] = "登录态或凭据问题，重试也无法解决"
+                logger.error(f"癫影签到最终失败（{result['stop_reason']}）：{msg}")
+            elif self._schedule_retry(attempt, msg):
+                # 等延迟重试出最终结果再通知，避免同一次签到连发多条。
+                return
+            else:
+                result["stop_reason"] = ("插件已停止" if self._stopped else
+                                         "已设为不重试" if self._retry <= 0 else "今日重试次数已用尽")
+                logger.error(f"癫影签到最终失败（{result['stop_reason']}）：{msg}")
+            result["attempts"] = attempt
             if self._notify:
                 self._send_notify(result)
             return
 
-        max_retry = max(int(self._retry or 0), 0)
-        result = {}
-        for attempt in range(max_retry + 1):
-            result = self._do_sign(manual=manual)
-            if result.get("ok"):
-                break
-            msg = str(result.get("msg") or "")
-            auth_dead = any(k in msg for k in ("登录已失效", "登录已被吊销", "请先登录", "未登录"))
-            cred_dead = any(k in msg for k in ("邮箱或密码错误", "password_mismatch", "turnstile", "人机验证"))
-            if auth_dead and self._has_password():
-                if self._ensure_token(force=True):
-                    logger.info("癫影已重新登录，重试签到")
-                    result = self._do_sign(manual=manual)
-                    if result.get("ok"):
-                        break
-                logger.error(f"癫影签到停止：{result.get('msg')}")
-                break
-            if auth_dead or cred_dead:
-                logger.error(f"癫影签到停止：{msg}")
-                break
-            if attempt < max_retry:
-                logger.warning(f"癫影第 {attempt + 1} 次签到失败：{result.get('msg')}，稍后重试")
-                time.sleep(60)
+        logger.info(f"癫影签到完成：{result.get('msg')}")
+        # 成功或已签到即清空当日重试预算。
+        self._reset_attempts()
 
-        if result.get("ok"):
-            logger.info(f"癫影签到完成：{result.get('msg')}")
-        else:
-            logger.error(f"癫影签到最终失败：{result.get('msg')}")
-
-        if result.get("ok") and getattr(self, "_maximum_wheel", False):
+        if getattr(self, "_maximum_wheel", False):
             result["wheel"] = self._wheel_run()
             result["wheel_points"] = None
             wheel_date = result["wheel"].get("date") or datetime.now().strftime("%Y-%m-%d")
@@ -1334,10 +1577,15 @@ class Dian115Sign(_PluginBase):
                 f"🕒 {now}",
             ])
         else:
+            attempts = max(int(result.get("attempts") or 1), 1)
+            if attempts > 1:
+                retry_line = f"🔁 已自动重试 {attempts - 1} 次（间隔 {self._retry_interval} 分钟），今日不再重试"
+            else:
+                retry_line = f"🔁 未自动重试：{result.get('stop_reason') or '未安排重试'}"
             title = f"癫影签到失败（{today}）"
             text = "\n".join([
                 f"❌ 失败原因：{result.get('msg') or '未知'}",
-                f"🔁 已重试 {max(int(self._retry or 0), 0)} 次",
+                retry_line,
                 "",
                 f"⚠️ 请检查 Token 是否有效或网络是否可达",
                 "",
@@ -1397,8 +1645,16 @@ class Dian115Sign(_PluginBase):
 
     # ======================== 页面渲染 ========================
 
+    @staticmethod
+    def get_render_mode() -> Tuple[str, Optional[str]]:
+        """存在 Vue 联邦入口时启用新版页面，否则使用传统表单和页面。"""
+        entry = os.path.join(os.path.dirname(__file__), "dist", "assets", "remoteEntry.js")
+        return ("vue", "dist/assets") if os.path.isfile(entry) else ("vuetify", None)
+
     def get_page(self) -> List[dict]:
         """统计页面：账号信息 KPI + 本月签到记录"""
+        if self.get_render_mode()[0] == "vue":
+            return []
         records = sorted(self._records, key=lambda r: str(r.get("date")), reverse=True)
         me = None
         if self._token:
