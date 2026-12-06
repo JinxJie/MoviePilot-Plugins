@@ -36,14 +36,16 @@ class Base:
 
 def load(proxy: Any = None, legacy_page: bool = True) -> Any:
     modules = {name: types.ModuleType(name) for name in (
-        "app", "app.plugins", "app.sdk", "app.sdk.config", "app.sdk.logging",
+        "app", "app.plugins", "app.sdk", "app.sdk.config", "app.sdk.logging", "app.sdk.plugin",
         "app.schemas", "app.schemas.types", "apscheduler", "apscheduler.triggers",
         "apscheduler.triggers.cron")}
     modules["app.plugins"]._PluginBase = Base
+    modules["app.sdk.plugin"]._PluginBase = Base
     modules["app.sdk.config"].settings = types.SimpleNamespace(PROXY=proxy)
     modules["app.sdk.logging"].logger = types.SimpleNamespace(
         info=lambda *a: None, warning=lambda *a: None, error=lambda *a: None, debug=lambda *a: None)
     modules["app.schemas.types"].EventType = types.SimpleNamespace(PluginAction="plugin")
+    modules["app.schemas.types"].MessageType = types.SimpleNamespace(Plugin="plugin")
     modules["app.schemas.types"].NotificationType = types.SimpleNamespace(Plugin="plugin")
     modules["apscheduler.triggers.cron"].CronTrigger = types.SimpleNamespace(from_crontab=lambda x: x)
     with patch.dict(sys.modules, modules):
