@@ -205,3 +205,9 @@ yarn.lock
 !plugins.v3/qingwawheel/frontend/build/remote-entry.html
 !plugins.v3/qingwawheel/frontend/src/lib/
 !plugins.v3/qingwawheel/frontend/src/lib/**
+
+# PandaPTWheel Vue federation source files
+!plugins.v3/pandaptwheel/frontend/build/
+!plugins.v3/pandaptwheel/frontend/build/remote-entry.html
+!plugins.v3/pandaptwheel/frontend/src/lib/
+!plugins.v3/pandaptwheel/frontend/src/lib/**

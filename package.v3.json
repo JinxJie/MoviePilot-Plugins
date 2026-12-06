@@ -141,5 +141,19 @@
     "history": {
       "v3.0.0": "首发 V3 Vue 联邦插件：总览、统计、抽奖记录与任务设置四页工作台，竹青配色与青蛙转盘图标；单抽及官方 5/10 连抽，选择连抽自动同步每轮上限，批量与上限冲突时明确拒绝而非静默降级；运行日志记录每批提交、确认奖品与结束原因；独立蝌蚪账本与正绿负红盈亏展示；付费提交前持久化待核对标记，超时、响应不完整或存储失败时停止后续提交并提供人工核对；站点中奖记录只读分页，读取失败保留缓存与错误提示；适配官方 App 满幅、安全区与主题跟随。"
     }
+  },
+  "PandaPTWheel": {
+    "name": "PANDA幸运大转盘·焕新版",
+    "description": "PANDA 幸运大转盘焕新版：Vue 四页工作台（总览/统计/站点记录/任务设置），支持单抽及官方 10/20/50/100 连抽、魔力护栏、余额与结果复核、累计奖品统计、通知及 Cron 定时运行；配色取自 pandapt.net 站点天蓝与竹青，支持站点管理或手动填写 Cookie 二选一，并适配 MoviePilot App。抽奖会消耗站点魔力。",
+    "labels": "PANDA,抽奖,自动化,魔力",
+    "version": "3.0.0",
+    "icon": "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/pandaptwheel.png",
+    "author": "JinxJie",
+    "level": 2,
+    "release": true,
+    "system_version": ">=3.0.0",
+    "history": {
+      "v3.0.0": "首发 V3 Vue 联邦工作台：PANDA 单抽及官方 10/20/50/100 连抽、余额和魔力消耗护栏、按站点明细记账、结果不明时复核后归档并继续、奖品统计与通知、手动/Cron 运行；配色取自 pandapt.net 站点天蓝与竹青并加入竹子点缀，熊猫图标对齐站点萌系风格；Cookie 支持站点管理或手动填写二选一；提供总览、统计、站点记录和任务设置四页并适配 MoviePilot App。"
+    }
   }
 }
