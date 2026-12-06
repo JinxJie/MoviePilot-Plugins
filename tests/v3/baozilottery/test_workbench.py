@@ -2,6 +2,8 @@
 
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from .test_native import module, plugin
 
 
@@ -70,6 +72,34 @@ def _seed(obj, *, pending=False, unknown_guard=False):
         obj.save_data("unknown_mail_guard", True)
     return obj
 
+
+
+@pytest.mark.parametrize("rounds", [0, 1, 60, 61, 199, 200, 205])
+def test_workbench_snapshot_returns_all_retained_records_newest_first(rounds):
+    obj, _ = plugin([])
+    obj.save_data(
+        "history",
+        [
+            {
+                "sequence": number,
+                "time": "2026-12-04T10:00:00+08:00",
+                "count": 1,
+                "cost": 100,
+                "magic": 0,
+                "prizes": [["谢谢参与", 1]],
+            }
+            for number in range(1, rounds + 1)
+        ],
+    )
+    obj._session = MagicMock(side_effect=AssertionError("工作台轮询不得访问站点"))
+
+    snapshot = obj._build_workbench_snapshot()
+
+    assert snapshot["scope"]["limit"] == 200
+    assert [item["number"] for item in snapshot["records"]] == list(
+        range(rounds, max(0, rounds - 200), -1),
+    )
+    obj._session.assert_not_called()
 
 def test_workbench_snapshot_is_local_only_and_summarizes_history():
     obj, _session = plugin([])
