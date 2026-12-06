@@ -1509,7 +1509,13 @@ def test_failed_sign_schedules_interval_retries_and_notifies_once():
     assert len(plugin.notices) == 1
     assert plugin.notices[0]['title'].startswith('癫影签到失败')
     assert '已自动重试 2 次（间隔 10 分钟）' in plugin.notices[0]['text']
-    assert plugin.get_data(plugin.RETRY_DATA_KEY) == {'date': '2026-12-05', 'count': 3}
+    # 重试次数按宿主当天日期归档，不能在测试里写死日期。
+    from datetime import datetime as _dt
+
+    assert plugin.get_data(plugin.RETRY_DATA_KEY) == {
+        'date': _dt.now().strftime('%Y-%m-%d'),
+        'count': 3,
+    }
 
 
 def test_zero_retry_fails_immediately_without_timer():
