@@ -199,3 +199,9 @@ yarn.lock
 !plugins.v3/nodeseek/frontend/src/lib/api.ts
 !plugins.v3/nodeseek/frontend/src/lib/hostEnv.ts
 !plugins.v3/nodeseek/frontend/src/lib/hostEnv.spec.ts
+
+# QingWaWheel Vue federation source files
+!plugins.v3/qingwawheel/frontend/build/
+!plugins.v3/qingwawheel/frontend/build/remote-entry.html
+!plugins.v3/qingwawheel/frontend/src/lib/
+!plugins.v3/qingwawheel/frontend/src/lib/**

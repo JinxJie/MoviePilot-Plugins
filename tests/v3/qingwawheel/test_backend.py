@@ -1,0 +1,918 @@
+"""Real-host offline regressions; every HTTP request is replaced locally."""
+
+import inspect
+import json
+import threading
+from copy import deepcopy
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import app.plugins.qingwawheel as module
+import pytest
+from app.plugins.qingwawheel import QingWaWheel
+from app.plugins.qingwawheel.helpers import (
+    BATCH_OPTIONS,
+    AccountingError,
+    load_site_credentials,
+    parse_page,
+    parse_prizes,
+)
+from app.sdk.plugin import _PluginBase
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+
+def response(payload=None, text="", status=200):
+    return Mock(status_code=status, text=text, json=Mock(return_value=payload))
+
+
+@pytest.fixture
+def plugin(monkeypatch):
+    obj = QingWaWheel()
+    store = {}
+    obj.get_data = lambda key: deepcopy(store.get(key))
+    obj.save_data = lambda key, value: store.update({key: deepcopy(value)})
+    obj.update_config = Mock()
+    obj.post_message = Mock()
+    obj._site_service = Mock(return_value={"cookie": "test=value", "ua": "test-UA"})
+    obj.init_plugin({"notify": False, "grand_stop": False, "max_count": 1})
+    client = Mock()
+    client.get_res.return_value = response(text="当前用户拥有蝌蚪：153892.3<br>每次抽奖需要蝌蚪：2500")
+    client.post_res.return_value = response({"ret": 0, "data": {"prize_text": "蝌蚪 800", "duration": 1200}})
+    monkeypatch.setattr(module, "RequestUtils", Mock(return_value=client))
+    return obj
+
+
+@pytest.fixture
+def deferred(monkeypatch):
+    threads = []
+
+    class Thread:
+        def __init__(self, target, args, **kwargs):
+            self.target, self.args = target, args
+            self.live = False
+            threads.append(self)
+
+        def start(self):
+            self.live = True
+
+        def is_alive(self):
+            return self.live
+
+        def join(self, timeout=None):
+            pass
+
+        def run(self):
+            try:
+                self.target(*self.args)
+            finally:
+                self.live = False
+
+    monkeypatch.setattr(module.threading, "Thread", Thread)
+    return threads
+
+
+def run(plugin, deferred):
+    assert plugin._api_workbench_start()["success"]
+    deferred[-1].run()
+    return plugin._api_workbench()
+
+
+def test_metadata_and_local_contract(plugin):
+    assert isinstance(plugin, _PluginBase)
+    assert plugin.plugin_version == "3.0.0"
+    assert plugin.plugin_config_prefix == "qingwawheel_"
+    assert plugin.get_render_mode() == ("vue", "dist/assets")
+    form, defaults = plugin.get_form()
+    assert defaults["clean_mail"] is False
+    assert defaults["batch_size"] == 1
+    assert defaults["enabled"] is defaults["onlyonce"] is False
+    assert defaults["max_count"] == 1
+    assert defaults["reserve_beans"] == 2500
+    assert plugin._api_workbench()["rules"] == {
+        "vip_conversion_bonus": 250000,
+        "badge_conversion_bonus": 100000,
+        "rename_stacks": False,
+        "rainbow_stacks": True,
+    }
+    assert defaults["cookie_source"] == "site"
+    assert defaults["cookie"] == ""
+    assert set(defaults) >= {
+        "enabled",
+        "cron",
+        "interval",
+        "max_count",
+        "reserve_beans",
+        "notify",
+        "notify_interval",
+        "grand_stop",
+        "gambler_mode",
+        "big_prize_keywords",
+        "onlyonce",
+        "stop_current",
+        "batch_size",
+        "cookie_source",
+        "cookie",
+    }
+    plugin._site_service.side_effect = AssertionError("Local GET must not resolve credentials")
+    json.dumps((form, defaults, plugin.get_page(), plugin._api_workbench()))
+    assert not module.RequestUtils.called
+    assert plugin._api_workbench()["total"] == {"rounds": 0, "count": 0, "cost": 0, "earned": 0, "pnl": 0, "wins": 0}
+    assert plugin.get_sidebar_nav() == [
+        {
+            "nav_key": "main",
+            "title": "青蛙 工作台",
+            "icon": "mdi-ferris-wheel",
+            "section": "organize",
+            "permission": "manage",
+            "order": 23,
+        }
+    ]
+
+
+def test_api_registration_and_dispatch(plugin, deferred):
+    app = FastAPI()
+    routes = plugin.get_api()
+    assert {route["path"] for route in routes} == {
+        "/workbench",
+        "/workbench/start",
+        "/workbench/stop",
+        "/workbench/refresh",
+        "/workbench/resolve",
+    }
+    for route in routes:
+        assert route["auth"] == "bear"
+        if route["path"] not in ("/workbench/refresh", "/workbench/resolve"):
+            assert not inspect.signature(route["endpoint"]).parameters
+        app.add_api_route(route["path"], route["endpoint"], methods=route["methods"])
+    with TestClient(app) as client:
+        assert client.get("/workbench").json()["state"] == "idle"
+        assert client.post("/workbench/start").json()["success"]
+        assert not client.post("/workbench/start").json()["success"]
+        assert client.get("/workbench/start").status_code == 405
+        assert client.post("/workbench/stop").json()["success"]
+    deferred[0].run()
+    assert not module.RequestUtils.called
+
+
+def test_single_exact_request_and_ledger(plugin, deferred):
+    snapshot = run(plugin, deferred)
+    client = module.RequestUtils.return_value
+    client.post_res.assert_called_once_with(
+        "https://www.qingwapt.com/plugin/lucky-draw", data={}, allow_redirects=False
+    )
+    assert snapshot["total"] == {"rounds": 1, "count": 1, "cost": 2500, "earned": 800, "pnl": -1700, "wins": 1}
+    assert snapshot["balance"]["value"] == pytest.approx(152192.3)
+    assert snapshot["cost_per_draw"] == 2500
+    assert snapshot["records"][0]["prizes"]["蝌蚪 800"]["count"] == 1
+    assert snapshot["outcome_unknown"] is None
+    assert snapshot["today"] == snapshot["retained"] == snapshot["total"]
+    assert snapshot["daily"][0]["pnl"] == -1700
+    assert snapshot["scope"]["rounds"] == 1
+    assert snapshot["state"] == "idle"
+
+
+@pytest.mark.parametrize("size", [5, 10])
+def test_all_confirmed_batch_options(plugin, deferred, size):
+    plugin.init_plugin({"batch_size": size, "max_count": size, "notify": False, "grand_stop": False})
+    client = module.RequestUtils.return_value
+    client.post_res.return_value = response({"ret": 0, "data": {"prize_text": "<br>".join(["蝌蚪 800"] * size)}})
+    snapshot = run(plugin, deferred)
+    client.post_res.assert_called_once_with(
+        "https://www.qingwapt.com/plugin/lucky-draw-bulk", data={"option": BATCH_OPTIONS[size]}, allow_redirects=False
+    )
+    assert snapshot["total"]["count"] == size
+    assert snapshot["total"]["cost"] == size * 2500
+    assert snapshot["total"]["earned"] == size * 800
+
+
+def test_batch_mapping_matches_verified_site_options():
+    assert BATCH_OPTIONS == {5: "0", 10: "1"}
+
+
+@pytest.mark.parametrize("size", [5, 10])
+def test_bulk_accounts_only_current_response_not_unrelated_records(plugin, deferred, size):
+    plugin.init_plugin({"batch_size": size, "max_count": size, "notify": False, "grand_stop": False})
+    site = module.RequestUtils.return_value
+    raw = "<br>".join(["蝌蚪 2500", "蝌蚪 50000", "徽章 冬(动态)"] + ["谢谢参与"] * (size - 3))
+    site.post_res.return_value = response({"ret": 0, "data": {"prize_text": raw}})
+    snapshot = run(plugin, deferred)
+    assert snapshot["total"] == {
+        "rounds": 1,
+        "count": size,
+        "cost": size * 2500,
+        "earned": 52500,
+        "wins": 3,
+        "pnl": 52500 - size * 2500,
+    }
+    assert snapshot["outcome_unknown"] is None
+    site.get_res.assert_called_once_with("https://www.qingwapt.com/plugin/lucky-draw", allow_redirects=False)
+
+
+def test_resolve_does_not_attach_unrelated_recent_prizes(plugin, deferred):
+    site = module.RequestUtils.return_value
+    site.post_res.side_effect = TimeoutError("lost")
+    assert run(plugin, deferred)["outcome_unknown"]
+    site.get_res.reset_mock()
+    site.get_res.return_value = response({"code": 0, "data": [{"result": "蝌蚪 50000"}]})
+    assert plugin._api_workbench_resolve(module.ResolveRequest(consumed=True))["success"]
+    snapshot = plugin._api_workbench()
+    assert snapshot["total"]["cost"] == 2500
+    assert snapshot["total"]["earned"] == 0
+    assert snapshot["outcome_unknown"] is None
+    site.get_res.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [None, {}, {"ret": False}, {"ret": "0"}, {"ret": 0, "data": {}}, {"ret": 0, "data": {"prize_text": "未知奖品"}}],
+)
+def test_ambiguous_response_persists_guard_across_reload(plugin, deferred, bad):
+    client = module.RequestUtils.return_value
+    client.post_res.return_value = response(bad)
+    snapshot = run(plugin, deferred)
+    assert snapshot["outcome_unknown"]["count"] == 1
+    assert snapshot["total"]["count"] == 0
+    assert snapshot["balance"]["value"] is None
+    plugin.init_plugin({"notify": False, "onlyonce": True})
+    assert len(deferred) == 1
+    assert not plugin._api_workbench_start()["success"]
+    other = QingWaWheel()
+    other.get_data = plugin.get_data
+    assert not other._api_workbench_start()["success"]
+    client.post_res.assert_called_once()
+
+
+def test_lost_post_and_stop_never_retry(plugin, deferred):
+    module.RequestUtils.return_value.post_res.side_effect = TimeoutError("Cookie=secret")
+    snapshot = run(plugin, deferred)
+    assert snapshot["outcome_unknown"]
+    assert "secret" not in json.dumps(snapshot)
+    plugin._api_workbench_stop()
+    assert not plugin._api_workbench_start()["success"]
+    module.RequestUtils.return_value.post_res.assert_called_once()
+
+
+def test_explicit_refusal_clears_pending_without_false_cost(plugin, deferred):
+    module.RequestUtils.return_value.post_res.return_value = response({"ret": 1, "msg": "余额不足"})
+    snapshot = run(plugin, deferred)
+    assert snapshot["total"]["cost"] == 0
+    assert snapshot["outcome_unknown"] is None
+    assert "余额不足" in snapshot["error"]
+    module.RequestUtils.return_value.post_res.assert_called_once()
+
+
+def test_manual_resolution_of_unknown_outcome(plugin, deferred):
+    plugin.init_plugin({"batch_size": 10, "max_count": 10, "notify": False})
+    module.RequestUtils.return_value.post_res.side_effect = TimeoutError("lost")
+    snapshot = run(plugin, deferred)
+    assert snapshot["outcome_unknown"]["count"] == 10
+    assert not plugin._api_workbench_start()["success"]
+    assert plugin._api_workbench_resolve(module.ResolveRequest(consumed=True))["success"]
+    after = plugin._api_workbench()
+    assert after["outcome_unknown"] is None
+    assert after["total"]["count"] == 10
+    assert after["total"]["cost"] == 25000
+    assert after["total"]["earned"] == 0
+    assert after["records"][0]["stop_reason"] == "人工核对：已扣除消耗，奖品未计入"
+    assert plugin._api_workbench_start()["success"]
+
+
+def test_manual_resolution_can_drop_unconsumed_placeholder(plugin, deferred):
+    module.RequestUtils.return_value.post_res.side_effect = TimeoutError("lost")
+    run(plugin, deferred)
+    assert plugin._api_workbench_resolve(module.ResolveRequest(consumed=False))["success"]
+    after = plugin._api_workbench()
+    assert after["outcome_unknown"] is None
+    assert after["total"] == {"rounds": 0, "count": 0, "cost": 0, "earned": 0, "pnl": 0, "wins": 0}
+    assert after["records"] == []
+    assert not plugin._api_workbench_resolve(module.ResolveRequest(consumed=False))["success"]
+
+
+def test_refresh_reports_actionable_credential_error(plugin):
+    plugin._site_service.side_effect = RuntimeError("请在 MoviePilot 站点管理配置 qingwapt.com Cookie")
+    result = plugin._api_workbench_refresh()
+    assert not result["success"]
+    assert "站点管理" in result["message"]
+    assert plugin._api_workbench()["site_records"]["error"] == result["message"]
+    plugin._site_service.side_effect = RuntimeError("Cookie=secret123 失效")
+    result = plugin._api_workbench_refresh()
+    assert "secret123" not in json.dumps(result)
+    assert "secret123" not in json.dumps(plugin._api_workbench())
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "总计蝌蚪 8000<br>VIP 7天",
+        "3 次 蝌蚪 50000<br>7 次 谢谢参与",
+        "蝌蚪 800 × 9次<br>VIP 7天",
+    ],
+)
+def test_bulk_incomplete_or_unverified_money_aggregate_fails_closed(plugin, deferred, raw):
+    plugin.init_plugin({"batch_size": 10, "max_count": 10, "notify": False})
+    module.RequestUtils.return_value.post_res.return_value = response({"ret": 0, "data": {"prize_text": raw}})
+    snapshot = run(plugin, deferred)
+    assert snapshot["total"]["count"] == 0
+    assert snapshot["outcome_unknown"]["count"] == 10
+    assert not plugin._api_workbench_start()["success"]
+
+
+def test_journal_precedes_post_and_silent_storage_failure_prevents_post(plugin, deferred):
+    def paid(*args, **kwargs):
+        assert plugin._load_data()["pending"]["status"] == "outcome_unknown"
+        return response({"ret": 0, "data": {"prize_text": "蝌蚪 800"}})
+
+    module.RequestUtils.return_value.post_res.side_effect = paid
+    assert run(plugin, deferred)["total"]["count"] == 1
+    module.RequestUtils.return_value.post_res.reset_mock()
+    original = plugin.save_data
+
+    def drop_pending(key, value):
+        if not value.get("pending"):
+            original(key, value)
+
+    plugin.save_data = drop_pending
+    run(plugin, deferred)
+    module.RequestUtils.return_value.post_res.assert_not_called()
+    assert not plugin._api_workbench_start()["success"]
+
+
+def test_commit_failure_preserves_pending_and_does_not_retry(plugin, deferred):
+    original = plugin.save_data
+
+    def fail_commit(key, data):
+        if data["totals"].get("count"):
+            raise OSError("disk full")
+        original(key, data)
+
+    plugin.save_data = fail_commit
+    snapshot = run(plugin, deferred)
+    assert snapshot["outcome_unknown"]
+    assert snapshot["total"]["count"] == 0
+    assert not plugin._api_workbench_start()["success"]
+    module.RequestUtils.return_value.post_res.assert_called_once()
+
+
+def test_stop_during_post_still_commits_confirmed_result(plugin, deferred):
+    plugin.init_plugin({"max_count": 2, "notify": False, "grand_stop": False})
+
+    def paid(*args, **kwargs):
+        plugin._api_workbench_stop()
+        return response({"ret": 0, "data": {"prize_text": "蝌蚪 800"}})
+
+    module.RequestUtils.return_value.post_res.side_effect = paid
+    snapshot = run(plugin, deferred)
+    assert snapshot["total"]["count"] == 1
+    assert snapshot["records"][0]["stop_reason"] == "已停止"
+    assert snapshot["outcome_unknown"] is None
+    module.RequestUtils.return_value.post_res.assert_called_once()
+
+
+def test_config_takeover_cancel_and_latest_once(plugin, deferred):
+    assert plugin._start_worker()[0]
+    plugin.init_plugin({"onlyonce": True, "notify": False, "max_count": 1})
+    plugin.init_plugin({"onlyonce": True, "notify": False, "max_count": 1})
+    deferred[0].run()
+    assert len(deferred) == 2
+    deferred[1].run()
+    assert plugin._api_workbench()["total"]["count"] == 1
+    assert plugin._start_worker()[0]
+    plugin.init_plugin({"onlyonce": True})
+    plugin._api_workbench_stop()
+    deferred[2].run()
+    assert len(deferred) == 3
+
+
+def test_cron_shared_admission_and_shutdown(plugin, deferred):
+    plugin.init_plugin({"enabled": True, "cron": "5 0 * * *"})
+    assert plugin.get_service()[0]["id"] == "qingwawheel"
+    assert plugin._api_workbench()["next_run"]
+    assert plugin.get_service()[0]["func"]()[0]
+    assert not plugin._api_workbench_start()["success"]
+    assert plugin.stop_service() is False
+    deferred[0].run()
+    assert plugin.stop_service() is None
+    plugin.init_plugin({"enabled": True, "onlyonce": True})
+    assert not plugin.get_state()
+    assert not plugin.get_service()
+    assert not plugin._api_workbench_start()["success"]
+
+
+@pytest.mark.parametrize("max_count,reserve,batch,expected", [(1, 153892.3, 1, 0), (1, 151392.3, 1, 1)])
+def test_count_reserve_and_batch_remainder(plugin, deferred, max_count, reserve, batch, expected):
+    plugin.init_plugin({"max_count": max_count, "reserve_beans": reserve, "batch_size": batch, "notify": False})
+    snapshot = run(plugin, deferred)
+    assert snapshot["total"]["count"] == expected
+    assert module.RequestUtils.return_value.post_res.call_count == expected
+
+
+def test_batch_larger_than_round_limit_refuses_before_any_request(plugin, deferred):
+    plugin.init_plugin({"max_count": 1, "reserve_beans": 0, "batch_size": 10, "notify": False})
+    result = plugin._api_workbench_start()
+    assert not result["success"]
+    assert "10" in result["message"] and "1" in result["message"]
+    assert deferred == []
+    assert not module.RequestUtils.called
+    snapshot = plugin._api_workbench()
+    assert snapshot["total"]["count"] == 0
+    assert snapshot["error"] == result["message"]
+
+
+def test_batch_remainder_fills_limit_with_single_draws(plugin, deferred):
+    plugin.init_plugin({"max_count": 7, "reserve_beans": 0, "batch_size": 5, "notify": False, "grand_stop": False})
+    site = module.RequestUtils.return_value
+    site.post_res.side_effect = [
+        response({"ret": 0, "data": {"prize_text": "<br>".join(["谢谢参与"] * 5)}}),
+        response({"ret": 0, "data": {"prize_text": "谢谢参与"}}),
+        response({"ret": 0, "data": {"prize_text": "谢谢参与"}}),
+    ]
+    snapshot = run(plugin, deferred)
+    assert snapshot["total"]["count"] == 7
+    assert snapshot["total"]["cost"] == 7 * 2500
+    calls = site.post_res.call_args_list
+    assert len(calls) == 3
+    assert calls[0].kwargs["data"] == {"option": "0"}
+    assert calls[1].kwargs["data"] == {}
+    assert calls[2].kwargs["data"] == {}
+
+
+def test_run_emits_progress_logs_without_credentials(plugin, deferred, monkeypatch):
+    logs = Mock()
+    monkeypatch.setattr(module, "logger", logs)
+    run(plugin, deferred)
+    messages = " ".join(str(call.args[0]) for call in logs.info.call_args_list)
+    assert "开始抽奖" in messages
+    assert "提交抽奖" in messages
+    assert "抽奖确认" in messages
+    assert "本轮结束" in messages
+    assert "test=value" not in messages
+
+
+def test_account_history_refresh_is_read_only_and_preserves_guard(plugin, deferred):
+    module.RequestUtils.return_value.post_res.side_effect = TimeoutError()
+    before = run(plugin, deferred)
+    client = module.RequestUtils.return_value
+    client.get_res.side_effect = [
+        response(text="当前用户拥有蝌蚪：8000<br>每次抽奖需要蝌蚪：2500"),
+        response(
+            {
+                "code": 0,
+                "msg": "luckydraw.winningrecords",
+                "draw": 1,
+                "recordsTotal": 200,
+                "recordsFiltered": 200,
+                "data": [{"created_at": "2026-12-05 10:00:00", "cost_bonus": "2500", "result": "<b>VIP 7天</b>"}],
+            }
+        ),
+    ]
+    assert plugin._api_workbench_refresh()["success"]
+    client.get_res.assert_called_with(
+        "https://www.qingwapt.com/plugin/lucky-draw/winning-records",
+        params={"__format": "data-table", "draw": 1, "start": 0, "length": 50},
+        allow_redirects=False,
+    )
+    after = plugin._api_workbench()
+    assert after["total"] == before["total"]
+    assert after["outcome_unknown"] == before["outcome_unknown"]
+    assert after["site_records"]["total"] == 200
+    assert after["site_records"]["records"][0]["result"] == "VIP 7天"
+    client.post_res.assert_called_once()
+    assert not plugin._api_workbench_start()["success"]
+
+
+def test_totals_outlive_retained_window(plugin, deferred):
+    data = plugin._load_data()
+    data["totals"] = {"rounds": 500, "count": 5000, "cost": 10000000, "earned": 6000000, "wins": 4000}
+    plugin.save_data(plugin.DATA_KEY, data)
+    snapshot = run(plugin, deferred)
+    assert snapshot["retained"]["count"] == 1
+    assert snapshot["total"]["rounds"] == 501
+    assert snapshot["total"]["count"] == 5001
+    assert snapshot["total"]["pnl"] == -4001700
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("蝌蚪 5,000", 5000),
+        ("5000蝌蚪", 5000),
+        ("VIP 7天", 0),
+        ("VIP已兑换250000蝌蚪", 250000),
+        ("邀请卡 1张", 0),
+        ("彩虹ID 7天", 0),
+    ],
+)
+def test_prize_economics(raw, expected):
+    assert parse_prizes(raw, 1)["earned"] == expected
+
+
+def test_aggregate_counts_and_sanitization():
+    result = parse_prizes("<b>上传量 5 GB</b> × 9次<br>VIP 7天", 10)
+    assert result["earned"] == 0 and result["count"] == 10
+    assert result["prizes"]["上传量 5 GB"]["total"] == 45
+    with pytest.raises(AccountingError):
+        parse_prizes("VIP已折算蝌蚪", 1)
+    with pytest.raises(AccountingError):
+        parse_prizes("蝌蚪 800 × 9次", 10)
+    assert parse_page("<script>bad</script>当前用户拥有蝌蚪：153,892.3<br>每次抽奖需要蝌蚪：2500") == (153892.3, 2500)
+    with pytest.raises(AccountingError):
+        parse_page("请登录")
+
+
+def test_manual_cookie_source_is_saved_masked_and_used(plugin):
+    plugin.init_plugin(
+        {
+            "cookie": "  Cookie: a=1; b=2;\n c=3  ",
+            "cookie_source": "manual",
+            "host": "evil.example",
+            "clean_mail": True,
+        }
+    )
+    saved = plugin.update_config.call_args.args[0]
+    assert saved["cookie_source"] == "manual"
+    assert saved["cookie"] == "a=1; b=2; c=3"
+    assert "host" not in saved
+    assert saved["clean_mail"] is False
+    plugin._site_service.side_effect = AssertionError("手动模式不得读取站点管理")
+    assert load_site_credentials(None, "manual", saved["cookie"])["cookie"] == "a=1; b=2; c=3"
+    snapshot = plugin._api_workbench()
+    assert "a=1" not in json.dumps(snapshot)
+
+
+def test_site_cookie_source_ignores_manual_value(plugin):
+    plugin.init_plugin({"cookie": "manual=1", "cookie_source": "site"})
+    saved = plugin.update_config.call_args.args[0]
+    assert saved["cookie_source"] == "site"
+    assert saved["cookie"] == ""
+    plugin._site_service.assert_not_called()
+    assert load_site_credentials(plugin._site_service)["cookie"] == "test=value"
+    plugin._site_service.assert_called_with("qingwapt.com")
+
+
+def test_manual_cookie_requires_value(plugin):
+    plugin.init_plugin({"cookie_source": "manual", "cookie": "  "})
+    with pytest.raises(RuntimeError, match="填写"):
+        plugin._client()
+
+
+@pytest.mark.parametrize(
+    "status,fragment",
+    [
+        (302, "Cookie 已失效"),
+        (401, "Cookie 已失效"),
+        (403, "Cookie 已失效"),
+        (500, "HTTP 500"),
+    ],
+)
+def test_expired_or_failed_session_reports_actionable_reason(plugin, status, fragment):
+    plugin.init_plugin({"cookie_source": "manual", "cookie": "uid=1", "notify": False})
+    module.RequestUtils.return_value.get_res.return_value = response(status=status, text="<html>login</html>")
+    result = plugin._api_workbench_refresh()
+    assert not result["success"]
+    assert fragment in result["message"]
+    assert "uid=1" not in json.dumps(result)
+    module.RequestUtils.return_value.post_res.assert_not_called()
+
+
+def test_invalid_config_and_cron_fail_safe(plugin):
+    plugin.init_plugin(
+        {
+            "interval": "nan",
+            "max_count": "bad",
+            "reserve_beans": -1,
+            "batch_size": 99,
+            "notify_interval": -2,
+            "enabled": True,
+            "cron": "bad",
+        }
+    )
+    saved = plugin.update_config.call_args.args[0]
+    assert (saved["interval"], saved["max_count"], saved["reserve_beans"], saved["batch_size"]) == (8, 1, 0, 1)
+    assert plugin.get_service() == []
+    assert plugin._api_workbench()["next_run"] is None
+
+
+def test_real_thread_shutdown_waits_for_paid_result(plugin):
+    entered = threading.Event()
+    release = threading.Event()
+
+    def paid(*args, **kwargs):
+        entered.set()
+        assert release.wait(3)
+        return response({"ret": 0, "data": {"prize_text": "蝌蚪 800"}})
+
+    module.RequestUtils.return_value.post_res.side_effect = paid
+    assert plugin._start_worker()[0]
+    worker = plugin._thread
+    try:
+        assert entered.wait(3)
+        plugin.STOP_TIMEOUT = 0.01
+        assert plugin.stop_service() is False
+        assert plugin._api_workbench()["state"] == "stopping"
+        assert not plugin._api_workbench_start()["success"]
+        release.set()
+        worker.join(3)
+        assert not worker.is_alive()
+        assert plugin._api_workbench()["total"]["count"] == 1
+        assert plugin.stop_service() is None
+    finally:
+        release.set()
+        worker.join(3)
+
+
+def test_progress_notifications_and_adaptive_wait(plugin, deferred, monkeypatch):
+    plugin.init_plugin({"max_count": 2, "notify": True, "notify_interval": 1, "grand_stop": False, "interval": 1})
+    monkeypatch.setattr(plugin._stop, "wait", Mock(return_value=False))
+    snapshot = run(plugin, deferred)
+    assert snapshot["total"]["count"] == 2
+    plugin._stop.wait.assert_called_once_with(1.2)
+    titles = [call.kwargs["title"] for call in plugin.post_message.call_args_list]
+    assert sum("运行播报" in title for title in titles) == 2
+    assert "本轮结束" in titles[-1]
+    assert "-3,400.00" in plugin.post_message.call_args.kwargs["text"]
+
+
+def test_grand_stop_waits_until_entire_batch_accounted(plugin, deferred):
+    plugin.init_plugin({"batch_size": 10, "max_count": 20, "grand_stop": True, "notify": True})
+    module.RequestUtils.return_value.post_res.return_value = response(
+        {"ret": 0, "data": {"prize_text": "<br>".join(["VIP 7天"] + ["蝌蚪 800"] * 9)}}
+    )
+    snapshot = run(plugin, deferred)
+    assert snapshot["total"]["count"] == 10
+    assert snapshot["records"][0]["stop_reason"] == "命中大奖后停止"
+    assert snapshot["total"]["earned"] == 7200
+    assert plugin.post_message.call_count == 2
+    module.RequestUtils.return_value.post_res.assert_called_once()
+
+
+@pytest.mark.parametrize("prize", ["VIP 7 Day(s)", "徽章 冬(动态)"])
+@pytest.mark.parametrize("continuous", [False, True])
+def test_continuous_mode_bypasses_grand_stop_and_count_but_honors_reserve(
+    plugin, deferred, monkeypatch, prize, continuous
+):
+    plugin.init_plugin(
+        {"gambler_mode": continuous, "grand_stop": True, "max_count": 1, "reserve_beans": 2500, "notify": True}
+    )
+    site = module.RequestUtils.return_value
+    site.get_res.side_effect = [
+        response(text=f"当前用户拥有蝌蚪：{balance}<br>每次抽奖需要蝌蚪：2500") for balance in (10000, 7500, 5000, 2500)
+    ]
+    site.post_res.return_value = response({"ret": 0, "data": {"prize_text": prize}})
+    monkeypatch.setattr(plugin._stop, "wait", Mock(return_value=False))
+    snapshot = run(plugin, deferred)
+    count = 3 if continuous else 1
+    assert site.post_res.call_count == count
+    assert site.get_res.call_count == (4 if continuous else 1)
+    assert snapshot["total"]["count"] == count
+    assert snapshot["total"]["cost"] == count * 2500
+    assert snapshot["total"]["earned"] == 0
+    assert snapshot["outcome_unknown"] is None
+    assert snapshot["records"][0]["stop_reason"] == ("达到保留蝌蚪或余额不足" if continuous else "命中大奖后停止")
+    assert plugin._stop.wait.call_count == (3 if continuous else 0)
+    titles = [call.kwargs["title"] for call in plugin.post_message.call_args_list]
+    assert sum("命中大奖" in title for title in titles) == count
+    if continuous:
+        assert snapshot["balance"]["value"] == 2500
+
+
+def test_continuous_mode_form_label_and_description(plugin):
+    form, defaults = plugin.get_form()
+    fields = [column["content"][0]["props"] for column in form[0]["content"][1]["content"]]
+    assert next(item for item in fields if item["model"] == "gambler_mode")["label"] == "持续抽奖"
+    assert "持续抽奖忽略次数上限和命中大奖后停止" in form[0]["content"][0]["text"]
+    assert defaults["gambler_mode"] is False
+
+
+@pytest.mark.parametrize("status", [302, 307, 403, 500])
+def test_non_success_paid_http_status_never_retried(plugin, deferred, status):
+    module.RequestUtils.return_value.post_res.return_value = response(status=status)
+    assert run(plugin, deferred)["outcome_unknown"]
+    module.RequestUtils.return_value.post_res.assert_called_once()
+
+
+def test_bad_balance_or_credentials_prevent_paid_request(plugin, deferred):
+    module.RequestUtils.return_value.get_res.return_value = response(text="请登录")
+    assert run(plugin, deferred)["total"]["count"] == 0
+    module.RequestUtils.return_value.post_res.assert_not_called()
+    module.RequestUtils.reset_mock()
+    plugin._site_service.return_value = None
+    assert run(plugin, deferred)["total"]["count"] == 0
+    module.RequestUtils.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["construct", "start"])
+def test_thread_creation_failure_releases_admission(plugin, monkeypatch, failure):
+    class FailedThread:
+        def __init__(self, **kwargs):
+            if failure == "construct":
+                raise RuntimeError()
+
+        def start(self):
+            raise RuntimeError()
+
+    monkeypatch.setattr(module.threading, "Thread", FailedThread)
+    assert not plugin._api_workbench_start()["success"]
+    assert plugin._active_token is None and not plugin._workers
+    assert plugin.stop_service() is None
+
+
+def test_malformed_storage_fails_closed(plugin):
+    plugin.save_data(plugin.DATA_KEY, "broken")
+    assert not plugin._api_workbench_start()["success"]
+    snapshot = plugin._api_workbench()
+    assert snapshot["error"]
+    assert snapshot["total"]["count"] == 0
+    module.RequestUtils.assert_not_called()
+
+
+def test_refresh_failure_preserves_cached_account_history(plugin):
+    before = plugin._load_data()
+    before["site_records"]["records"] = [{"created_at": "2026-12-05", "cost_bonus": 2500, "result": "VIP"}]
+    plugin.save_data(plugin.DATA_KEY, before)
+    module.RequestUtils.return_value.get_res.side_effect = TimeoutError()
+    assert not plugin._api_workbench_refresh()["success"]
+    snapshot = plugin._api_workbench()
+    assert snapshot["site_records"]["records"] == before["site_records"]["records"]
+    assert snapshot["site_records"]["error"]
+    assert snapshot["total"]["count"] == 0
+    module.RequestUtils.return_value.post_res.assert_not_called()
+
+
+@pytest.mark.parametrize("raw", ["VIP未兑换50000蝌蚪", "VIP已兑换500000蝌蚪", "VIP已兑换蝌蚪500000"])
+def test_vip_conversion_is_not_inferred_from_partial_text(raw):
+    with pytest.raises(AccountingError):
+        parse_prizes(raw, 1)
+
+
+def test_canonical_v3_site_credentials_are_lazy_and_fixed_domain(plugin, monkeypatch):
+    from app.db.oper.site import SiteOper
+
+    lookup = Mock(
+        return_value=SimpleNamespace(domain="https://qingwapt.com/", cookie="site=value", ua="site-UA", proxy=1)
+    )
+    monkeypatch.setattr(SiteOper, "get_by_domain", lookup)
+    plugin._site_service = None
+    plugin._api_workbench()
+    lookup.assert_not_called()
+    assert load_site_credentials() == {"cookie": "site=value", "ua": "site-UA", "proxy": True}
+    lookup.assert_called_once_with("qingwapt.com")
+    lookup.return_value.domain = "https://evilqingwapt.com/"
+    with pytest.raises(RuntimeError, match="域名"):
+        load_site_credentials()
+    lookup.return_value = None
+    with pytest.raises(RuntimeError, match="站点管理"):
+        load_site_credentials()
+
+
+@pytest.mark.parametrize("page,limit", [(3, 10), (2, 25), (1, 50), (4, 100), (-2, 10)])
+def test_refresh_pagination_route(plugin, page, limit):
+    app = FastAPI()
+    app.add_api_route("/workbench/refresh", plugin._api_workbench_refresh, methods=["POST"])
+    site = module.RequestUtils.return_value
+    site.get_res.side_effect = [
+        response(text="当前用户拥有蝌蚪：8000<br>每次抽奖需要蝌蚪：2500"),
+        response({"code": 0, "draw": 1, "data": [], "recordsTotal": 200, "recordsFiltered": 200}),
+    ]
+    with TestClient(app) as client:
+        result = client.post("/workbench/refresh", json={"page": page, "limit": limit})
+        assert result.status_code == 200
+        assert result.json()["success"]
+    actual_page = max(1, page)
+    site.get_res.assert_called_with(
+        "https://www.qingwapt.com/plugin/lucky-draw/winning-records",
+        params={"__format": "data-table", "draw": 1, "start": (actual_page - 1) * limit, "length": limit},
+        allow_redirects=False,
+    )
+    records = plugin._api_workbench()["site_records"]
+    assert records["page"] == actual_page and records["limit"] == limit
+    site.post_res.assert_not_called()
+
+
+@pytest.mark.parametrize("body", [{"page": "bad"}, {"page": True}, {"limit": 7}, {"limit": "50"}, {"unknown": 1}])
+def test_refresh_pagination_rejects_invalid_body_before_network(plugin, body):
+    app = FastAPI()
+    app.add_api_route("/workbench/refresh", plugin._api_workbench_refresh, methods=["POST"])
+    with TestClient(app) as client:
+        assert client.post("/workbench/refresh", json=body).status_code == 422
+    module.RequestUtils.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "raw,kind,value,earned",
+    [
+        ("谢谢参与", "none", 0, 0),
+        ("徽章 冬(动态)", "badge", 1, 0),
+        ("上传量 100 GB", "upload", 100, 0),
+        ("上传量 10 GB", "upload", 10, 0),
+        ("上传量 5 GB", "upload", 5, 0),
+        ("补签卡 1", "makeup", 1, 0),
+        ("蝌蚪 2500", "beans", 2500, 2500),
+        ("蝌蚪 50000", "beans", 50000, 50000),
+        ("蝌蚪 800", "beans", 800, 800),
+        ("彩虹ID 30 Day(s)", "rainbow", 1, 0),
+        ("VIP 7 Day(s)", "vip", 7, 0),
+        ("VIP已兑换250000蝌蚪", "vip", 250000, 250000),
+        ("VIP 7 Day(s)已转为蝌蚪250,000", "vip", 250000, 250000),
+        ("徽章已转换100000蝌蚪", "badge", 100000, 100000),
+        ("徽章 冬(动态)已转换为蝌蚪100,000", "badge", 100000, 100000),
+    ],
+)
+def test_verified_prize_pool_and_explicit_conversions(raw, kind, value, earned):
+    result = parse_prizes(raw, 1)
+    assert result["earned"] == earned
+    prize = next(iter(result["prizes"].values()))
+    assert prize == {"type": kind, "count": 1, "total": value, "value": value}
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "VIP已兑换50000蝌蚪",
+        "VIP未兑换250000蝌蚪",
+        "已有VIP或以上中奖VIP转250000蝌蚪",
+        "已有徽章转100000蝌蚪",
+        "徽章已转换蝌蚪",
+        "徽章已转换100001蝌蚪",
+        "VIP已转换250000蝌蚪或徽章转100000蝌蚪",
+    ],
+)
+def test_rules_and_incomplete_conversions_are_not_actual_income(plugin, deferred, raw):
+    module.RequestUtils.return_value.post_res.return_value = response({"ret": 0, "data": {"prize_text": raw}})
+    snapshot = run(plugin, deferred)
+    assert snapshot["outcome_unknown"]
+    assert snapshot["total"]["earned"] == snapshot["total"]["cost"] == 0
+    assert not plugin._api_workbench_start()["success"]
+
+
+@pytest.mark.parametrize(
+    "raw,earned",
+    [("VIP 7 Day(s)", 0), ("徽章 冬(动态)", 0), ("VIP已转换250000蝌蚪", 250000), ("徽章已转换100000蝌蚪", 100000)],
+)
+def test_paid_ledger_uses_actual_conversion_only(plugin, deferred, raw, earned):
+    module.RequestUtils.return_value.post_res.return_value = response({"ret": 0, "data": {"prize_text": raw}})
+    snapshot = run(plugin, deferred)
+    assert snapshot["outcome_unknown"] is None
+    assert snapshot["total"]["earned"] == earned
+    assert snapshot["total"]["pnl"] == earned - 2500
+    assert snapshot["balance"]["value"] == pytest.approx(153892.3 - 2500 + earned)
+
+
+def test_records_http_500_preserves_local_ledger_cached_records_and_pending(plugin, deferred):
+    run(plugin, deferred)
+    site = module.RequestUtils.return_value
+    site.post_res.side_effect = TimeoutError()
+    run(plugin, deferred)
+    data = plugin._load_data()
+    data["site_records"] = {
+        "records": [{"created_at": "2026-12-04", "cost_bonus": 2500, "result": "徽章 冬(动态)"}],
+        "total": 17,
+        "page": 2,
+        "limit": 10,
+        "refreshed_at": "2026-12-04T12:00:00",
+        "error": None,
+    }
+    plugin.save_data(plugin.DATA_KEY, data)
+    before = plugin._api_workbench()
+    site.get_res.side_effect = [
+        response(text="当前用户拥有蝌蚪：153892.3<br>每次抽奖需要蝌蚪：2500"),
+        response(status=500, text="Internal Server Error"),
+    ]
+    result = plugin._api_workbench_refresh(module.RefreshRequest(page=3, limit=25))
+    assert result["success"] is False
+    assert "HTTP 500" in result["message"]
+    after = plugin._api_workbench()
+    assert after["records"] == before["records"]
+    assert after["total"] == before["total"]
+    assert after["outcome_unknown"] == before["outcome_unknown"]
+    assert after["site_records"] == {**before["site_records"], "error": result["message"]}
+    assert after["balance"]["value"] == 153892.3
+    assert site.post_res.call_count == 2
+    assert not plugin._api_workbench_start()["success"]
+
+
+def test_resolution_write_failure_keeps_guard(plugin, deferred):
+    module.RequestUtils.return_value.post_res.side_effect = TimeoutError()
+    before = run(plugin, deferred)
+    original = plugin.save_data
+
+    def drop_resolution(key, data):
+        if data.get("pending"):
+            original(key, data)
+
+    plugin.save_data = drop_resolution
+    result = plugin._api_workbench_resolve(module.ResolveRequest(consumed=True))
+    assert result["success"] is False
+    assert "写入失败" in result["message"]
+    after = plugin._api_workbench()
+    assert after["outcome_unknown"] == before["outcome_unknown"]
+    assert after["total"] == before["total"]
+    assert not plugin._api_workbench_start()["success"]
+
+
+def test_form_exposes_only_verified_batches_and_tadpole_currency(plugin):
+    form, _ = plugin.get_form()
+    fields = [column["content"][0]["props"] for column in form[0]["content"][1]["content"]]
+    batches = next(item for item in fields if item["model"] == "batch_size")
+    assert [item["value"] for item in batches["items"]] == [1, 5, 10]
+    assert next(item for item in fields if item["model"] == "reserve_beans")["label"] == "保留蝌蚪"
