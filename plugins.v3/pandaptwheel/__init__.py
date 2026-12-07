@@ -75,7 +75,7 @@ class PandaPTWheel(_PluginBase):
     plugin_name = "PANDA幸运大转盘·焕新版"
     plugin_desc = "PANDA 幸运大转盘工作台：单抽与 10/20/50/100 连抽、定时、通知、独立盈亏账本与只读站点记录"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/pandaptwheel.png"
-    plugin_version = "3.0.1"
+    plugin_version = "3.0.2"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "pandaptwheel_"
@@ -700,7 +700,44 @@ class PandaPTWheel(_PluginBase):
     def _notify(self, settings, title, body):
         if settings["notify"]:
             try:
-                self.post_message(title="PANDA幸运大转盘 · " + title, text=body)
+                lines = [f"🕒 {_now()}", "", body]
+                try:
+                    with self._data_lock:
+                        data = self._load_data()
+                    if "本轮结束" in title and (
+                        data.get("pending")
+                        or data.get("unknown_history")
+                        or data.get("confirmed")
+                        or data.get("statistics_dirty")
+                    ):
+                        lines[2] = (
+                            "🐾 竹篮清单还没齐，先核实账目，再看完整收获。\n"
+                            + body.partition("\n")[2]
+                        )
+                    if data.get("pending"):
+                        lines.append(
+                            "⚠️ 有一批结果还没核实，本次清单仅列已入账部分，请到工作台核对。"
+                        )
+                    if data.get("unknown_history"):
+                        lines.append(
+                            f"⚠️ 另有 {len(data['unknown_history'])} 笔历史结果待核对，未计入清单，请到工作台查看。"
+                        )
+                    if data.get("confirmed") or data.get("statistics_dirty"):
+                        lines.append(
+                            "ℹ️ 统计正在等候补算，确认流水已保存，这份清单可能还没列全。"
+                        )
+                except (ValueError, OSError, TypeError):
+                    if "本轮结束" in title:
+                        lines[2] = (
+                            "🐾 竹篮账目暂未齐全，请先核对完整结果。\n"
+                            + body.partition("\n")[2]
+                        )
+                    lines.append(
+                        "⚠️ 暂时读不到完整账本状态，请到工作台核对后再看本轮收获。"
+                    )
+                self.post_message(
+                    title="🐼 PANDA幸运大转盘 · " + title, text="\n".join(lines)
+                )
             except Exception:
                 logger.warning("PANDA 通知发送失败")
 
@@ -886,12 +923,33 @@ class PandaPTWheel(_PluginBase):
                 count += size
                 hits = self._big_prize_hits(result, settings)
                 if hits:
-                    self._notify(settings, "命中大奖", "、".join(hits))
+                    prizes = "\n".join(f"🏆 {hit}" for hit in hits)
+                    ending = (
+                        "🧺 珍藏竹篮已经合上，已按设置停下本轮，安心收下这份惊喜。"
+                        if settings["grand_stop"]
+                        else "🐾 这份好运先替你装好，后续仍按你的设置执行。"
+                    )
+                    self._notify(
+                        settings,
+                        "竹林报喜 · 命中大奖！",
+                        f"🎊 熊猫抱着大奖来敲门啦！\n\n{prizes}\n\n"
+                        f"🎲 本轮已确认：{count} 抽\n💰 余额估计：{estimate:,.2f} 魔力\n\n{ending}",
+                    )
                 if hits and settings["grand_stop"]:
                     reason = "命中大奖后停止"
                     break
                 if next_report and count >= next_report:
-                    self._notify(settings, "运行播报", f"本轮已确认 {count} 抽，余额估计 {estimate:,.2f} 魔力")
+                    prizes = "\n".join(
+                        f"• {name} × {prize['count']}"
+                        for name, prize in result["prizes"].items()
+                    )
+                    self._notify(
+                        settings,
+                        "熊猫巡场 · 运行播报",
+                        f"🐾 熊猫探出脑袋，送来一份进度小笺。\n\n"
+                        f"🎲 本轮已确认：{count} 抽\n💰 余额估计：{estimate:,.2f} 魔力\n"
+                        f"🧺 最近一批入篮：\n{prizes or '• 本批奖品明细尚未就绪，仅记消耗'}",
+                    )
                     next_report = (count // settings["notify_interval"] + 1) * settings["notify_interval"]
                 if maximum and count >= maximum:
                     reason = "达到最大抽奖次数"
@@ -916,21 +974,53 @@ class PandaPTWheel(_PluginBase):
                         record["earned"],
                         record["pnl"],
                     )
-                    self._notify(settings, "本轮结束", self._build_summary(record, reason))
+                    self._notify(
+                        settings,
+                        "竹篮盘点 · 本轮结束",
+                        self._build_summary(record, reason),
+                    )
                 else:
                     logger.info("PANDA 本轮结束：原因=%s，未产生可入账结果", reason)
-                    if self._error:
-                        self._notify(settings, "任务停止", self._error)
+                    self._notify(
+                        settings,
+                        "熊猫歇脚 · 任务停止" if self._error else "熊猫歇脚 · 本轮结束",
+                        "🐼 熊猫先坐下来陪你，这轮还没有可盘点的抽奖记录。\n"
+                        f"⏹️ 停止原因：{self._error or reason}\n"
+                        "若有结果等待核实，请先到工作台查看，暂不评价本轮赚亏。",
+                    )
             finally:
                 self._close_client(client)
 
     @staticmethod
     def _build_summary(record, reason):
-        prizes = "、".join(f"{name} × {prize['count']}" for name, prize in record["prizes"].items())
+        pnl, cost = record["pnl"], record["cost"]
+        if not record["count"]:
+            verdict = "🐾 竹篮还没装进已确认的收获，先把情况看清。"
+        elif pnl > 0 and cost > 0 and pnl >= cost:
+            verdict = "🎋 竹林大丰收！熊猫抱着满满一篮惊喜回家啦。"
+        elif pnl > 0:
+            verdict = "🐼 熊猫往竹篮里多放了一把嫩笋，小赚也值得开心。"
+        elif pnl == 0:
+            verdict = "⚖️ 竹篮两边刚刚好，这轮魔力收支打了个平手。"
+        elif cost > 0 and -pnl >= cost / 2:
+            verdict = "🫂 这轮竹篮轻了不少，熊猫先给你一个结结实实的抱抱。"
+        else:
+            verdict = "🍵 少了几根嫩笋，熊猫陪你喝口茶，今天辛苦啦。"
+        balance = record.get("balance")
+        balance_text = f"{balance:,.2f} 魔力" if balance is not None else "暂不可用"
+        prizes = "\n".join(
+            f"• {name} × {prize['count']}" for name, prize in record["prizes"].items()
+        )
         return (
-            f"已确认 {record['count']} 抽，支出 {record['cost']:,.2f} 魔力，"
-            f"收入 {record['earned']:,.2f} 魔力，盈亏 {record['pnl']:+,.2f} 魔力。\n"
-            f"奖品：{prizes or '无'}\n停止原因：{reason}"
+            f"{verdict}\n\n"
+            f"🎲 已确认抽数：{record['count']} 抽\n"
+            f"💸 投入魔力：{cost:,.2f} 魔力\n"
+            f"💰 收回魔力：{record['earned']:,.2f} 魔力\n"
+            f"{'🟢' if pnl >= 0 else '🔴'} 本轮盈亏：{pnl:+,.2f} 魔力\n"
+            f"🎋 余额估计：{balance_text}（最近入账估计，非实时）\n"
+            f"⏹️ 停止原因：{reason}\n\n"
+            f"🧺 熊猫的收获清单：\n{prizes or '• 暂无可列出的奖品，未就绪明细请到工作台核对。'}\n\n"
+            "🤍 收好竹篮，也照顾好自己的心情。"
         )
 
     def _api_workbench_refresh(self, request: RefreshRequest | None = None):

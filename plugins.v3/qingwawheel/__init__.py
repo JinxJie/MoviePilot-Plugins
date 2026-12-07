@@ -74,7 +74,7 @@ class QingWaWheel(_PluginBase):
     plugin_name = "青蛙幸运大转盘·焕新版"
     plugin_desc = "青蛙幸运大转盘工作台：单抽与 5/10 连抽、定时、通知、独立盈亏账本与只读站点记录"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/qingwawheel.png"
-    plugin_version = "3.0.1"
+    plugin_version = "3.0.2"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "qingwawheel_"
@@ -546,7 +546,42 @@ class QingWaWheel(_PluginBase):
     def _notify(self, settings, title, body):
         if settings["notify"]:
             try:
-                self.post_message(title="青蛙幸运大转盘 · " + title, text=body)
+                lines = [f"🕒 {_now()}", "", body]
+                try:
+                    with self._data_lock:
+                        data = self._load_data()
+                    if "本轮结束" in title and (
+                        data.get("pending")
+                        or data.get("unknown_history")
+                        or data.get("confirmed")
+                        or data.get("statistics_dirty")
+                    ):
+                        lines[2] = (
+                            "🪷 荷塘战报还没齐，先看已入账部分，完整结果请核对。\n"
+                            + body.partition("\n")[2]
+                        )
+                    if data.get("pending"):
+                        lines.append(
+                            "⚠️ 有抽奖结果待核对，以下战报只包含已确认入账的部分，请到工作台核对。"
+                        )
+                    if data.get("unknown_history"):
+                        lines.append(
+                            f"⚠️ 历史待核对：{len(data['unknown_history'])} 笔，未计入战报，请到工作台查看。"
+                        )
+                    if data.get("confirmed") or data.get("statistics_dirty"):
+                        lines.append(
+                            "ℹ️ 统计待更新，已确认流水已保留，当前战报可能尚未包含全部结果。"
+                        )
+                except (ValueError, OSError, TypeError):
+                    if "本轮结束" in title:
+                        lines[2] = (
+                            "🪷 荷塘战报暂不完整，请先核对账目。\n"
+                            + body.partition("\n")[2]
+                        )
+                    lines.append("⚠️ 账本状态暂时无法读取，请到工作台核对完整结果。")
+                self.post_message(
+                    title="🐸 青蛙幸运大转盘 · " + title, text="\n".join(lines)
+                )
             except Exception:
                 logger.warning("青蛙 通知发送失败")
 
@@ -654,12 +689,36 @@ class QingWaWheel(_PluginBase):
                 count += size
                 big = self._is_big_prize(result, settings)
                 if big:
-                    self._notify(settings, "命中大奖", "、".join(result["prizes"]))
+                    prizes = "\n".join(
+                        f"🏆 {name} × {prize['count']}"
+                        for name, prize in result["prizes"].items()
+                    )
+                    ending = (
+                        "🪷 大奖稳稳落在荷叶上，已按设置收好本轮惊喜。"
+                        if settings["grand_stop"] and not settings["gambler_mode"]
+                        else "🍃 这声蛙鸣值得纪念，后续仍按你的设置执行。"
+                    )
+                    self._notify(
+                        settings,
+                        "荷塘传喜 · 命中大奖！",
+                        f"🎊 荷塘里响起了庆祝的蛙鸣！\n\n本批奖品：\n{prizes}\n\n"
+                        f"🎲 本轮已确认：{count} 抽\n💰 余额估计：{estimate:,.2f} 蝌蚪\n\n{ending}",
+                    )
                 if big and settings["grand_stop"] and not settings["gambler_mode"]:
                     reason = "命中大奖后停止"
                     break
                 if next_report and count >= next_report:
-                    self._notify(settings, "运行播报", f"本轮已确认 {count} 抽，余额估计 {estimate:,.2f} 蝌蚪")
+                    prizes = "\n".join(
+                        f"• {name} × {prize['count']}"
+                        for name, prize in result["prizes"].items()
+                    )
+                    self._notify(
+                        settings,
+                        "荷叶电台 · 运行播报",
+                        f"🍃 荷叶电台来报数，转盘正按计划运转。\n\n"
+                        f"🎲 本轮已确认：{count} 抽\n💰 余额估计：{estimate:,.2f} 蝌蚪\n"
+                        f"🎁 最近一批收获：\n{prizes or '• 本批暂无可列出的奖品'}",
+                    )
                     next_report = (count // settings["notify_interval"] + 1) * settings["notify_interval"]
                 if maximum and count >= maximum:
                     reason = "达到最大抽奖次数"
@@ -685,20 +744,54 @@ class QingWaWheel(_PluginBase):
                         record["cost"],
                         record["earned"],
                     )
-                    self._notify(settings, "本轮结束", self._build_summary(record, reason))
-                elif self._error:
-                    logger.info("青蛙 本轮未产生记录：%s", self._error)
-                    self._notify(settings, "任务停止", self._error)
+                    self._notify(
+                        settings,
+                        "荷塘收报 · 本轮结束",
+                        self._build_summary(record, reason),
+                    )
+                else:
+                    if self._error:
+                        logger.info("青蛙 本轮未产生记录：%s", self._error)
+                    self._notify(
+                        settings,
+                        "荷塘暂歇 · 任务停止" if self._error else "荷塘暂歇 · 本轮结束",
+                        "🪷 先在荷叶上歇一会儿，这轮暂无可汇总的抽奖记录。\n"
+                        f"⏹️ 停止原因：{self._error or reason}\n"
+                        "如有待核对结果，请先查看工作台，未确认部分不作盈亏结论。",
+                    )
             finally:
                 self._close_client(client)
 
     @staticmethod
     def _build_summary(record, reason):
-        prizes = "、".join(f"{name} × {prize['count']}" for name, prize in record["prizes"].items())
+        pnl, cost = record["pnl"], record["cost"]
+        if not record["count"]:
+            verdict = "🪷 荷叶轻轻晃，这轮还没有已确认的收获。"
+        elif pnl > 0 and cost > 0 and pnl >= cost:
+            verdict = "🐸 荷塘开席！这一轮，蝌蚪满载而归。"
+        elif pnl > 0:
+            verdict = "🍃 荷叶上多了一份收获，今天的蛙有点灵！"
+        elif pnl == 0:
+            verdict = "🪷 蝌蚪不多不少，荷塘里的热闹倒是一点没少。"
+        elif cost > 0 and -pnl >= cost / 2:
+            verdict = "🫂 这轮蝌蚪游走得有点多，给你留片荷叶，歇一歇。"
+        else:
+            verdict = "🌿 这回水花比收获多一点，趴在荷叶上缓一缓也很好。"
+        balance = record.get("balance")
+        balance_text = f"{balance:,.2f} 蝌蚪" if balance is not None else "暂不可用"
+        prizes = "\n".join(
+            f"• {name} × {prize['count']}" for name, prize in record["prizes"].items()
+        )
         return (
-            f"已确认 {record['count']} 抽，支出 {record['cost']:,.2f} 蝌蚪，"
-            f"收入 {record['earned']:,.2f} 蝌蚪，盈亏 {record['pnl']:+,.2f} 蝌蚪。\n"
-            f"奖品：{prizes or '无'}\n停止原因：{reason}"
+            f"{verdict}\n\n"
+            f"🎲 已确认抽数：{record['count']} 抽\n"
+            f"💸 本轮消耗：{cost:,.2f} 蝌蚪\n"
+            f"💰 蝌蚪收益：{record['earned']:,.2f} 蝌蚪\n"
+            f"{'🟢' if pnl >= 0 else '🔴'} 本轮盈亏：{pnl:+,.2f} 蝌蚪\n"
+            f"🍃 余额估计：{balance_text}（最近入账估计，非实时）\n"
+            f"⏹️ 停止原因：{reason}\n\n"
+            f"🎁 荷叶上的收获：\n{prizes or '• 暂无已确认奖品，荷叶替你留着。'}\n\n"
+            "💚 荷塘一直在，按自己的节奏来就好。"
         )
 
     def _api_workbench_refresh(self, request: RefreshRequest | None = None):

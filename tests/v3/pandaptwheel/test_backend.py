@@ -84,7 +84,7 @@ def run(plugin, deferred):
 
 def test_metadata_and_local_contract(plugin):
     assert isinstance(plugin, _PluginBase)
-    assert plugin.plugin_version == "3.0.1"
+    assert plugin.plugin_version == "3.0.2"
     assert plugin.plugin_config_prefix == "pandaptwheel_"
     assert plugin.get_render_mode() == ("vue", "dist/assets")
     form, defaults = plugin.get_form()
@@ -724,6 +724,66 @@ def test_real_thread_shutdown_waits_for_paid_result(plugin):
     finally:
         release.set()
         worker.join(3)
+
+
+@pytest.mark.parametrize(
+    ("earned", "phrase", "color"),
+    [
+        (4000, "竹林大丰收", "🟢"),
+        (2001, "小赚也值得开心", "🟢"),
+        (2000, "魔力收支打了个平手", "🟢"),
+        (1999, "熊猫陪你喝口茶", "🔴"),
+        (1000, "结结实实的抱抱", "🔴"),
+        (0, "结结实实的抱抱", "🔴"),
+    ],
+)
+def test_summary_matches_result_and_keeps_non_currency_prizes_separate(plugin, earned, phrase, color):
+    record = {
+        "count": 1, "cost": 2000, "earned": earned, "pnl": earned - 2000,
+        "balance": 15000, "prizes": {"VIP 7天": {"count": 1}},
+    }
+    text = plugin._build_summary(record, "达到最大抽奖次数")
+    assert phrase in text
+    assert f"{color} 本轮盈亏：{earned - 2000:+,.2f} 魔力" in text
+    assert f"收回魔力：{earned:,.2f} 魔力" in text
+    assert "VIP 7天 × 1" in text
+    assert "15,000.00 魔力（最近入账估计，非实时）" in text
+    assert "停止原因：达到最大抽奖次数" in text
+    assert "包子" not in text and "荷塘" not in text and "翻盘" not in text
+
+
+@pytest.mark.parametrize("field", ["pending", "unknown_history", "confirmed", "statistics_dirty"])
+def test_notification_marks_incomplete_results_without_celebrating(plugin, field):
+    data = plugin._load_data()
+    data[field] = True if field == "statistics_dirty" else [{"id": "unresolved"}]
+    plugin.save_data(plugin.DATA_KEY, data)
+    plugin._notify({"notify": True}, "竹篮盘点 · 本轮结束", "🎋 竹林大丰收！\n盈亏：+2,000.00 魔力")
+    text = plugin.post_message.call_args.kwargs["text"]
+    assert text.startswith("🕒 ")
+    assert "竹篮清单还没齐" in text
+    assert "竹林大丰收" not in text
+    assert "盈亏：+2,000.00 魔力" in text
+    assert ("核对" in text) if field in ("pending", "unknown_history") else ("补算" in text)
+
+
+def test_zero_draw_notification_explains_reserve_without_claiming_a_win(plugin, deferred):
+    plugin.init_plugin({"notify": True, "reserve_beans": 9999999})
+    assert run(plugin, deferred)["total"]["count"] == 0
+    module.RequestUtils.return_value.post_res.assert_not_called()
+    text = plugin.post_message.call_args.kwargs["text"]
+    assert "还没有可盘点的抽奖记录" in text
+    assert "达到保留魔力或余额不足" in text
+    assert "竹林大丰收" not in text
+
+
+def test_failed_run_notification_explains_failure_without_celebrating(plugin, deferred):
+    plugin.init_plugin({"notify": True})
+    module.RequestUtils.return_value.get_res.return_value = response(text="请登录")
+    assert run(plugin, deferred)["total"]["count"] == 0
+    module.RequestUtils.return_value.post_res.assert_not_called()
+    assert "任务停止" in plugin.post_message.call_args.kwargs["title"]
+    assert "停止原因：" in plugin.post_message.call_args.kwargs["text"]
+    assert "竹林大丰收" not in plugin.post_message.call_args.kwargs["text"]
 
 
 def test_progress_notifications_and_adaptive_wait(plugin, deferred, monkeypatch):
