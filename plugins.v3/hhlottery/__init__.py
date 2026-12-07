@@ -36,7 +36,7 @@ class HHLottery(_LotteryRecovery, _PluginBase):
     plugin_name = "HHCLUB幸运大转盘·焕新版"
     plugin_desc = "HHCLUB 幸运大转盘焕新版 · 抽奖、通知、统计一站打理 · 大奖即时播报、站内信自动清理、Cron 定时运行 · 盈亏统计、奖品总览与命中明细（含占比饼图） · 或者使用我的油猴脚本：HHCLUB 自动抽奖 · 庆典版 https://greasyfork.org/zh-CN/scripts/591722"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/hhlotteryv3.png"
-    plugin_version = "3.0.2"
+    plugin_version = "3.0.3"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "hhlottery_"
@@ -1802,14 +1802,13 @@ class HHLottery(_LotteryRecovery, _PluginBase):
                     stop_reason = f"命中大奖：{prize_text}"
                     logger.info(f"🏆 {stop_reason}")
 
-                    # 立即通知（喜庆风格）
-                    self._notify_safely(
-                        "🎊✨ 天选之人！好运砸中你了！✨🎊",
-                        f"🏆 大奖降临：{prize_text}\n"
-                        f"💰 当前余额：{balance:,} 憨豆\n"
-                        f"🎲 本轮已抽：{draw_count} 次\n\n"
-                        "🌟 这一刻值得截图留念，答应我一定要炫一下好吗！\n"
-                        "🍀 建议顺手去买张彩票，今天运势真的拉满了。",
+                    # 大奖通知单独排版，标题计入 iOS 前五行。
+                    self._auxiliary(
+                        "大奖通知",
+                        self._send_jackpot_notification,
+                        prize_text,
+                        draw_count,
+                        balance,
                     )
 
                     # 赌徒模式开启：中奖后继续抽，不止损
@@ -2496,6 +2495,35 @@ class HHLottery(_LotteryRecovery, _PluginBase):
         if body:
             return f"{header}\n\n{body}\n\n—— 来自一直替你守着转盘的我 💛"
         return f"{header}\n\n—— 来自一直替你守着转盘的我 💛"
+
+    def _send_jackpot_notification(
+        self, prize_text: str, draw_count: int, balance: int | None
+    ) -> None:
+        """正文前四行固定为时间、奖品、抽数、余额，由调用方隔离通知异常。"""
+        if not self._notify:
+            return
+
+        ts = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        prize = " ".join(prize_text.split())
+        balance_text = f"{balance:,}" if balance is not None else "获取失败"
+        if self._gambler_mode:
+            action = "🎲 赌徒模式已开启，命中大奖后继续抽奖。"
+        elif self._grand_stop:
+            action = "🛑 已按大奖止损设置停止本轮，带上这份好运收工。"
+        else:
+            action = "🎲 大奖止损未开启，继续本轮抽奖。"
+        self.post_message(
+            mtype=MessageType.Plugin,
+            title="🎊 HHCLUB · 命中大奖！",
+            text=(
+                f"🕒 {ts}\n"
+                f"🏆 恭喜抽中：{prize} ×1\n"
+                f"🎲 本轮已抽：{draw_count} 次\n"
+                f"💰 当前余额：{balance_text} 憨豆\n\n"
+                "🌟 这一刻值得截图留念，答应我一定要炫一下好吗！\n"
+                f"{action}"
+            ),
+        )
 
     def _send_notification(self, message: str):
         """

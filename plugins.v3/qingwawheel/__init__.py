@@ -74,7 +74,7 @@ class QingWaWheel(_PluginBase):
     plugin_name = "青蛙幸运大转盘·焕新版"
     plugin_desc = "青蛙幸运大转盘工作台：单抽与 5/10 连抽、定时、通知、独立盈亏账本与只读站点记录"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/qingwawheel.png"
-    plugin_version = "3.0.2"
+    plugin_version = "3.0.3"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "qingwawheel_"
@@ -403,7 +403,7 @@ class QingWaWheel(_PluginBase):
             kwargs["proxies"] = settings.PROXY
         return RequestUtils(**kwargs)
 
-    def _fetch_balance(self, client):
+    def _read_balance(self, client):
         try:
             response = client.get_res(self.HOST + "/plugin/lucky-draw", allow_redirects=False)
         except Exception as error:
@@ -417,7 +417,10 @@ class QingWaWheel(_PluginBase):
             if response.status_code in (301, 302, 303, 307, 308, 401, 403):
                 raise AccountingError("Cookie 已失效或未登录，请更新 Cookie 后重试")
             raise AccountingError(f"余额页面读取失败（HTTP {response.status_code}）")
-        balance, cost = parse_page(response.text)
+        return parse_page(response.text)
+
+    def _fetch_balance(self, client):
+        balance, cost = self._read_balance(client)
         with self._data_lock:
             data = self._load_data()
             data["balance"] = {"value": balance, "time": _now()}
@@ -579,6 +582,8 @@ class QingWaWheel(_PluginBase):
                             + body.partition("\n")[2]
                         )
                     lines.append("⚠️ 账本状态暂时无法读取，请到工作台核对完整结果。")
+                if "命中大奖" in title:
+                    lines.pop(1)
                 self.post_message(
                     title="🐸 青蛙幸运大转盘 · " + title, text="\n".join(lines)
                 )
@@ -689,9 +694,17 @@ class QingWaWheel(_PluginBase):
                 count += size
                 big = self._is_big_prize(result, settings)
                 if big:
-                    prizes = "\n".join(
-                        f"🏆 {name} × {prize['count']}"
+                    notification_balance = "获取失败"
+                    if settings["notify"]:
+                        try:
+                            current_balance, _ = self._read_balance(client)
+                            notification_balance = f"{current_balance:,.2f}"
+                        except Exception as error:
+                            logger.warning("青蛙 大奖通知余额读取失败：%s", type(error).__name__)
+                    prizes = "、".join(
+                        f"{name} ×{prize['count']}"
                         for name, prize in result["prizes"].items()
+                        if self._is_big_prize({"prizes": {name: prize}}, settings)
                     )
                     ending = (
                         "🪷 大奖稳稳落在荷叶上，已按设置收好本轮惊喜。"
@@ -701,8 +714,8 @@ class QingWaWheel(_PluginBase):
                     self._notify(
                         settings,
                         "荷塘传喜 · 命中大奖！",
-                        f"🎊 荷塘里响起了庆祝的蛙鸣！\n\n本批奖品：\n{prizes}\n\n"
-                        f"🎲 本轮已确认：{count} 抽\n💰 余额估计：{estimate:,.2f} 蝌蚪\n\n{ending}",
+                        f"🏆 恭喜抽中：{prizes}\n"
+                        f"🎲 本轮已抽：{count} 次\n💰 当前余额：{notification_balance} 蝌蚪\n\n{ending}",
                     )
                 if big and settings["grand_stop"] and not settings["gambler_mode"]:
                     reason = "命中大奖后停止"

@@ -788,7 +788,7 @@ class BaoziLottery(_PluginBase):
     plugin_name = "包子幸运大转盘·焕新版"
     plugin_desc = "包子幸运大转盘焕新版：Vue 四页工作台，奶油暖橙配色与毛玻璃质感；单抽/官方十连、稳定发送间隔、余额超时只读恢复、魔力护栏、奖品统计、通知与中奖站内信清理；可选自动回收临时邀请（测试功能，默认关闭）。抽奖消耗站点魔力。"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/baozilottery.png"
-    plugin_version = "3.1.3"
+    plugin_version = "3.1.4"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "baozilottery_"
@@ -2045,8 +2045,7 @@ class BaoziLottery(_PluginBase):
                             count * cost, format_magic(magic), format_magic(spent), format_magic(won), reclaim_status)
                 if hits:
                     self._notify_result("🎉 欧气爆棚 · 命中大奖！",
-                                        ["🎊 这一把，直接封神！", "",
-                                         *(f"🏆 恭喜抽中：{name} ×{number}" for name, number in hits), "",
+                                        ["🏆 恭喜抽中：" + "、".join(f"{name} ×{number}" for name, number in hits),
                                          f"🎲 本轮已抽：{completed} 次",
                                          f"💰 当前余额：{notification_balance} 魔力", "",
                                          "🛑 见好就收，已替你停下本轮。" if self._grand_stop else

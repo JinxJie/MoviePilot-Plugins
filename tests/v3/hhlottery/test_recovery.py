@@ -54,6 +54,7 @@ def journal(plugin):
         "_clean_messages",
         "_send_status_report",
         "_send_notification",
+        "_send_jackpot_notification",
         "_format_notification",
         "_build_summary",
         "_build_overview_summary",
@@ -66,7 +67,11 @@ def test_auxiliary_failure_does_not_stop_confirmed_draws(plugin, method, monkeyp
     plugin._notify_interval = 1
     plugin._clean_mail = True
     plugin.BALANCE_CHECK_INTERVAL = 1
-    if method in ("_send_notification", "_format_notification"):
+    if method in (
+        "_send_notification",
+        "_send_jackpot_notification",
+        "_format_notification",
+    ):
         plugin._is_big_prize = Mock(return_value=True)
     failure = Mock(side_effect=ValueError("auxiliary failed"))
     monkeypatch.setattr(plugin, method, failure)
@@ -385,10 +390,115 @@ def test_balance_read_failures_keep_conservative_budget_and_reserve_stop(plugin)
 
 
 def test_grand_prize_stop_is_preserved_and_notification_failure_is_harmless(plugin):
+    plugin._notify = True
     plugin._grand_stop = True
     plugin._do_draw.return_value = {"ret": 0, "data": {"prize_text": "邀请卡"}}
-    plugin._send_notification = Mock(side_effect=OSError("notification failed"))
+    plugin.post_message.side_effect = OSError("notification failed")
     plugin._lottery_run()
+    assert plugin.post_message.called
     assert plugin._do_draw.call_count == 1
     assert aggregate(plugin)["totals"]["count"] == 1
     assert "命中大奖" in aggregate(plugin)["round_records"][-1]["stop_reason"]
+
+
+@pytest.mark.parametrize(
+    "balance,expected_balance", [(1234567, "1,234,567"), (0, "0"), (None, "获取失败")]
+)
+@pytest.mark.parametrize(
+    "prize_text,expected_prize",
+    [
+        ("邀请卡", "邀请卡"),
+        ("VIP × 7 天", "VIP × 7 天"),
+        ("憨豆 × 780,000", "憨豆 × 780,000"),
+        (" \n邀请卡\t ", "邀请卡"),
+    ],
+)
+def test_jackpot_first_five_logical_lines(
+    plugin, monkeypatch, balance, expected_balance, prize_text, expected_prize
+):
+    plugin._notify = True
+    instant = module.datetime(2026, 12, 7, 14, 13, 31, tzinfo=module.timezone.utc)
+    clock = Mock()
+    clock.now.return_value = instant
+    monkeypatch.setattr(module, "datetime", clock)
+
+    plugin._send_jackpot_notification(prize_text, 3590, balance)
+
+    message = plugin.post_message.call_args.kwargs
+    lines = [message["title"], *message["text"].splitlines()]
+    assert lines[:5] == [
+        "🎊 HHCLUB · 命中大奖！",
+        f"🕒 {instant.astimezone():%Y-%m-%d %H:%M:%S}",
+        f"🏆 恭喜抽中：{expected_prize} ×1",
+        "🎲 本轮已抽：3590 次",
+        f"💰 当前余额：{expected_balance} 憨豆",
+    ]
+    assert lines[5] == ""
+    assert "截图留念" in lines[6]
+    assert message["mtype"] == module.MessageType.Plugin
+    assert message["title"] not in message["text"]
+    plugin._fetch_balance.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "grand_stop,gambler_mode",
+    [(True, False), (False, False), (True, True), (False, True)],
+)
+def test_jackpot_footer_matches_actual_stop_or_continue(plugin, grand_stop, gambler_mode):
+    plugin._notify = True
+    plugin._grand_stop = grand_stop
+    plugin._gambler_mode = gambler_mode
+    plugin._reserve_beans = 99970
+    plugin._do_draw.side_effect = [
+        {"ret": 0, "data": {"prize_text": "谢谢参与"}},
+        {"ret": 0, "data": {"prize_text": "邀请卡"}},
+        {"ret": 0, "data": {"prize_text": "谢谢参与"}},
+    ]
+
+    plugin._lottery_run()
+
+    jackpot = [
+        call.kwargs
+        for call in plugin.post_message.call_args_list
+        if "命中大奖" in call.kwargs["title"]
+    ]
+    assert len(jackpot) == 1
+    lines = [jackpot[0]["title"], *jackpot[0]["text"].splitlines()]
+    module.datetime.strptime(lines[1], "🕒 %Y-%m-%d %H:%M:%S")
+    assert lines[2:6] == [
+        "🏆 恭喜抽中：邀请卡 ×1",
+        "🎲 本轮已抽：2 次",
+        "💰 当前余额：99,980 憨豆",
+        "",
+    ]
+    stops = grand_stop and not gambler_mode
+    assert ("已按大奖止损设置停止本轮" in lines[-1]) == stops
+    assert ("继续" in lines[-1]) == (not stops)
+    assert ("赌徒模式已开启" in lines[-1]) == gambler_mode
+    expected_draws = 2 if stops else 3
+    assert plugin._do_draw.call_count == expected_draws
+    assert aggregate(plugin)["totals"]["count"] == expected_draws
+    assert aggregate(plugin)["totals"]["cost"] == expected_draws * 10
+    assert plugin._fetch_balance.call_count == 2  # 初始与最终校准，无通知额外请求。
+
+
+def test_jackpot_uses_existing_vip_balance_calibration(plugin):
+    plugin._notify = True
+    plugin._grand_stop = True
+    plugin._do_draw.return_value = {"ret": 0, "data": {"prize_text": "VIP × 7 天"}}
+    plugin._fetch_balance.side_effect = [(100000, 10), (1099990, 10), (1099990, 10)]
+
+    plugin._lottery_run()
+
+    jackpot = plugin.post_message.call_args_list[0].kwargs
+    assert jackpot["title"] == "🎊 HHCLUB · 命中大奖！"
+    assert jackpot["text"].splitlines()[3] == "💰 当前余额：1,099,990 憨豆"
+    assert plugin._fetch_balance.call_count == 3  # 只保留原有的 VIP 校准请求。
+    assert aggregate(plugin)["totals"]["earned"] == 1000000
+    assert plugin._do_draw.call_count == 1
+
+
+def test_jackpot_notification_respects_disabled_switch(plugin):
+    plugin._send_jackpot_notification("邀请卡", 1, 99990)
+    plugin.post_message.assert_not_called()
+    plugin._fetch_balance.assert_not_called()

@@ -2396,9 +2396,12 @@ def test_bulk_progress_grand_prize_and_template(balance, displayed):
     assert "运行状态" in progress["title"] and "已抽：10 次" in progress["text"]
     assert "本轮战利品" in progress["text"]
     assert jackpot["title"] == "🎉 欧气爆棚 · 命中大奖！"
-    assert "这一把，直接封神！" in jackpot["text"]
-    assert "🏆 恭喜抽中：VIP 7天 ×1" in jackpot["text"]
-    assert "本轮已抽：10 次" in jackpot["text"]
+    assert jackpot["text"].splitlines()[1:5] == [
+        "🏆 恭喜抽中：VIP 7天 ×1",
+        "🎲 本轮已抽：10 次",
+        f"💰 当前余额：{displayed} 魔力",
+        "",
+    ]
     assert "见好就收，已替你停下本轮" in jackpot["text"]
     assert result["message"] == "命中大奖，已按设置停止"
     assert "命中大奖，已按设置停止" in settlement["text"]
@@ -2473,33 +2476,34 @@ def test_progress_notification_reads_post_draw_balance_without_grand_prize():
 
 
 @pytest.mark.parametrize("grand_stop", [True, False])
-def test_grand_prize_notification_without_progress_uses_live_balance(grand_stop):
-    obj, session = plugin(
-        [
-            Response(payload={"ret": 0, "data": {"prize_text": "VIP 7天 ×2"}}),
-            Response(payload={"ret": 0, "data": {"prize_text": "谢谢参与"}}),
-        ],
-        count=2,
-        mode="single",
-        notify_interval=0,
-        grand_stop=grand_stop,
-        big_prize_keywords=" , VIP, 7天 , ",
-    )
-    balances = (
-        [2200, 2200, 2100, 2100] if grand_stop else [2200, 2200, 2100, 2100, 2000]
-    )
-    with patch.object(
-        obj, "_read_page", side_effect=[(100, value) for value in balances]
-    ) as read_page:
+@pytest.mark.parametrize("mode, draws, prize_text, displayed_prizes", [
+    ("single", 1, "VIP 7天", "VIP 7天 ×1"),
+    ("bulk", 10, "2次 VIP 7天<br>1次 魔力 1000000<br>7次 谢谢参与", "VIP 7天 ×2、魔力 1000000 ×1"),
+])
+def test_grand_prize_notification_without_progress_uses_live_balance(grand_stop, mode, draws, prize_text, displayed_prizes):
+    obj, session = plugin([Response(payload={"ret": 0, "data": {"prize_text": prize_text}}),
+                           Response(payload={"ret": 0, "data": {"prize_text":
+                                    "10次 谢谢参与" if mode == "bulk" else "谢谢参与"}})],
+                          count=draws * 2, mode=mode, notify_interval=0, grand_stop=grand_stop,
+                          big_prize_keywords=" , VIP, 7天 , 1000000, ")
+    balances = [2200, 2200, 2100, 2100] if grand_stop else [2200, 2200, 2100, 2100, 2000]
+    with patch.object(obj, "_read_page", side_effect=[(100, value) for value in balances]) as read_page:
         result = obj._run()
-    assert result["count"] == (1 if grand_stop else 2)
+    assert result["count"] == draws * (1 if grand_stop else 2)
     assert result["success"] is True
-    assert len(session.posts) == result["count"]
+    assert len(session.posts) == (1 if grand_stop else 2)
     assert read_page.call_count == len(balances)
     jackpot, settlement = obj.messages
     assert "命中大奖" in jackpot["title"] and "抽奖结束" in settlement["title"]
-    assert jackpot["text"].count("🏆 恭喜抽中：VIP 7天 ×2") == 1
-    assert "当前余额：2,100 魔力" in jackpot["text"]
+    preview = [jackpot["title"], *jackpot["text"].splitlines()]
+    assert preview[1].startswith("🕒 ")
+    assert preview[2:5] == [
+        f"🏆 恭喜抽中：{displayed_prizes}",
+        f"🎲 本轮已抽：{draws} 次",
+        "💰 当前余额：2,100 魔力",
+    ]
+    assert preview[5] == ""
+    assert jackpot["text"].count(f"🏆 恭喜抽中：{displayed_prizes}") == 1
     if grand_stop:
         assert "见好就收，已替你停下本轮" in jackpot["text"]
     else:

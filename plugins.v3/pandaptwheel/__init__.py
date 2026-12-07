@@ -75,7 +75,7 @@ class PandaPTWheel(_PluginBase):
     plugin_name = "PANDA幸运大转盘·焕新版"
     plugin_desc = "PANDA 幸运大转盘工作台：单抽与 10/20/50/100 连抽、定时、通知、独立盈亏账本与只读站点记录"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/pandaptwheel.png"
-    plugin_version = "3.0.2"
+    plugin_version = "3.0.3"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "pandaptwheel_"
@@ -422,7 +422,7 @@ class PandaPTWheel(_PluginBase):
             kwargs["proxies"] = settings.PROXY
         return RequestUtils(**kwargs)
 
-    def _fetch_balance(self, client):
+    def _read_balance(self, client):
         try:
             response = client.get_res(self.HOST + "/plugin/lucky-draw", allow_redirects=False)
         except Exception as error:
@@ -436,7 +436,10 @@ class PandaPTWheel(_PluginBase):
             if response.status_code in (301, 302, 303, 307, 308, 401, 403):
                 raise AccountingError("Cookie 已失效或未登录，请更新 Cookie 后重试")
             raise AccountingError(f"余额页面读取失败（HTTP {response.status_code}）")
-        balance, cost = parse_page(response.text)
+        return parse_page(response.text)
+
+    def _fetch_balance(self, client):
+        balance, cost = self._read_balance(client)
         with self._data_lock:
             data = self._load_data()
             data["balance"] = {"value": balance, "time": _now()}
@@ -692,7 +695,7 @@ class PandaPTWheel(_PluginBase):
             if word.strip()
         ]
         return [
-            f"{name}×{prize['count']}"
+            f"{name} ×{prize['count']}"
             for name, prize in result["prizes"].items()
             if prize["type"] in ("vip", "invite") or any(word in name.casefold() for word in keywords)
         ]
@@ -735,6 +738,8 @@ class PandaPTWheel(_PluginBase):
                     lines.append(
                         "⚠️ 暂时读不到完整账本状态，请到工作台核对后再看本轮收获。"
                     )
+                if "命中大奖" in title:
+                    lines.pop(1)
                 self.post_message(
                     title="🐼 PANDA幸运大转盘 · " + title, text="\n".join(lines)
                 )
@@ -923,7 +928,14 @@ class PandaPTWheel(_PluginBase):
                 count += size
                 hits = self._big_prize_hits(result, settings)
                 if hits:
-                    prizes = "\n".join(f"🏆 {hit}" for hit in hits)
+                    notification_balance = "获取失败"
+                    if settings["notify"]:
+                        try:
+                            current_balance, _ = self._read_balance(client)
+                            notification_balance = f"{current_balance:,.2f}"
+                        except Exception as error:
+                            logger.warning("PANDA 大奖通知余额读取失败：%s", type(error).__name__)
+                    prizes = "、".join(hits)
                     ending = (
                         "🧺 珍藏竹篮已经合上，已按设置停下本轮，安心收下这份惊喜。"
                         if settings["grand_stop"]
@@ -932,8 +944,8 @@ class PandaPTWheel(_PluginBase):
                     self._notify(
                         settings,
                         "竹林报喜 · 命中大奖！",
-                        f"🎊 熊猫抱着大奖来敲门啦！\n\n{prizes}\n\n"
-                        f"🎲 本轮已确认：{count} 抽\n💰 余额估计：{estimate:,.2f} 魔力\n\n{ending}",
+                        f"🏆 恭喜抽中：{prizes}\n"
+                        f"🎲 本轮已抽：{count} 次\n💰 当前余额：{notification_balance} 魔力\n\n{ending}",
                     )
                 if hits and settings["grand_stop"]:
                     reason = "命中大奖后停止"

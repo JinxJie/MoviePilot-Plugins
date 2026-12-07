@@ -78,10 +78,10 @@ def test_version_index_dependency_manifest_and_vue_federation_sdk():
     manifest = tomllib.loads(
         (ROOT / "plugins.v3/hhlottery/pyproject.toml").read_text(encoding="utf-8")
     )
-    assert entry["version"] == HHLottery.plugin_version == "3.0.2"
+    assert entry["version"] == HHLottery.plugin_version == "3.0.3"
     assert entry["system_version"] == ">=3.0.0"
     assert entry["release"] is True
-    assert next(iter(entry["history"])) == "v3.0.2"
+    assert next(iter(entry["history"])) == "v3.0.3"
     assert legacy["version"] == "1.0.9"
     assert HHLottery.plugin_config_prefix == "hhlottery_"
     assert issubclass(HHLottery, _PluginBase)
