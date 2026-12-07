@@ -84,7 +84,7 @@ def run(plugin, deferred):
 
 def test_metadata_and_local_contract(plugin):
     assert isinstance(plugin, _PluginBase)
-    assert plugin.plugin_version == "3.0.0"
+    assert plugin.plugin_version == "3.0.1"
     assert plugin.plugin_config_prefix == "pandaptwheel_"
     assert plugin.get_render_mode() == ("vue", "dist/assets")
     form, defaults = plugin.get_form()
@@ -218,6 +218,20 @@ def records_payload(results, total=222, first_id=101):
     }
 
 
+BALANCE_TEXT = "当前用户拥有魔力：2363777.0<br>每次抽奖需要魔力：2000"
+
+
+def records_aware_get(records=None, text=BALANCE_TEXT):
+    """余额页与可读的中奖明细；默认明细为空，用于“确认无新记录才重试”的判定。"""
+
+    def get(url, *args, **kwargs):
+        if url.endswith("/winning-records"):
+            return response(records_payload(records or []))
+        return response(text=text)
+
+    return get
+
+
 def test_real_panda_bulk_text_is_fully_accounted():
     result = parse_prizes(PANDA_BULK_TEXT, 10)
     assert result["count"] == 10
@@ -271,15 +285,16 @@ def test_resolve_recovers_prizes_from_site_details(plugin, deferred):
     plugin.init_plugin({"batch_size": 10, "max_count": 10, "notify": False, "grand_stop": False})
     client = module.RequestUtils.return_value
     client.post_res.side_effect = TimeoutError("lost")
-    # 明细读取失败 + 余额未变 → 判定未扣费，重试到上限后结束，不再锁死。
-    client.get_res.side_effect = lambda *a, **k: response(text="当前用户拥有魔力：2363777.0<br>每次抽奖需要魔力：2000")
+    # 明细读不到时不能证明未扣费：只提交一次，按已消耗归档并继续，不重发本批。
+    client.get_res.side_effect = lambda *a, **k: response(text=BALANCE_TEXT)
     run(plugin, deferred)
-    assert client.post_res.call_count == plugin.MAX_CONSECUTIVE_ERRORS
+    assert client.post_res.call_count == 1
+    assert plugin._api_workbench()["unknown_history"][-1]["count"] == 10
     plugin.init_plugin({"batch_size": 10, "max_count": 10, "notify": False, "grand_stop": False})
     client.post_res.reset_mock()
     client.post_res.return_value = response({"ret": 0, "data": {"prize_text": "魔力 1000"}})
     client.get_res.side_effect = [
-        response(text="当前用户拥有魔力：2363777.0<br>每次抽奖需要魔力：2000"),
+        response(text=BALANCE_TEXT),
         response(records_payload(["谢谢参与"], first_id=100)),
         response(records_payload(["魔力 1000"] * 10, first_id=101)),
     ]
@@ -309,15 +324,17 @@ def test_executed_but_unparsable_is_archived_and_round_advances(plugin, deferred
 @pytest.mark.parametrize("bad", [None, {}, {"ret": False}, {"ret": "0"}])
 def test_invalid_response_is_verified_unbilled_before_retry(plugin, deferred, bad):
     client = module.RequestUtils.return_value
+    client.get_res.side_effect = records_aware_get()
     client.post_res.return_value = response(bad)
     snapshot = run(plugin, deferred)
-    # 响应无效不代表已执行；余额未变且无新记录 → 允许有界重试。
+    # 响应无效不代表已执行；确认无新记录且余额未变 → 允许有界重试。
     assert client.post_res.call_count == plugin.MAX_CONSECUTIVE_ERRORS
     assert snapshot["unknown_history"] == []
     assert snapshot["total"]["cost"] == 0
 
 
 def test_lost_post_is_verified_unbilled_and_bounded(plugin, deferred):
+    module.RequestUtils.return_value.get_res.side_effect = records_aware_get()
     module.RequestUtils.return_value.post_res.side_effect = TimeoutError("Cookie=secret")
     snapshot = run(plugin, deferred)
     assert "secret" not in json.dumps(snapshot)
@@ -325,6 +342,15 @@ def test_lost_post_is_verified_unbilled_and_bounded(plugin, deferred):
     assert snapshot["total"]["cost"] == 0
     # 确认未扣费才重试，且重试有上限。
     assert module.RequestUtils.return_value.post_res.call_count == plugin.MAX_CONSECUTIVE_ERRORS
+
+
+def test_unreadable_record_baseline_is_archived_instead_of_retried(plugin, deferred):
+    # 明细接口读不到时无法证明“无新记录”，不能仅凭余额相同就补发付费请求。
+    module.RequestUtils.return_value.post_res.side_effect = TimeoutError("lost")
+    run(plugin, deferred)
+    snapshot = plugin._api_workbench()
+    assert module.RequestUtils.return_value.post_res.call_count == 1
+    assert snapshot["unknown_history"][-1]["count"] == 1
 
 
 def test_explicit_refusal_clears_pending_without_false_cost(plugin, deferred):
@@ -727,9 +753,10 @@ def test_grand_stop_waits_until_entire_batch_accounted(plugin, deferred):
 
 @pytest.mark.parametrize("status", [302, 307, 403, 500])
 def test_non_success_paid_http_status_retries_only_when_unbilled(plugin, deferred, status):
+    module.RequestUtils.return_value.get_res.side_effect = records_aware_get()
     module.RequestUtils.return_value.post_res.return_value = response(status=status)
     snapshot = run(plugin, deferred)
-    # 非 200 不代表已执行；余额未变且无新记录 → 有界重试，不记消费。
+    # 非 200 不代表已执行；确认无新记录且余额未变 → 有界重试，不记消费。
     assert snapshot["total"]["cost"] == 0
     assert module.RequestUtils.return_value.post_res.call_count == plugin.MAX_CONSECUTIVE_ERRORS
 

@@ -9,24 +9,24 @@ HHCLUB 自动抽奖插件 - MoviePilot V2/V3 兼容
 - 抽奖统计与历史记录
 """
 
-import re
-import time
 import json
+import re
+import threading
+import time
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from app.core.config import settings
+from apscheduler.triggers.cron import CronTrigger
 from app.log import logger
+from app.plugins import _PluginBase
 from app.schemas.types import EventType, NotificationType
 from app.utils.http import RequestUtils
-from apscheduler.triggers.cron import CronTrigger
-
-from app.plugins import _PluginBase
-from .helpers import _load_cookiecloud_helper, _load_site_oper, _short_domain, _number
+from .helpers import _load_cookiecloud_helper, _load_site_oper, _number, _short_domain
+from .recovery import _JournalWriteError, _LotteryRecovery
 
 
-class HHLottery(_PluginBase):
+class HHLottery(_LotteryRecovery, _PluginBase):
     """
     HHCLUB 自动抽奖插件
     """
@@ -35,7 +35,7 @@ class HHLottery(_PluginBase):
     plugin_name = "HHCLUB 自动抽奖"
     plugin_desc = "HHCLUB 自动抽奖增强版 · 大奖即时通知、站内信自动清理、Cron 定时运行 · 盈亏统计、奖品总览与命中明细（含占比饼图） · 或者使用我的油猴脚本：HHCLUB 自动抽奖 · 庆典版 https://greasyfork.org/zh-CN/scripts/591722"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/hhlottery.png"
-    plugin_version = "1.0.8"
+    plugin_version = "1.0.9"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "hhlottery_"
@@ -141,6 +141,8 @@ class HHLottery(_PluginBase):
     _big_prize_keywords: str = "VIP,邀请,780000"
     _stats_migrated: bool = False
     _clean_mail: bool = True
+    _grand_stop: bool = True
+    _gambler_mode: bool = False
     _onlyonce: bool = False
     _stop_current: bool = False
     _save_marker: str = ""
@@ -160,129 +162,195 @@ class HHLottery(_PluginBase):
     _last_duration_ms: int = 0
     _last_draw_sent_at: float = 0.0
     _quick_retry_ms: int = 0
+
+    def __init__(self):
+        """初始化任务生命周期状态，确保所有入口共享同一提交闸门。"""
+        super().__init__()
+        self._submit_lock = threading.RLock()
+        self._generation = 0
+        self._active_token = None
+        self._pending_start = False
+        self._queued_start = False
+        self._running = False
+        self._stop_requested = False
+        self._notify_on_stop = False
+        self._config_seq = 0
+        self._active_seq = 0
+        self._active_cookie = ""
+        self._state_error = None
+        self._last_data_error = None
+        self._thread = None
+
+    def _activity_locked(self) -> bool:
+        """返回当前是否存在运行中或已排队的任务。"""
+        return bool(self._running or self._pending_start)
+
+    def _state_locked(self) -> str:
+        """将内部生命周期状态转换为工作台公开状态。"""
+        if self._running or self._pending_start or self._queued_start:
+            return "stopping" if self._stop_requested else ("running" if self._running else "queued")
+        return "idle"
+
+    def _set_state_error(self, message: Optional[str]) -> None:
+        """记录工作台可见的最近一次运行错误。"""
+        with self._submit_lock:
+            self._state_error = self._safe_text(message) if message else None
+
+    def _is_cancelled(self, token: Optional[int]) -> bool:
+        """检查任务 token 是否已被停止或配置接管。"""
+        with self._submit_lock:
+            return bool(
+                self._stop_requested
+                or (token is not None and token != self._generation)
+                or (token is not None and token != self._active_token)
+            )
+
+    def _start_worker(self, source: str = "manual", allow_queued: bool = False) -> Tuple[bool, str]:
+        """以一次原子 admission 启动后台任务，避免重复线程。"""
+        with self._submit_lock:
+            if self._activity_locked():
+                return False, "抽奖任务正在运行中"
+            if self._stop_requested and not allow_queued:
+                return False, "抽奖任务正在停止，请稍后重试"
+            self._generation += 1
+            token = self._generation
+            self._active_token = token
+            self._pending_start = True
+            self._queued_start = False
+            self._stop_requested = False
+            self._notify_on_stop = False
+            self._state_error = None
+            self._active_seq = self._config_seq
+            logger.info("▶️ %s 任务排队：token=%s，配置序号=%s", source, token, self._config_seq)
+            try:
+                thread = threading.Thread(
+                    target=self._worker_entry,
+                    args=(token,),
+                    daemon=True,
+                    name="hhlottery-lottery",
+                )
+                self._thread = thread
+                thread.start()
+            except Exception as err:
+                self._pending_start = False
+                self._active_token = None
+                self._thread = None
+                self._state_error = "任务启动失败"
+                logger.error("HHCLUB 抽奖线程启动失败：%s", err, exc_info=True)
+                return False, "任务启动失败，请稍后重试"
+        return True, "抽奖任务已启动"
+
+    def _worker_entry(self, token: int) -> None:
+        """校验 token 后运行任务，并在所有失败路径清理 admission 状态。"""
+        launch_queued = False
+        with self._submit_lock:
+            if token != self._active_token:
+                return
+            if self._stop_requested:
+                self._pending_start = False
+                self._active_token = None
+                self._thread = None
+                if self._queued_start:
+                    self._queued_start = False
+                    launch_queued = True
+                else:
+                    self._stop_requested = False
+                    self._notify_on_stop = False
+            else:
+                self._pending_start = False
+                self._running = True
+        if launch_queued:
+            self._start_worker(source="配置接管", allow_queued=True)
+            return
+        with self._submit_lock:
+            if token != self._active_token:
+                return
+            if not self._running:
+                return
+        try:
+            self._lottery_run(token)
+        except BaseException as err:
+            self._set_state_error("抽奖任务异常停止")
+            logger.error("HHCLUB 抽奖任务线程异常：%s", err, exc_info=True)
+        finally:
+            launch_queued = False
+            with self._submit_lock:
+                if token == self._active_token:
+                    self._running = False
+                    self._pending_start = False
+                    self._active_token = None
+                    self._thread = None
+                    if self._queued_start:
+                        self._queued_start = False
+                        launch_queued = True
+                    elif not self._queued_start:
+                        self._stop_requested = False
+                        self._notify_on_stop = False
+            if launch_queued:
+                self._start_worker(source="配置接管", allow_queued=True)
+
+    def _lottery_job(self):
+        """定时入口：同步执行一次 admission 后的抽奖任务。"""
+        ok, message = self._start_worker(source="定时任务")
+        if not ok:
+            logger.warning("HHCLUB 定时任务跳过：%s", message)
+        return ok, message
+
     def init_plugin(self, config: dict = None):
-        """
-        初始化插件，加载配置
-        """
-        if config:
-            self._enabled = config.get("enabled", False)
-            self._cron = config.get("cron", "5 0 * * *")
-            self._cookie_source = config.get("cookie_source", "manual")
-            self._host = config.get("host", "hhanclub.net")
-            self._cookie = config.get("cookie", "")
-            self._site_url = config.get("site_url", "https://hhanclub.net").rstrip("/")
-            self._interval = int(config.get("interval") or self.DEFAULT_INTERVAL)
-            self._max_count = int(config.get("max_count") or 0)
-            self._reserve_beans = int(config.get("reserve_beans") or 0)
+        """初始化配置，并在接管旧任务时串行安排其退出与后续 one-shot。"""
+        if not config:
+            return
+
+        config = dict(config)
+        with self._submit_lock:
+            was_active = self._activity_locked()
+            if was_active:
+                # 只标记停止并推进代次，绝不伪造 _running=False；旧线程必须自行退出。
+                self._stop_requested = True
+                self._generation += 1
+                self._notify_on_stop = False
+                logger.info("🛑 新配置接管：等待旧任务退出（generation=%s）", self._generation)
+
+            self._enabled = bool(config.get("enabled", False))
+            self._cron = str(config.get("cron") or "5 0 * * *")
+            source = config.get("cookie_source", "manual")
+            self._cookie_source = source if source in ("manual", "site") else "manual"
+            self._host = str(config.get("host") or "hhanclub.net").strip()
+            self._cookie = str(config.get("cookie") or "").strip()
+            self._site_url = str(config.get("site_url") or "https://hhanclub.net").rstrip("/")
+            self._interval = max(1, min(self.MAX_INTERVAL, int(_number(config.get("interval"), self.DEFAULT_INTERVAL, int))))
+            self._max_count = max(0, int(_number(config.get("max_count"), 0, int)))
+            self._reserve_beans = max(0, int(_number(config.get("reserve_beans"), 0, int)))
             self._log_lines = 200
-            self._notify = config.get("notify", True)
-            self._notify_interval = int(config.get("notify_interval") or 100)
-            self._big_prize_keywords = config.get("big_prize_keywords", "VIP,邀请,780000")
-            self._clean_mail = config.get("clean_mail", True)
-            self._grand_stop = config.get("grand_stop", True)
-            self._gambler_mode = config.get("gambler_mode", False)
-            self._onlyonce = config.get("onlyonce", False)
-            self._stop_current = config.get("stop_current", False)
+            self._notify = bool(config.get("notify", True))
+            self._notify_interval = max(0, int(_number(config.get("notify_interval"), 100, int)))
+            self._big_prize_keywords = str(config.get("big_prize_keywords") or "VIP,邀请,780000")
+            self._clean_mail = bool(config.get("clean_mail", True))
+            self._grand_stop = bool(config.get("grand_stop", True))
+            self._gambler_mode = bool(config.get("gambler_mode", False))
+            self._onlyonce = bool(config.get("onlyonce", False))
+            self._stop_current = bool(config.get("stop_current", False))
             self._save_marker = config.get("save_marker", "")
             self._seen_save_marker = config.get("seen_save_marker", "")
             if self._gambler_mode:
                 self._max_count = 0
 
-            self._config_seq = int(config.get("config_seq") or (self._config_seq + 1))
-            self._save_epoch = int(config.get("save_epoch") or self._save_epoch)
+            old_seq = int(getattr(self, "_config_seq", 0) or 0)
+            self._config_seq = int(_number(config.get("config_seq"), old_seq + 1, int))
+            self._save_epoch = int(_number(config.get("save_epoch"), getattr(self, "_save_epoch", 0), int))
             self._save_id = config.get("save_id", "")
             self._current_save_version = config.get("current_save_version", "")
-            logger.info(f"🧩 载入配置序号：{self._config_seq}，save_id={self._save_id!r}，current_save_version={self._current_save_version!r}，stop_current={self._stop_current}，onlyonce={self._onlyonce}")
-            if self._save_marker:
-                logger.info(f"🪪 当前保存标记：{self._save_marker}，已消费标记：{self._seen_save_marker or '-'}")
 
-        # 最新保存接管：任何一次新的保存都先让旧任务退出，再按最新配置决定是否启动
-        if self._cookie or self._cookie_source == "site":
-            # 生成本次保存版本
+            eligible = bool(self._cookie or self._cookie_source == "site")
             self._save_epoch += 1
             self._current_save_version = f"{self._config_seq}-{self._save_epoch}"
-            logger.info(f"🧭 保存事件到达：version={self._current_save_version}，当前运行={self._running}，onlyonce={self._onlyonce}，stop_current={self._stop_current}")
+            logger.info(
+                "🧩 载入配置序号：%s，onlyonce=%s，stop_current=%s，interval=%s，notify_interval=%s",
+                self._config_seq, self._onlyonce, self._stop_current,
+                self._interval, self._notify_interval,
+            )
 
-            # 如果当前有任务，先停掉旧任务
-            if self._running:
-                logger.info(f"🛑 新保存接管：先停止旧任务（version={self._current_save_version}）")
-                self._stop_requested = True
-                self._running = False
-                self._config_seq += 1
-
-            # 停止开关：只停不启
-            if self._stop_current:
-                self._notify_on_stop = True
-                logger.info(f"🛑 stop_current 触发：停止当前抽奖并清除启动指令（version={self._current_save_version}）")
-                self._stop_current = False
-                self.update_config({
-                    "enabled": self._enabled,
-                    "cron": self._cron,
-                    "cookie_source": self._cookie_source,
-                    "host": self._host,
-                    "cookie": self._cookie,
-                    "site_url": self._site_url,
-                    "interval": self._interval,
-                    "max_count": 0 if self._gambler_mode else self._max_count,
-                    "reserve_beans": self._reserve_beans,
-                    "notify": self._notify,
-                    "notify_interval": self._notify_interval,
-                    "big_prize_keywords": self._big_prize_keywords,
-                    "clean_mail": self._clean_mail,
-                    "grand_stop": self._grand_stop,
-                    "gambler_mode": self._gambler_mode,
-                    "onlyonce": False,
-                    "stop_current": False,
-                    "config_seq": self._config_seq,
-                    "save_id": self._save_id,
-                    "save_epoch": self._save_epoch,
-                    "save_marker": self._save_marker,
-                    "seen_save_marker": self._seen_save_marker,
-                    "current_save_version": self._current_save_version,
-                })
-                self._api_stop_lottery()
-                return
-
-            # onlyonce：只允许当前保存版本触发一次
-            if self._onlyonce:
-                logger.info(f"▶️ 最新保存触发 onlyonce：version={self._current_save_version}")
-                self._onlyonce = False
-                self.update_config({
-                    "enabled": self._enabled,
-                    "cron": self._cron,
-                    "cookie_source": self._cookie_source,
-                    "host": self._host,
-                    "cookie": self._cookie,
-                    "site_url": self._site_url,
-                    "interval": self._interval,
-                    "max_count": 0 if self._gambler_mode else self._max_count,
-                    "reserve_beans": self._reserve_beans,
-                    "notify": self._notify,
-                    "notify_interval": self._notify_interval,
-                    "big_prize_keywords": self._big_prize_keywords,
-                    "clean_mail": self._clean_mail,
-                    "grand_stop": self._grand_stop,
-                    "gambler_mode": self._gambler_mode,
-                    "onlyonce": False,
-                    "stop_current": False,
-                    "config_seq": self._config_seq,
-                    "save_id": self._save_id,
-                    "save_epoch": self._save_epoch,
-                    "save_marker": self._save_marker,
-                    "seen_save_marker": self._seen_save_marker,
-                    "current_save_version": self._current_save_version,
-                })
-                if not self._running:
-                    self._stop_requested = False
-                    self._active_seq = self._config_seq
-                    logger.info(f"▶️ 立即运行一次：配置序号 {self._config_seq}，version={self._current_save_version}")
-                    import threading
-                    threading.Thread(target=self._lottery_job, daemon=True).start()
-                return
-
-            # 普通保存：只更新，不自动起轮
-            logger.info(f"💾 普通保存完成，不自动启动（version={self._current_save_version}）")
-            self.update_config({
+            persisted = {
                 "enabled": self._enabled,
                 "cron": self._cron,
                 "cookie_source": self._cookie_source,
@@ -306,8 +374,34 @@ class HHLottery(_PluginBase):
                 "save_marker": self._save_marker,
                 "seen_save_marker": self._seen_save_marker,
                 "current_save_version": self._current_save_version,
-            })
-            return
+            }
+
+            if not eligible:
+                return
+
+            if self._stop_current:
+                self._queued_start = False
+                self._stop_requested = bool(was_active)
+                self._notify_on_stop = bool(was_active)
+                self._stop_current = False
+                self.update_config(persisted)
+                return
+
+            if self._onlyonce:
+                self._onlyonce = False
+                self.update_config(persisted)
+                if was_active:
+                    # 由旧 worker finally 在确认退出后启动，避免两个 worker 重叠。
+                    self._queued_start = True
+                    return
+                start_now = True
+            else:
+                self.update_config(persisted)
+                start_now = False
+
+        if start_now:
+            self._start_worker(source="onlyonce")
+
 
     def get_state(self) -> bool:
         """
@@ -333,7 +427,7 @@ class HHLottery(_PluginBase):
 
     def get_api(self) -> List[Dict[str, Any]]:
         """
-        注册 API 路由
+        注册旧接口与工作台接口；工作台接口由宿主以 Bearer 保护。
         """
         return [
             {
@@ -350,7 +444,48 @@ class HHLottery(_PluginBase):
                 "endpoint": self._api_get_stats,
                 "methods": ["GET"],
             },
+            {
+                "path": "/workbench",
+                "summary": "HHCLUB 工作台快照",
+                "description": "读取本地抽奖状态与统计",
+                "endpoint": self._api_workbench,
+                "methods": ["GET"],
+                "auth": "bear",
+            },
+            {
+                "path": "/workbench/start",
+                "summary": "启动 HHCLUB 抽奖",
+                "description": "排队执行一次抽奖任务",
+                "endpoint": self._api_workbench_start,
+                "methods": ["POST"],
+                "auth": "bear",
+            },
+            {
+                "path": "/workbench/stop",
+                "summary": "停止 HHCLUB 抽奖",
+                "description": "请求停止当前抽奖任务",
+                "endpoint": self._api_workbench_stop,
+                "methods": ["POST"],
+                "auth": "bear",
+            },
         ]
+
+    @staticmethod
+    def get_render_mode() -> Tuple[str, str]:
+        """声明 Vue 工作台使用的联邦资源目录。"""
+        return "vue", "dist/assets"
+
+    @staticmethod
+    def get_sidebar_nav() -> List[Dict[str, Any]]:
+        """将工作台注册到宿主管理侧边栏的 main 导航。"""
+        return [{
+            "nav_key": "main",
+            "title": "HHCLUB 幸运工作台",
+            "icon": "mdi-slot-machine",
+            "section": "system",
+            "permission": "admin",
+            "order": 50,
+        }]
 
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
         """返回插件配置表单"""
@@ -379,12 +514,8 @@ class HHLottery(_PluginBase):
         today_records = [r for r in round_records if str(r.get("time") or "")[:10] == today]
 
         def sum_records(records: List[dict]) -> dict:
-            return {
-                "count": sum(int(r.get("count", 0) or 0) for r in records),
-                "cost": sum(int(r.get("cost", 0) or 0) for r in records),
-                "earned": sum(int(r.get("earned", 0) or 0) for r in records),
-                "wins": sum(int(r.get("wins", 0) or 0) for r in records),
-            }
+            summary = self._summary_for_records(records)
+            return {key: summary[key] for key in ("count", "cost", "earned", "wins")}
 
         def sum_metrics(records: List[dict]) -> dict:
             return {
@@ -799,32 +930,30 @@ class HHLottery(_PluginBase):
 
     # ======================== 核心逻辑 ========================
 
-    def _lottery_job(self):
+    def _lottery_run(self, token: Optional[int] = None):
         """
         抽奖主任务入口
         流程：获取余额 → 循环抽奖 → 清理站内信 → 发送汇总通知
         """
-        if self._running:
-            logger.warning("HHCLUB 抽奖任务正在运行，跳过本次")
+        if token is not None and self._is_cancelled(token):
             return
-
-        self._running = True
-        self._stop_requested = False
-        self._notify_on_stop = False
+        self._journal_round_id = None
         self._last_duration_ms = 0
         self._last_draw_sent_at = 0.0
         self._quick_retry_ms = 0
         active_seq = self._active_seq = self._config_seq
         logger.info(f"🎰 HHCLUB 自动抽奖任务开始（配置序号 {active_seq}）")
-        logger.info(f"🔐 当前活跃序号={self._active_seq}，最新配置序号={self._config_seq}")
+        logger.info(
+            f"🔐 当前活跃序号={self._active_seq}，最新配置序号={self._config_seq}"
+        )
 
         # 解析 Cookie（手动填写 / 站点管理）
         self._active_cookie, cookie_note = self._resolve_cookie()
         if not self._active_cookie:
             stop_reason = f"❌ 取不到 Cookie：{cookie_note}"
             logger.error(stop_reason)
-            self._send_notification(self._format_notification("HHCLUB 抽奖异常", stop_reason))
-            self._running = False
+            self._notify_safely("HHCLUB 抽奖异常", stop_reason)
+            self._set_state_error(stop_reason)
             return
         logger.info(f"🔑 Cookie 来源：{cookie_note}")
 
@@ -858,6 +987,9 @@ class HHLottery(_PluginBase):
         # 连续限流计数
         consecutive_throttle = 0
 
+        # 冷却后仍连续限流的轮数；有界结束，避免永久占住运行锁
+        throttle_cycles = 0
+
         # 是否命中大奖
         big_prize_hit = False
 
@@ -867,20 +999,27 @@ class HHLottery(_PluginBase):
             if balance is None or cost_per_draw <= 0:
                 stop_reason = f"无法安全解析余额或单次消耗（余额={balance!r}，单次消耗={cost_per_draw!r}），为避免误抽已停止"
                 logger.error(stop_reason)
-                self._send_notification(self._format_notification("HHCLUB 抽奖异常", stop_reason))
-                self._running = False
+                self._notify_safely("HHCLUB 抽奖异常", stop_reason)
+                self._set_state_error(stop_reason)
                 return
 
-            logger.info(f"💰 当前余额：{balance:,} 憨豆，单次消耗：{cost_per_draw:,} 憨豆")
-            logger.info(f"⚙️ 开关状态：大奖止损={self._grand_stop}，赌徒模式={self._gambler_mode}，目标关键词={self._big_prize_keywords}，保留憨豆={self._reserve_beans}，最大次数={self._max_count}")
+            logger.info(
+                f"💰 当前余额：{balance:,} 憨豆，单次消耗：{cost_per_draw:,} 憨豆"
+            )
+            logger.info(
+                f"⚙️ 开关状态：大奖止损={self._grand_stop}，赌徒模式={self._gambler_mode}，目标关键词={self._big_prize_keywords}，保留憨豆={self._reserve_beans}，最大次数={self._max_count}"
+            )
             if self._gambler_mode:
-                logger.info("🎲 赌徒模式已开启：最大抽奖次数将按 0 处理并锁定为不可修改")
+                logger.info(
+                    "🎲 赌徒模式已开启：最大抽奖次数将按 0 处理并锁定为不可修改"
+                )
+            self._begin_journal(balance)
             round_stats["start_balance"] = balance
             before_balance = balance
             vip_converted_total = 0
 
             # 更新余额到统计
-            self._update_stats_field("last_balance", balance)
+            self._cache_journal_balance(balance)
 
             def _prize_tags(prize_text: str, prize_type: str):
                 text = str(prize_text or "")
@@ -896,22 +1035,31 @@ class HHLottery(_PluginBase):
 
             # 2. 抽奖循环
             while True:
-                if self._stop_requested or self._active_seq != self._config_seq:
+                if self._is_cancelled(token) or self._active_seq != self._config_seq:
                     stop_reason = f"检测到更新的配置，当前任务退出（活跃={self._active_seq}，最新={self._config_seq}）"
                     logger.info(f"♻️ {stop_reason}")
                     break
                 # 检查停止条件：余额不足
                 if balance < cost_per_draw:
-                    stop_reason = f"余额不足（余额 {balance:,}，需要 {cost_per_draw:,}）"
+                    stop_reason = (
+                        f"余额不足（余额 {balance:,}，需要 {cost_per_draw:,}）"
+                    )
                     break
 
                 # 检查停止条件：保留憨豆
-                if self._reserve_beans > 0 and balance - cost_per_draw < self._reserve_beans:
+                if (
+                    self._reserve_beans > 0
+                    and balance - cost_per_draw < self._reserve_beans
+                ):
                     stop_reason = f"余额低于保留线（余额 {balance:,}，保留线 {self._reserve_beans:,}）"
                     break
 
                 # 检查停止条件：最大次数
-                if not self._gambler_mode and self._max_count > 0 and draw_count >= self._max_count:
+                if (
+                    not self._gambler_mode
+                    and self._max_count > 0
+                    and draw_count >= self._max_count
+                ):
                     stop_reason = f"达到最大抽奖次数（{self._max_count}）"
                     break
 
@@ -922,8 +1070,20 @@ class HHLottery(_PluginBase):
 
                 # 检查停止条件：连续限流
                 if consecutive_throttle >= self.MAX_CONSECUTIVE_THROTTLE:
-                    stop_reason = f"连续 {consecutive_throttle} 次被限流"
-                    break
+                    throttle_cycles += 1
+                    if throttle_cycles >= 3:
+                        stop_reason = "站点持续限流，本轮结束；不会自动补抽"
+                        logger.warning("%s", stop_reason)
+                        break
+                    logger.warning(
+                        "连续 %s 次限流，冷却 60 秒后继续本轮（第 %s/3 轮）",
+                        consecutive_throttle, throttle_cycles,
+                    )
+                    if self._wait_for_stop(60, token):
+                        stop_reason = "用户停止或配置接管"
+                        break
+                    consecutive_throttle = 0
+                    continue
 
                 # 等待上一抽的动态冷却；请求发出后开始计时，响应耗时已包含在窗口内
                 if self._quick_retry_ms > 0:
@@ -940,36 +1100,40 @@ class HHLottery(_PluginBase):
                     else:
                         wait_ms = fallback_ms
                 if wait_ms > 0:
-                    time.sleep(wait_ms / 1000)
+                    self._wait_for_stop(wait_ms / 1000, token)
+                if self._is_cancelled(token):
+                    stop_reason = "检测到停止或更新配置，当前任务退出"
+                    logger.info("♻️ %s", stop_reason)
+                    break
 
-                # 请求发出时记录冷却起点；响应、记账和通知耗时都计入冷却
+                self._prepare_paid_draw(balance, cost_per_draw)
+                if self._is_cancelled(token):
+                    self._reject_paid_draw()
+                    stop_reason = "用户停止或配置接管，尚未发送本笔付费"
+                    break
+                # 以实际提交时刻为冷却起点，不把提交前的流水写入耗时算进去。
                 draw_sent_at = time.monotonic()
                 try:
                     result = self._do_draw()
-                except Exception as e:
-                    logger.error(f"抽奖请求异常：{e}")
-                    consecutive_errors += 1
-                    consecutive_throttle = 0
-                    self._last_duration_ms = 0
-                    continue
+                except Exception:
+                    logger.exception("付费请求异常，先只读复核，不重发本笔")
+                    result = None
 
-                if result is None:
+                if not isinstance(result, dict) or result.get("ret") is None:
                     self._last_draw_sent_at = draw_sent_at
-                    # 请求失败时用配置间隔兜底，不沿用未知 duration
                     self._last_duration_ms = 0
-                    # 请求失败
-                    consecutive_errors += 1
-                    consecutive_throttle = 0
-                    self._last_duration_ms = 0
-                    continue
+                    stop_reason = self._review_unknown_draw()
+                    break
 
                 # 解析结果
                 self._last_draw_sent_at = draw_sent_at
                 ret = result.get("ret")
-                data = result.get("data", {})
+                raw_data = result.get("data")
+                data = raw_data if isinstance(raw_data, dict) else {}
 
                 if ret == -1 or ret == "throttle":
                     # 被限流：不扣憨豆、不重置上一抽服务端冷却，300ms 后补枪
+                    self._reject_paid_draw()
                     consecutive_throttle += 1
                     consecutive_errors = 0
                     self._quick_retry_ms = 300
@@ -977,7 +1141,8 @@ class HHLottery(_PluginBase):
                     continue
 
                 if ret != 0 and ret != "0":
-                    # 其他错误
+                    # 明确业务拒绝，不计入付费确认；未知响应不走此分支。
+                    self._reject_paid_draw()
                     msg = data.get("msg", "") or data.get("message", "") or str(result)
                     logger.warning(f"抽奖返回异常：ret={ret}, msg={msg}")
                     consecutive_errors += 1
@@ -985,10 +1150,23 @@ class HHLottery(_PluginBase):
                     self._last_duration_ms = 0
                     continue
 
+                # 业务成功先落最小确认流水，后续解析/统计不能抹掉付费事实。
+                self._confirm_paid_draw(result)
+                effect_before = {
+                    key: round_stats[key]
+                    for key in (
+                        "earned",
+                        "vip_hits",
+                        "invite_hits",
+                        "vip_converted_earned",
+                        "big_beans_earned",
+                    )
+                }
                 # 成功抽奖
-                self._update_duration(data, draw_sent_at)
+                self._auxiliary("冷却解析", self._update_duration, data, draw_sent_at)
                 consecutive_errors = 0
                 consecutive_throttle = 0
+                throttle_cycles = 0
 
                 # 恢复默认间隔
                 if current_interval > self._interval:
@@ -1000,7 +1178,7 @@ class HHLottery(_PluginBase):
 
                 # 解析奖品
                 prize_text = data.get("prize_text", "")
-                prize_type, prize_name, prize_value = self._parse_prize(prize_text)
+                prize_type, prize_name, prize_value = self._safe_parse_prize(prize_text)
 
                 # 记录请求实际发出间隔；第一抽没有上一抽，单独标记为首次
                 if draw_count > 1 and previous_draw_sent_at is not None:
@@ -1008,7 +1186,9 @@ class HHLottery(_PluginBase):
                     interval_text = f"（{real_interval:.1f}s）"
                 else:
                     interval_text = "（首次）"
-                logger.info(f"🎰 第 {draw_count} 抽{interval_text}：{prize_name}（{prize_text}）")
+                logger.info(
+                    f"🎰 第 {draw_count} 抽{interval_text}：{prize_name}（{prize_text}）"
+                )
                 previous_draw_sent_at = draw_sent_at
 
                 # 更新统计
@@ -1021,7 +1201,9 @@ class HHLottery(_PluginBase):
                 if prize_tags["vip"]:
                     round_stats["vip_hits"] += 1
                 if prize_tags["big_beans"]:
-                    round_stats["big_beans_earned"] += prize_value if prize_type == "beans" else 0
+                    round_stats["big_beans_earned"] += (
+                        prize_value if prize_type == "beans" else 0
+                    )
 
                 # 奖品统计（所有类型都记录）
                 if prize_type == "beans":
@@ -1043,10 +1225,14 @@ class HHLottery(_PluginBase):
                             round_stats["earned"] += converted
                             round_stats["vip_converted_earned"] += converted
                             vip_converted_total += converted
-                            logger.info(f"🔄 VIP奖励已转换为憨豆 {converted:,}（余额校验确认）")
+                            logger.info(
+                                f"🔄 VIP奖励已转换为憨豆 {converted:,}（余额校验确认）"
+                            )
                         else:
                             balance = real_balance
-                            logger.info(f"ℹ️ VIP 未转换为憨豆，按 VIP 天数统计（额外差值 {extra_beans:,}）")
+                            logger.info(
+                                f"ℹ️ VIP 未转换为憨豆，按 VIP 天数统计（额外差值 {extra_beans:,}）"
+                            )
                     else:
                         # 余额取不到时，退回到文案判断；只有文本里带憨豆/1000000 才算转换
                         if "憨豆" in prize_text or "1000000" in prize_text:
@@ -1054,11 +1240,18 @@ class HHLottery(_PluginBase):
                             round_stats["earned"] += converted
                             round_stats["vip_converted_earned"] += converted
                             vip_converted_total += converted
-                            logger.info(f"🔄 VIP奖励已转换为憨豆 {converted:,}（文案判断）")
+                            logger.info(
+                                f"🔄 VIP奖励已转换为憨豆 {converted:,}（文案判断）"
+                            )
                 round_stats["wins"] += 1
                 entry = round_stats["prize_detail"].get(prize_name)
                 if not isinstance(entry, dict):
-                    entry = {"type": prize_type, "count": 0, "total": 0, "value": int(prize_value or 0)}
+                    entry = {
+                        "type": prize_type,
+                        "count": 0,
+                        "total": 0,
+                        "value": int(prize_value or 0),
+                    }
                 entry["count"] = int(entry.get("count", 0) or 0) + 1
                 entry["total"] = int(entry.get("total", 0) or 0) + int(prize_value or 0)
                 entry["type"] = prize_type
@@ -1068,14 +1261,30 @@ class HHLottery(_PluginBase):
                 # 状态播报：累计区间奖品，每 N 抽发送一次运行状态通知
                 seg_entry = segment_prizes.get(prize_name)
                 if not isinstance(seg_entry, dict):
-                    seg_entry = {"type": prize_type, "count": 0, "total": 0, "value": int(prize_value or 0)}
+                    seg_entry = {
+                        "type": prize_type,
+                        "count": 0,
+                        "total": 0,
+                        "value": int(prize_value or 0),
+                    }
                 seg_entry["count"] = int(seg_entry.get("count", 0) or 0) + 1
-                seg_entry["total"] = int(seg_entry.get("total", 0) or 0) + int(prize_value or 0)
+                seg_entry["total"] = int(seg_entry.get("total", 0) or 0) + int(
+                    prize_value or 0
+                )
                 seg_entry["type"] = prize_type
                 segment_prizes[prize_name] = seg_entry
 
-                if self._notify_interval > 0 and draw_count % self._notify_interval == 0:
-                    self._send_status_report(draw_count, segment_prizes, self._notify_interval)
+                if (
+                    self._notify_interval > 0
+                    and draw_count % self._notify_interval == 0
+                ):
+                    self._auxiliary(
+                        "状态播报",
+                        self._send_status_report,
+                        draw_count,
+                        segment_prizes,
+                        self._notify_interval,
+                    )
                     segment_prizes = {}
 
                 # 记录历史
@@ -1086,27 +1295,52 @@ class HHLottery(_PluginBase):
                     "balance": balance,
                 }
                 round_stats["history"].append(history_item)
+                if isinstance(raw_data, dict):
+                    self._auxiliary(
+                        "统计事件构建",
+                        self._journal_outcome,
+                        prize_type,
+                        prize_name,
+                        prize_value,
+                        round_stats,
+                        effect_before,
+                        balance,
+                        history_item,
+                    )
+                else:
+                    self._stats_pending()
+                    self._sync_journal()
 
                 # 检查大奖
-                if self._is_big_prize(prize_text, prize_type, prize_value):
+                if self._auxiliary(
+                    "大奖判断", self._is_big_prize, prize_text, prize_type, prize_value
+                ):
                     big_prize_hit = True
                     stop_reason = f"命中大奖：{prize_text}"
                     logger.info(f"🏆 {stop_reason}")
 
                     # 立即通知（喜庆风格）
-                    self._send_notification(self._format_notification("🎊✨ 恭喜恭喜！天选之人！✨🎊", f"🏆 命中大奖：{prize_text}\n💰 当前余额：{balance:,} 憨豆\n🎲 本轮已抽：{draw_count} 次\n\n🎯 建议去买彩票，今天运势拉满！"))
+                    self._notify_safely(
+                        "🎊✨ 恭喜恭喜！天选之人！✨🎊",
+                        f"🏆 命中大奖：{prize_text}\n💰 当前余额：{balance:,} 憨豆\n🎲 本轮已抽：{draw_count} 次\n\n🎯 建议去买彩票，今天运势拉满！",
+                    )
 
                     # 赌徒模式开启：中奖后继续抽，不止损
                     if self._gambler_mode:
-                        logger.info("🎲 逻辑结果：赌徒模式=开，大奖止损=无效，命中大奖后继续抽奖")
+                        logger.info(
+                            "🎲 逻辑结果：赌徒模式=开，大奖止损=无效，命中大奖后继续抽奖"
+                        )
                         stop_reason = ""
                         big_prize_hit = False
                     elif self._grand_stop:
-                        logger.info("🏆 逻辑结果：赌徒模式=关，大奖止损=开，命中大奖后停止抽奖")
+                        logger.info(
+                            "🏆 逻辑结果：赌徒模式=关，大奖止损=开，命中大奖后停止抽奖"
+                        )
                         break
                     else:
-                        logger.info("ℹ️ 逻辑结果：赌徒模式=关，大奖止损=关，命中大奖后继续抽奖")
-
+                        logger.info(
+                            "ℹ️ 逻辑结果：赌徒模式=关，大奖止损=关，命中大奖后继续抽奖"
+                        )
 
                 # 定期校准余额
                 if draw_count % self.BALANCE_CHECK_INTERVAL == 0:
@@ -1117,13 +1351,21 @@ class HHLottery(_PluginBase):
 
                     # 自动清理站内信
                     if self._clean_mail:
-                        self._clean_messages()
+                        self._auxiliary("清理站内信", self._clean_messages)
 
             # 3. 最终清理站内信
             if self._clean_mail and draw_count > 0:
-                self._clean_messages()
+                self._auxiliary("清理站内信", self._clean_messages)
 
             # 3.1 抽奖结束后再校准一次最新余额
+            # 配置接管按 generation 识别，不能因宿主重复传入 config_seq 而保存旧任务结果。
+            if (
+                token is not None
+                and self._is_cancelled(token)
+                and not self._notify_on_stop
+            ):
+                logger.info("♻️ 配置接管后丢弃旧任务未完成结果")
+                return
             if self._active_seq != self._config_seq:
                 if not self._notify_on_stop:
                     stop_reason = f"检测到更新的配置，停止保存旧任务结果（活跃={self._active_seq}，最新={self._config_seq}）"
@@ -1133,7 +1375,9 @@ class HHLottery(_PluginBase):
                 logger.info("🛑 用户手动停止抽奖，继续保存已完成统计并发送结束通知")
             final_balance, _ = self._fetch_balance()
             if final_balance is not None:
-                logger.info(f"💰 抽奖结束最新余额校准：{final_balance:,}（保存前原余额 {balance:,}）")
+                logger.info(
+                    f"💰 抽奖结束最新余额校准：{final_balance:,}（保存前原余额 {balance:,}）"
+                )
                 balance = final_balance
 
             # 4. 保存统计数据
@@ -1156,16 +1400,34 @@ class HHLottery(_PluginBase):
 
             # 5. 发送汇总通知
             if self._notify:
-                summary = self._build_summary(round_stats, balance, stop_reason)
-                self._send_notification(self._format_notification("🎰 HHCLUB 抽奖结束", summary))
-                overview = self._build_overview_summary(round_stats, balance)
-                self._send_notification(self._format_notification("📊 HHCLUB 抽奖汇总", overview))
+                summary = self._auxiliary(
+                    "结束汇总计算",
+                    self._build_summary,
+                    round_stats,
+                    balance,
+                    stop_reason,
+                )
+                self._notify_safely("🎰 HHCLUB 抽奖结束", summary)
+                overview = self._auxiliary(
+                    "总览汇总计算", self._build_overview_summary, round_stats, balance
+                )
+                self._notify_safely("📊 HHCLUB 抽奖汇总", overview)
 
+        except _JournalWriteError as e:
+            stop_reason = str(e)
+            self._set_state_error(stop_reason)
+            logger.exception("基础流水未可靠保存，本轮停止")
         except Exception as e:
             logger.error(f"HHCLUB 抽奖任务异常：{e}", exc_info=True)
-            self._send_notification(self._format_notification("❌ HHCLUB 抽奖异常停止", str(e)))
+            self._set_state_error("抽奖任务异常停止")
+            self._notify_safely("❌ HHCLUB 抽奖异常停止", str(e))
         finally:
-            self._running = False
+            if getattr(self, "_journal_round_id", None):
+                self._finish_journal_round(
+                    locals().get("balance", 0),
+                    stop_reason or "任务退出，已确认流水保留",
+                )
+                self._journal_round_id = None
             logger.info("🎰 HHCLUB 自动抽奖任务结束")
 
     def _update_duration(self, data: dict, sent_at: float) -> None:
@@ -1403,7 +1665,8 @@ class HHLottery(_PluginBase):
                 status = resp.status_code if resp and hasattr(resp, "status_code") else "?"
                 total_deleted += len(delete_ids)
                 logger.info(f"🧹 第 {round_num} 轮：删除 {len(delete_ids)} 封站内信（HTTP {status}）")
-                time.sleep(0.5)
+                if self._wait_for_stop(0.5, self._active_token):
+                    break
 
         except Exception as e:
             logger.error(f"清理站内信异常：{e}", exc_info=True)
@@ -1556,12 +1819,19 @@ class HHLottery(_PluginBase):
 
     def _load_data(self) -> dict:
         """
-        从插件数据存储加载数据
-        格式：{"stats": {...}, "history": [...]}
+        从插件数据存储加载数据，并记录读取错误供工作台显示。
+
+        工作台只调用此本地读取入口，不在读取路径解析 Cookie 或发起网络请求。
         """
+        self._last_data_error = None
         try:
-            return self.get_data("hhlottery_data") or {}
+            value = self.get_data("hhlottery_data") or {}
+            if not isinstance(value, dict):
+                self._last_data_error = "抽奖数据格式无效"
+                return {}
+            return value
         except Exception:
+            self._last_data_error = "读取抽奖数据失败"
             return {}
 
     def _save_data(self, data: dict):
@@ -1617,6 +1887,12 @@ class HHLottery(_PluginBase):
         stats["total_earned"] = total_earned
         stats["prize_detail"] = prize_detail
         stats["total_pnl"] = total_earned - total_cost
+        totals = data.get("totals")
+        if isinstance(totals, dict):
+            for key in ("count", "cost", "wins", "earned"):
+                stats["total_" + key] = self._safe_int(totals.get(key))
+            stats["total_pnl"] = stats["total_earned"] - stats["total_cost"]
+            stats["prize_detail"] = self._safe_prizes(totals.get("prizes", {}))
         data["stats"] = stats
         return data
 
@@ -1624,6 +1900,9 @@ class HHLottery(_PluginBase):
         """
         保存本轮统计到累计数据
         """
+        if getattr(self, "_journal_round_id", None):
+            self._finish_journal_round(final_balance, stop_reason)
+            return
         data = self._load_data()
         history = data.get("history", [])
 
@@ -1661,6 +1940,7 @@ class HHLottery(_PluginBase):
         data = self._rebuild_stats_from_round_records(data)
         stats = data.get("stats", {})
         stats["last_balance"] = final_balance
+        stats["last_balance_time"] = round_time
         stats["round"] = {
             "count": round_stats["count"],
             "cost": round_stats["cost"],
@@ -1679,7 +1959,11 @@ class HHLottery(_PluginBase):
         """
         data = self._load_data()
         stats = data.get("stats", {})
+        if not isinstance(stats, dict):
+            stats = {}
         stats[key] = value
+        if key == "last_balance":
+            stats["last_balance_time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         data["stats"] = stats
         self._save_data(data)
 
@@ -1857,41 +2141,209 @@ class HHLottery(_PluginBase):
 
         return "\n".join(lines).strip()
 
-    # ======================== API 处理 ========================
+    def _safe_int(self, value: Any, default: int = 0) -> int:
+        """将旧记录中的数值安全归一化为整数。"""
+        if value is None or isinstance(value, bool):
+            return default
+        try:
+            return int(float(str(value).replace(",", "").strip()))
+        except (TypeError, ValueError, OverflowError):
+            return default
+
+    def _safe_prizes(self, prizes: Any) -> Dict[str, dict]:
+        """按固定字段投影单轮奖品，避免把原始记录扩散到工作台。"""
+        if not isinstance(prizes, dict):
+            return {}
+        result = {}
+        for raw_name, raw_value in prizes.items():
+            name = str(raw_name)
+            if isinstance(raw_value, dict):
+                ptype = str(raw_value.get("type") or "unknown")
+                count = max(0, self._safe_int(raw_value.get("count")))
+                total = max(0, self._safe_int(raw_value.get("total")))
+                value = max(0, self._safe_int(raw_value.get("value")))
+            else:
+                count = max(0, self._safe_int(raw_value))
+                ptype, _, value = self._parse_prize(name)
+                total = count * max(0, value)
+            result[name] = {"type": ptype, "count": count, "total": total, "value": value}
+        return result
+
+    def _safe_text(self, value: Any) -> str:
+        """剔除记录文本中常见的凭据型键值，避免透传敏感信息。"""
+        text = str(value or "")
+        text = re.sub(r"(?i)\b(cookie|authorization|token|password|passwd|credential)(\s*[:=]\s*)[^\s,;]+", r"\1\2[redacted]", text)
+        return re.sub(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]+=*", "Bearer [redacted]", text)
+
+    def _safe_record(self, record: dict) -> dict:
+        """投影一轮记录的公开字段，明确排除 Cookie、请求和内部字段。"""
+        fields = ("number", "time", "count", "cost", "earned", "pnl", "balance",
+                  "stop_reason", "wins", "vip_hits", "invite_hits",
+                  "vip_converted_earned", "big_beans_earned")
+        result = {}
+        for field in fields:
+            if field not in record:
+                continue
+            if field == "time":
+                result[field] = str(record.get(field) or "")
+            elif field == "stop_reason":
+                result[field] = self._safe_text(record.get(field))
+            else:
+                result[field] = self._safe_int(record.get(field))
+        if "pnl" not in result:
+            result["pnl"] = result.get("earned", 0) - result.get("cost", 0)
+        result["prizes"] = self._safe_prizes(record.get("prizes"))
+        return result
+
+    def _summary_for_records(self, records: List[dict]) -> dict:
+        """使用保留轮次记录计算工作台统一 Summary。"""
+        count = sum(self._safe_int(item.get("count")) for item in records)
+        cost = sum(self._safe_int(item.get("cost")) for item in records)
+        earned = sum(self._safe_int(item.get("earned")) for item in records)
+        wins = sum(self._safe_int(item.get("wins")) for item in records)
+        return {
+            "rounds": len(records),
+            "count": count,
+            "cost": cost,
+            "earned": earned,
+            "pnl": earned - cost,
+            "wins": wins,
+        }
+
+    def _next_run(self) -> Optional[str]:
+        """只用本地 Cron 配置计算下次执行时间，不读取站点。"""
+        if not self._enabled or (self._cookie_source != "site" and not self._cookie):
+            return None
+        try:
+            trigger = CronTrigger.from_crontab(self._cron)
+            value = trigger.get_next_fire_time(None, datetime.now())
+            return value.isoformat() if value is not None else None
+        except (AttributeError, TypeError, ValueError):
+            return None
+
+    def _build_workbench_snapshot(self) -> dict:
+        """构建工作台快照；读取路径严格限于本地插件数据。"""
+        data_error = None
+        try:
+            data = self._load_data()
+        except Exception:
+            data = {}
+            data_error = "读取抽奖数据失败"
+        if not isinstance(data, dict):
+            data = {}
+            data_error = "抽奖数据格式无效"
+        data_error = data_error or getattr(self, "_last_data_error", None)
+
+        raw_records = data.get("round_records", [])
+        if not isinstance(raw_records, list):
+            raw_records = []
+            data_error = data_error or "抽奖记录格式无效"
+        retained_raw = [item for item in raw_records if isinstance(item, dict)][-200:]
+        retained = [self._safe_record(item) for item in retained_raw]
+        newest = list(reversed(retained))
+        today_key = datetime.now().strftime("%Y-%m-%d")
+        today_records = [item for item in retained_raw if str(item.get("time") or "")[:10] == today_key]
+
+        daily_map = {}
+        prize_map = {}
+        for raw, safe in zip(retained_raw, retained):
+            date = str(raw.get("time") or "")[:10]
+            if date:
+                row = daily_map.setdefault(date, {"date": date, "count": 0, "cost": 0, "earned": 0, "pnl": 0})
+                row["count"] += safe.get("count", 0)
+                row["cost"] += safe.get("cost", 0)
+                row["earned"] += safe.get("earned", 0)
+                row["pnl"] = row["earned"] - row["cost"]
+            for name, prize in safe.get("prizes", {}).items():
+                current = prize_map.setdefault(name, {"name": name, "type": prize["type"], "count": 0, "total": 0, "value": prize["value"]})
+                current["type"] = prize["type"]
+                current["count"] += prize["count"]
+                current["total"] += prize["total"]
+                current["value"] = prize["value"]
+
+        stats = data.get("stats", {})
+        if not isinstance(stats, dict):
+            stats = {}
+        latest = retained[-1] if retained else {}
+        raw_balance = stats.get("last_balance", latest.get("balance"))
+        balance_value = None
+        if raw_balance is not None:
+            try:
+                balance_value = self._safe_int(raw_balance)
+            except (TypeError, ValueError):
+                balance_value = None
+        balance_time = stats.get("last_balance_time")
+        if not balance_time:
+            balance_time = latest.get("time") or (
+                stats.get("round", {}).get("time") if isinstance(stats.get("round"), dict) else None
+            )
+        balance_time = str(balance_time or "") or None
+
+        with self._submit_lock:
+            state = self._state_locked()
+            running = bool(self._running)
+            pending = bool(self._pending_start or self._queued_start)
+            state_error = self._state_error
+        error = data_error or state_error
+        return {
+            "state": state,
+            "running": running,
+            "pending": pending,
+            "error": error,
+            "balance": {"value": balance_value, "time": balance_time},
+            "today": self._summary_for_records(today_records),
+            "retained": self._summary_for_records(retained_raw),
+            "daily": [daily_map[key] for key in sorted(daily_map)],
+            "prizes": sorted(prize_map.values(), key=lambda item: (-item["count"], item["name"])),
+            "records": newest,
+            "scope": {
+                "limit": 200,
+                "rounds": len(newest),
+                "from": newest[-1].get("time") if newest else None,
+                "to": newest[0].get("time") if newest else None,
+            },
+            "next_run": self._next_run(),
+        }
+
 
     def _api_run_lottery(self, *args, **kwargs) -> dict:
-        """
-        API: 立即运行抽奖
-        """
-        logger.info(f"▶️ API 立即运行请求：running={self._running}，配置序号={self._config_seq}，version={self._current_save_version!r}")
-        if self._running:
-            return {"success": False, "message": "抽奖任务正在运行中"}
-
+        """API: 立即运行抽奖，保留旧接口响应形状。"""
         if not self._cookie and self._cookie_source != "site":
             return {"success": False, "message": "未配置 Cookie（且未选择站点管理）"}
-
-        self._stop_requested = False
-        self._active_seq = self._config_seq
-        logger.info(f"▶️ API 立即运行：配置序号 {self._config_seq}，version={self._current_save_version!r}")
-        import threading
-        threading.Thread(target=self._lottery_job, daemon=True).start()
-        return {"success": True, "message": "抽奖任务已启动"}
+        ok, message = self._start_worker(source="API")
+        return {"success": ok, "message": message}
 
     def _api_stop_lottery(self, *args, **kwargs) -> dict:
-        """
-        API: 手动停止抽奖
-        """
-        self._stop_requested = True
-        self._notify_on_stop = True
-        self._config_seq += 1
-        logger.info(f"🛑 服务停止请求已发送，配置序号推进到 {self._config_seq}，等待抽奖线程退出")
-        logger.info(f"🛑 收到手动停止请求，配置序号推进到 {self._config_seq}，version={self._current_save_version!r}")
+        """API: 请求停止当前任务，保留停止请求而不提前清除 running。"""
+        with self._submit_lock:
+            active = self._activity_locked() or self._queued_start
+            if not active:
+                return {"success": False, "message": "当前没有运行中的抽奖"}
+            self._stop_requested = True
+            self._notify_on_stop = True
+            self._queued_start = False
+            self._generation += 1
+            self._config_seq += 1
+            logger.info("🛑 收到手动停止请求，generation=%s，配置序号=%s", self._generation, self._config_seq)
         return {"success": True, "message": "已请求停止抽奖"}
 
+    def _api_workbench(self, *args, **kwargs) -> dict:
+        """Bearer GET /workbench：返回严格的本地工作台快照。"""
+        return self._build_workbench_snapshot()
+
+    def _api_workbench_start(self, *args, **kwargs) -> dict:
+        """Bearer POST /workbench/start：排队一次后台抽奖。"""
+        if not self._cookie and self._cookie_source != "site":
+            return {"success": False, "message": "未配置 Cookie（且未选择站点管理）"}
+        ok, message = self._start_worker(source="工作台")
+        return {"success": ok, "message": message}
+
+    def _api_workbench_stop(self, *args, **kwargs) -> dict:
+        """Bearer POST /workbench/stop：请求停止并保持 stopping 状态直到线程退出。"""
+        return self._api_stop_lottery()
+
     def _api_get_stats(self, *args, **kwargs) -> dict:
-        """
-        API: 获取统计信息
-        """
+        """API: 获取统计信息。"""
         data = self._load_data()
         return {
             "success": True,
@@ -1899,9 +2351,5 @@ class HHLottery(_PluginBase):
         }
 
     def stop_service(self):
-        """
-        停止插件服务
-        """
-        self._stop_requested = True
-        self._config_seq += 1
-        logger.info(f"🛑 服务停止请求已发送，配置序号推进到 {self._config_seq}，等待抽奖线程退出")
+        """停止插件服务，并等待现有 worker 自行清理。"""
+        self._api_stop_lottery()

@@ -358,7 +358,7 @@ def test_native_lifecycle_and_existing_form():
         form, defaults = plugin.get_form()
     assert form and defaults["maximum_wheel"] is False
     assert defaults["retry"] == 2 and defaults["retry_interval"] == 10
-    assert plugin.plugin_version == "3.1.0"
+    assert plugin.plugin_version == "3.1.1"
     assert plugin.get_state() is False
     assert plugin.get_service() == []
     assert plugin.get_command()[0]["event"] == "plugin"
@@ -393,10 +393,11 @@ def test_last_unknown_slot_is_reserved_and_never_replayed():
             return {"user": {"points": 100}}
         raise RuntimeError("抽奖结果不明，请核对站点积分和次数，勿重试")
     plugin._wheel_request = request
-    assert plugin._wheel_run()["results"] == []
-    assert calls.count("POST") == 1
-    assert plugin.get_data("dian115_wheel_pending_history")[0]["uncertain"]
-    plugin._wheel_run()
+    with patch.object(plugin, '_wheel_pace'), patch.object(plugin, '_wheel_wait'):
+        assert plugin._wheel_run()["results"] == []
+        assert calls.count("POST") == 1
+        assert plugin.get_data("dian115_wheel_pending_history")[0]["uncertain"]
+        plugin._wheel_run()
     assert calls.count("POST") == 1
 
 
@@ -494,7 +495,7 @@ def test_system_proxy_applied_to_http_session_for_both_shapes():
         assert session.proxies == {"http": expected, "https": expected}
 
 
-def test_rate_limit_stops_and_keeps_guard():
+def test_rate_limit_cools_down_and_is_bounded():
     plugin = load().Dian115Sign()
     calls = []
     used = [0]
@@ -509,18 +510,19 @@ def test_rate_limit_stops_and_keeps_guard():
             return {'prize': {'label': '+3 积分', 'points': 3}}
         raise RuntimeError('站点明确拒绝本次抽奖；站点接口失败：HTTP 429，代码 rate_limited')
     plugin._wheel_request = request
-    with patch.object(plugin, '_wheel_pace') as pace:
+    with patch.object(plugin, '_wheel_pace') as pace, patch.object(plugin, '_wheel_wait'):
         result = plugin._wheel_run()
     assert pace.call_count >= 2
-    assert calls.count('POST') == 2
+    # 一次明确限流只影响节奏；连续 3 次才结束本轮，且每次拒绝都先只读核对。
+    assert calls.count('POST') == 4
     assert len(result['results']) == 1
-    assert result['used_today'] is None and 'rate_limited' in result['error']
-    assert plugin.get_data('dian115_wheel_last')['uncertain'] is True
-    with patch.object(plugin, '_wheel_pace'):
-        plugin._wheel_run()
-    # A subsequent explicit run may resume after read-only rejection reconciliation;
-    # the current run itself never retries a 429.
-    assert calls.count('POST') == 3
+    assert '连续限流' in result['error']
+    assert plugin.get_data('dian115_wheel_last')['uncertain'] is False
+    with patch.object(plugin, '_wheel_pace'), patch.object(plugin, '_wheel_wait'):
+        second = plugin._wheel_run()
+    # 上次的限流已核对并不再阻塞后续运行；本轮同样有界结束。
+    assert calls.count('POST') == 7
+    assert second['results'] == []
 
 
 def test_previous_day_pending_does_not_block_new_daily_quota():
@@ -702,11 +704,15 @@ def test_rate_recovery_after_unknown_uses_actual_account_snapshot():
         used[0] += 1
         return {'prize': {'label': '+3 积分', 'points': 3}}
     plugin._wheel_request = request
-    with patch.object(plugin, '_wheel_pace'):
+    with patch.object(plugin, '_wheel_pace'), patch.object(plugin, '_wheel_wait'):
         first = plugin._wheel_run()
         second = plugin._wheel_run()
-    assert 'rate_limited' in first['error']
-    assert second['error'] == '' and len(second['results']) == 2
+    # 未知结果保留名额；随后一次明确限流只读核对通过并继续，不再结束整轮。
+    assert first['error'] == ''
+    assert len(first['results']) == 2 and first['pending_count'] == 1
+    assert first['used_today'] == 3
+    # 站点当日额度已用完：后续运行不会再提交，也不会重放未知请求。
+    assert second['results'] == [] and '用完' in second['error']
     assert len(posts) == 4
 
 
@@ -1509,13 +1515,8 @@ def test_failed_sign_schedules_interval_retries_and_notifies_once():
     assert len(plugin.notices) == 1
     assert plugin.notices[0]['title'].startswith('癫影签到失败')
     assert '已自动重试 2 次（间隔 10 分钟）' in plugin.notices[0]['text']
-    # 重试次数按宿主当天日期归档，不能在测试里写死日期。
-    from datetime import datetime as _dt
-
     assert plugin.get_data(plugin.RETRY_DATA_KEY) == {
-        'date': _dt.now().strftime('%Y-%m-%d'),
-        'count': 3,
-    }
+        'date': __import__('datetime').date.today().isoformat(), 'count': 3}
 
 
 def test_zero_retry_fails_immediately_without_timer():

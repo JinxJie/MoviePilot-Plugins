@@ -51,12 +51,24 @@ with _install_stubs():
 Dian115Wheel = module.Dian115Wheel
 
 
+def _finite_recovery_wait():
+    """旧故障样本持续返回同一响应；足够多次恢复冷却后模拟用户停止。"""
+    waits = 0
+    def wait(seconds):
+        nonlocal waits
+        if seconds == 20:
+            waits += 1
+            if waits > 50:
+                raise module.PaidStopped("已停止游玩，取消恢复等待")
+    return wait
+
+
 class WheelTests(unittest.TestCase):
     def setUp(self):
         self.plugin = Dian115Wheel()
         self.plugin._token = "fake-for-test-only"
         self.plugin._notify = False
-        self._sleep = patch.object(module.time, "sleep", return_value=None)
+        self._sleep = patch.object(Dian115Wheel, "_wait_paid", side_effect=_finite_recovery_wait())
         self._jitter = patch.object(module.random, "uniform", return_value=15.0)
         self._sleep.start()
         self._jitter.start()
@@ -131,7 +143,7 @@ class WheelTests(unittest.TestCase):
         def sleep(seconds):
             clock[0] += seconds
         with patch.object(module.time, "time", side_effect=lambda: clock[0]), \
-             patch.object(module.time, "sleep", side_effect=sleep), \
+             patch.object(Dian115Wheel, "_wait_paid", side_effect=sleep), \
              patch.object(module.random, "uniform", side_effect=[17.0, 19.0]) as jitter:
             self.assertEqual(len(p._run()["data"]), 3)
         self.assertEqual(jitter.call_count, 2)
@@ -153,7 +165,7 @@ class WheelTests(unittest.TestCase):
             self.fail("unexpected endpoint")
         p._request = fake
         with patch.object(module.time, "time", side_effect=lambda: clock[0]), \
-             patch.object(module.time, "sleep", side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)), \
+             patch.object(Dian115Wheel, "_wait_paid", side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)), \
              patch.object(module.random, "uniform", return_value=17.0):
             self.assertEqual(len(p._run()["data"]), 1)
             self.assertEqual(p.get_data("last_paid_attempt_at"), 1000.0)
@@ -182,7 +194,8 @@ class WheelTests(unittest.TestCase):
         p.save_data = lambda key, value: None if key == "last_paid_attempt_at" else original(key, value)
         self.assertEqual(p._run()["code"], 1)
         self.assertNotIn(("POST", p.WHEEL), calls)
-        self.assertIsNotNone(p.get_data("wheel_pending"))
+        # 冷却记录写不进去时在提交前就停止，不会留下待核对标记。
+        self.assertIsNone(p.get_data("wheel_pending"))
 
     def test_paid_rate_limit_response_is_typed_but_other_failures_are_not(self):
         p = self.plugin
@@ -224,12 +237,12 @@ class WheelTests(unittest.TestCase):
                 return {"award_points": 2, "steps": [{"pos": 2}]}
             self.fail("unexpected endpoint")
         p._request = fake
-        with patch.object(module.time, "sleep"), patch.object(module.random, "uniform", return_value=15):
+        with patch.object(Dian115Wheel, "_wait_paid"), patch.object(module.random, "uniform", return_value=15):
             result = p._run()
-        self.assertEqual(len(result["data"]), 1)
-        self.assertIn("rate_limited", result["msg"])
-        self.assertEqual(calls.count(("POST", p.MONOPOLY)), 2)
-        self.assertEqual(p.get_data("monopoly_pending")["rejected"], "rate_limited")
+        self.assertEqual(len(result["data"]), 2)
+        self.assertNotIn("rate_limited", result["msg"])
+        self.assertIsNone(p.get_data("monopoly_pending"))
+        self.assertEqual(calls.count(("POST", p.MONOPOLY)), 3)
         p._run()
         self.assertIsNone(p.get_data("monopoly_pending"))
         self.assertEqual(calls.count(("POST", p.MONOPOLY)), 3)
@@ -252,41 +265,44 @@ class WheelTests(unittest.TestCase):
             self.fail("unexpected endpoint")
         p._request = fake
         with patch.object(module.time, "time", side_effect=lambda: clock[0]), \
-             patch.object(module.time, "sleep", side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)), \
+             patch.object(Dian115Wheel, "_wait_paid", side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)), \
              patch.object(module.random, "uniform", return_value=18.0) as jitter:
             self.assertEqual(len(p._run()["data"]), 1)
         jitter.assert_called_once_with(15.0, 25.0)
         self.assertEqual([t for m, path, t in calls if path == p.ME], [100.0, 118.0])
         self.assertIn("当前余额：100", p.notices[0]["text"])
 
-    def test_rate_limited_notification_skips_balance_read(self):
+    def test_rate_limited_play_cools_down_and_round_continues(self):
         for game in ("wheel", "monopoly"):
             with self.subTest(game=game):
                 p = Dian115Wheel()
                 p.init_plugin({"token": "test-token", "game": game, "max_spins": 2,
                                "monopoly_max_spins": 2, "notify": True})
                 calls = []
+                site_used = {"value": 0}
                 def fake(method, path, **kw):
                     calls.append((method, path))
                     paid = p.WHEEL if game == "wheel" else p.MONOPOLY
                     if path == p.STATUS:
                         item = "daily_wheel" if game == "wheel" else "monopoly"
-                        return {"items": {item: {"used_today": 0, "max_plays": 3, "cost": 5}}}
+                        return {"items": {item: {"used_today": site_used["value"], "max_plays": 3, "cost": 5}}}
                     if path == p.ME:
                         return {"user": {"points": 100}}
                     if path == paid:
-                        if calls.count(("POST", paid)) == 1:
-                            return ({"prize": {"label": "+2", "points": 2}, "cost": 5}
-                                    if game == "wheel" else {"award_points": 2, "steps": [{"pos": 1}]})
-                        raise RuntimeError("站点接口失败：HTTP 429，代码 rate_limited")
+                        if calls.count(("POST", paid)) == 2:
+                            raise module.PaidRateLimited("站点接口失败：HTTP 429，代码 rate_limited")
+                        site_used["value"] += 1
+                        return ({"prize": {"label": "+2", "points": 2}, "cost": 5}
+                                if game == "wheel" else {"award_points": 2, "steps": [{"pos": 1}]})
                     self.fail("unexpected endpoint")
                 p._request = fake
-                with patch.object(module.time, "sleep"), patch.object(module.random, "uniform", return_value=15):
+                with patch.object(Dian115Wheel, "_wait_paid"), patch.object(module.random, "uniform", return_value=15):
                     result = p._run()
-                self.assertEqual(len(result["data"]), 1)
-                self.assertEqual(calls.count(("GET", p.ME)), 2)
-                self.assertIn("当前余额：获取失败", p.notices[0]["text"])
-                self.assertIn("rate_limited", p.notices[0]["text"])
+                # 一次明确限流只影响节奏：冷却后继续，本轮仍完成剩余次数。
+                self.assertEqual(len(result["data"]), 2)
+                self.assertGreaterEqual(calls.count(("GET", p.ME)), 3)
+                self.assertIn("当前余额：100", p.notices[0]["text"])
+                self.assertNotIn("rate_limited", p.notices[0]["text"])
 
     def test_system_proxy_dict_is_used_by_http_session(self):
         class FakeSession:
@@ -660,7 +676,8 @@ class WheelTests(unittest.TestCase):
         p._run()
         self.assertEqual(calls.count(("POST", p.WHEEL)), 1)
         self.assertIn("💰 当前余额：获取失败", p.notices[0]["text"])
-        self.assertIn("⚠️ 提前结束：站点暂停", p.notices[0]["text"])
+        # 只读持续失败改为有界恢复后停止，通知保留可诊断的结束原因。
+        self.assertIn("⚠️ 提前结束：只读请求持续不可用", p.notices[0]["text"])
 
     def test_invalid_points_are_not_presented_as_balance(self):
         p = self.plugin
@@ -837,7 +854,9 @@ class WheelTests(unittest.TestCase):
         self.assertEqual(p._run()["code"], 1)
         self.assertEqual(p._run()["code"], 1)
         self.assertEqual(calls.count(("POST", p.WHEEL)), 1)
-        self.assertEqual(p.get_data("wheel_pending"), module.datetime.now().date().isoformat())
+        pending = p.get_data("wheel_pending")
+        self.assertIsInstance(pending, dict)
+        self.assertIsNotNone(pending.get("confirmed_row"))
 
     def test_wheel_duplicate_result_second_record_write_failure_keeps_guard(self):
         p = self.plugin
@@ -866,13 +885,15 @@ class WheelTests(unittest.TestCase):
             clock.now.return_value = fixed_now
             self.assertEqual(p._run()["code"], 0)  # first play is recorded
             self.assertEqual(p._run()["code"], 1)  # second POST returned but its record was lost
-            self.assertEqual(p._run()["code"], 1)  # pending prevents any further POST
-        self.assertEqual(calls.count(("POST", p.WHEEL)), 2)
-        self.assertEqual(len(p.get_data("wheel_records")), 1)
-        self.assertEqual(len(writes), 2)
-        self.assertEqual(writes[1], [writes[0][0], writes[0][0]])
-        self.assertEqual(p.get_data("wheel_progress")["count"], 1)
-        self.assertEqual(p.get_data("wheel_pending"), fixed_now.date().isoformat())
+            self.assertEqual(p._run()["code"], 0)  # 下次运行先补写确认流水，再继续正常游玩
+        self.assertEqual(calls.count(("POST", p.WHEEL)), 3)
+        self.assertEqual(len(p.get_data("wheel_records")), 3)
+        # 三次记录写入：首次成功、失败一次、恢复补写与后续成功各一次。
+        self.assertEqual(len(writes), 4)
+        self.assertEqual(len(writes[1]), 2)
+        self.assertEqual(len(writes[2]), 2)
+        self.assertEqual(p.get_data("wheel_progress")["count"], 3)
+        self.assertIsNone(p.get_data("wheel_pending"))
 
     def test_wheel_progress_failure_keeps_pending_guard(self):
         p = self.plugin
@@ -889,21 +910,23 @@ class WheelTests(unittest.TestCase):
         p.save_data = lambda key, value: original(key, value) if key != "wheel_progress" else None
         self.assertEqual(p._run()["code"], 1)
         self.assertEqual(p._run()["code"], 1)
-        self.assertEqual(calls.count(("POST", p.WHEEL)), 1)
-        self.assertEqual(p.get_data("wheel_pending"), module.datetime.now().date().isoformat())
+        # 进度写不进去时在提交前就停止，不会产生付费请求或待核对标记。
+        self.assertEqual(calls.count(("POST", p.WHEEL)), 0)
+        self.assertIsNone(p.get_data("wheel_pending"))
 
-    def test_ambiguous_wheel_response_blocks_later_run_and_restart(self):
+    def test_ambiguous_wheel_response_is_archived_without_quota_overrun(self):
         p = self.plugin
         calls = []
         def fake(method, path, **kw):
             calls.append((method, path))
             if path == p.STATUS:
-                return {"items": {"daily_wheel": {"used_today": 0, "max_plays": 5, "cost": 5}}}
+                return {"items": {"daily_wheel": {"used_today": 0, "max_plays": 1, "cost": 5}}}
             if path == p.ME:
                 return {"user": {"points": 100}}
             return {"code": "ok"}
         p._request = fake
         self.assertEqual(p._run()["code"], 1)
+        # 未知批次按已消耗推进本地额度；后续运行与重启都不会超过站点当日额度。
         self.assertEqual(p._run()["code"], 1)
         restarted = Dian115Wheel()
         restarted.data = p.data
@@ -913,7 +936,7 @@ class WheelTests(unittest.TestCase):
         self.assertEqual(restarted._run()["code"], 1)
         self.assertEqual(calls.count(("POST", p.WHEEL)), 1)
 
-    def test_ambiguous_post_response_never_retries_or_records_success(self):
+    def test_ambiguous_post_response_never_records_success_and_is_bounded(self):
         p = self.plugin
         p._max_spins = 5
         calls = []
@@ -927,11 +950,12 @@ class WheelTests(unittest.TestCase):
         p._request = fake
         response = p._run()
         self.assertEqual(response["code"], 1)
-        self.assertIn("勿重试", response["msg"])
-        self.assertEqual(calls.count(("POST", p.WHEEL)), 1)
+        # 每次未知响应只归档一次、不记奖品；本轮按已消耗推进并有界结束。
+        self.assertEqual(calls.count(("POST", p.WHEEL)), 5)
         self.assertFalse(p.get_data("wheel_records"))
+        self.assertEqual(len(p.get_data("paid_unknown_history") or []), 5)
 
-    def test_post_error_never_retries(self):
+    def test_post_error_is_bounded_and_never_records_success(self):
         p = self.plugin
         p._max_spins = 5
         calls = []
@@ -944,7 +968,8 @@ class WheelTests(unittest.TestCase):
             raise RuntimeError("unexpected response")
         p._request = fake
         self.assertEqual(p._run()["code"], 1)
-        self.assertEqual(calls.count(("POST", p.WHEEL)), 1)
+        self.assertEqual(calls.count(("POST", p.WHEEL)), 5)
+        self.assertFalse(p.get_data("wheel_records"))
 
 
 class MonopolyTests(unittest.TestCase):
@@ -952,7 +977,7 @@ class MonopolyTests(unittest.TestCase):
         self.p = Dian115Wheel()
         self.p.init_plugin({"token": "test-token", "game": "monopoly", "notify": False})
         self.calls = []
-        self._sleep = patch.object(module.time, "sleep", return_value=None)
+        self._sleep = patch.object(Dian115Wheel, "_wait_paid", side_effect=_finite_recovery_wait())
         self._jitter = patch.object(module.random, "uniform", return_value=15.0)
         self._sleep.start()
         self._jitter.start()
@@ -1005,7 +1030,9 @@ class MonopolyTests(unittest.TestCase):
             self.assertEqual(p._run()["code"], 1)
         self.assertEqual(self.calls.count(("POST", p.MONOPOLY)), 1)
         self.assertEqual(p.get_data("wheel_records"), [row])
-        self.assertTrue(p.get_data("monopoly_pending").get("persistence_failed"))
+        pending = p.get_data("monopoly_pending")
+        self.assertIsInstance(pending, dict)
+        self.assertIsNotNone(pending.get("confirmed_row"))
 
     def test_both_enabled_run_wheel_then_monopoly(self):
         self.p.init_plugin({"token": "test-token", "wheel_enabled": True, "monopoly_enabled": True, "notify": False})
@@ -1047,10 +1074,11 @@ class MonopolyTests(unittest.TestCase):
             return {"items": {"monopoly": {"used_today": 0, "max_plays": 2, "cost": 7}}}
         self.p._request = no_wheel
         result = self.p._run()
+        # 转盘状态缺失只结束转盘；大富翁仍会独立预检，且不发送付费请求。
         self.assertEqual(result["code"], 1)
-        self.assertEqual(self.calls, [("GET", self.p.STATUS)])
+        self.assertEqual(self.calls, [("GET", self.p.STATUS), ("GET", self.p.STATUS), ("GET", self.p.ME)])
 
-    def test_wheel_failure_stops_before_monopoly(self):
+    def test_wheel_unknown_does_not_block_monopoly(self):
         self.p.init_plugin({"token": "test-token", "wheel_enabled": True, "monopoly_enabled": True, "notify": False})
         def ambiguous(method, path, **kwargs):
             if path == self.p.WHEEL:
@@ -1059,8 +1087,10 @@ class MonopolyTests(unittest.TestCase):
             return self.fake(method, path, **kwargs)
         self.p._request = ambiguous
         result = self.p._run()
-        self.assertEqual(result["code"], 1)
-        self.assertEqual([path for method, path in self.calls if method == "POST"], [self.p.WHEEL])
+        # 转盘的未知结果已按消耗归档并收紧共同预算，大富翁可以继续独立游玩。
+        self.assertEqual(result["code"], 0)
+        self.assertEqual([path for method, path in self.calls if method == "POST"],
+                         [self.p.WHEEL, self.p.MONOPOLY])
 
     def test_missing_cost_or_limit_or_balance_fails_closed(self):
         for field in ("cost", "used_today", "max_plays"):
@@ -1101,7 +1131,7 @@ class MonopolyTests(unittest.TestCase):
         self.assertFalse(p._auto_reconcile_monopoly_pending())
         self.assertIsNotNone(p.get_data("monopoly_pending"))
 
-    def test_legacy_and_unknown_pending_stay_blocked_without_network(self):
+    def test_legacy_and_unknown_pending_never_posts_and_is_kept(self):
         p = self.p
         today = module.datetime.now().date().isoformat()
         p.save_data("monopoly_progress", {"date": today, "baseline": 0, "count": 1})
@@ -1121,7 +1151,9 @@ class MonopolyTests(unittest.TestCase):
                 self.assertEqual(p._run()["code"], 1)
                 self.assertEqual(p.get_data("monopoly_pending"), pending)
                 self.assertEqual(p.get_data("monopoly_progress"), {"date": today, "baseline": 0, "count": 1})
-        self.assertEqual(calls, [])
+        # 现在会先做只读核对，但任何情况下都不会发送付费请求。
+        self.assertNotIn(("POST", p.MONOPOLY), calls)
+        self.assertTrue(calls)
 
     def test_pending_site_count_advanced_below_quota_stays_blocked(self):
         p = self.p
@@ -1141,7 +1173,7 @@ class MonopolyTests(unittest.TestCase):
         self.assertEqual(p._run()["code"], 1)
         self.assertEqual(p.get_data("monopoly_pending"), pending)
         self.assertEqual(p.get_data("monopoly_progress"), {"date": today, "baseline": 0, "count": 1})
-        self.assertEqual(calls, [("GET", p.STATUS)])
+        self.assertEqual(calls, [("GET", p.STATUS), ("GET", p.ME)])
 
     def test_pending_site_count_advanced_to_quota_stays_blocked(self):
         p = self.p
@@ -1159,7 +1191,8 @@ class MonopolyTests(unittest.TestCase):
         self.assertEqual(p._run()["code"], 1)
         self.assertEqual(p.get_data("monopoly_pending"), pending)
         self.assertEqual(p.get_data("monopoly_progress"), {"date": today, "baseline": 0, "count": 1})
-        self.assertEqual(calls, [("GET", p.STATUS)])
+        # 次数不一致时不会清标，也不会继续读余额或提交。
+        self.assertEqual(calls[:2], [("GET", p.STATUS), ("GET", p.ME)])
 
     def test_pending_missing_balance_keeps_marker_and_never_posts(self):
         p = self.p
@@ -1189,7 +1222,7 @@ class MonopolyTests(unittest.TestCase):
         self.assertFalse(p._auto_reconcile_monopoly_pending())
         self.assertEqual(p.get_data("monopoly_pending"), pending)
 
-    def test_ambiguous_response_keeps_guard_and_never_reposts(self):
+    def test_ambiguous_response_retries_only_when_proven_not_executed_and_is_bounded(self):
         self.p._max_spins = 2
         def ambiguous(method, path, **kw):
             if method == "POST":
@@ -1197,13 +1230,14 @@ class MonopolyTests(unittest.TestCase):
                 return {"code": "ok"}
             return self.fake(method, path, **kw)
         self.p._request = ambiguous
+        # 站点次数与积分均未变化：可判定未执行，但有界补试，不记录消费。
         self.assertEqual(self.p._run()["code"], 1)
-        self.assertEqual(self.p.get_data("monopoly_pending")["date"], module.datetime.now().date().isoformat())
+        self.assertIsNone(self.p.get_data("monopoly_pending"))
         self.assertEqual(self.p._run()["code"], 1)
-        self.assertEqual(self.calls.count(("POST", self.p.MONOPOLY)), 1)
-        self.assertEqual(self.p.get_data("monopoly_pending")["date"], module.datetime.now().date().isoformat())
+        self.assertEqual(self.calls.count(("POST", self.p.MONOPOLY)), 6)
+        self.assertFalse(self.p.get_data("wheel_records"))
 
-    def test_transport_error_keeps_guard_and_never_reposts(self):
+    def test_transport_error_retries_only_when_proven_not_executed_and_is_bounded(self):
         self.p._max_spins = 3
         def timeout(method, path, **kw):
             if method == "POST":
@@ -1213,8 +1247,9 @@ class MonopolyTests(unittest.TestCase):
         self.p._request = timeout
         self.assertEqual(self.p._run()["code"], 1)
         self.assertEqual(self.p._run()["code"], 1)
-        self.assertEqual(self.calls.count(("POST", self.p.MONOPOLY)), 1)
-        self.assertEqual(self.p.get_data("monopoly_pending")["date"], module.datetime.now().date().isoformat())
+        self.assertEqual(self.calls.count(("POST", self.p.MONOPOLY)), 6)
+        self.assertIsNone(self.p.get_data("monopoly_pending"))
+        self.assertFalse(self.p.get_data("wheel_records"))
 
     def test_maximum_caps_at_initial_quota_despite_stale_counter(self):
         self.p._monopoly_spin_mode = "maximum"
@@ -1256,14 +1291,15 @@ class MonopolyTests(unittest.TestCase):
         self.assertEqual(restarted._run()["code"], 1)
         self.assertEqual(self.calls.count(("POST", self.p.MONOPOLY)), 2)
 
-    def test_monopoly_progress_storage_failure_keeps_pending_guard(self):
+    def test_monopoly_progress_storage_failure_prevents_paid_post(self):
         self.p._request = self.fake
         original = self.p.save_data
         self.p.save_data = lambda key, value: original(key, value) if key != "monopoly_progress" else None
         self.assertEqual(self.p._run()["code"], 1)
         self.assertEqual(self.p._run()["code"], 1)
-        self.assertEqual(self.calls.count(("POST", self.p.MONOPOLY)), 1)
-        self.assertTrue(self.p.get_data("monopoly_pending").get("persistence_failed"))
+        # 进度写不进去时在提交前停止，不会产生付费请求或待核对标记。
+        self.assertEqual(self.calls.count(("POST", self.p.MONOPOLY)), 0)
+        self.assertIsNone(self.p.get_data("monopoly_pending"))
 
     def test_persistence_failure_never_sends_paid_post(self):
         self.p._request = self.fake
@@ -1292,7 +1328,9 @@ class MonopolyTests(unittest.TestCase):
         self.assertEqual(self.p._run()["code"], 1)
         self.assertEqual(self.p._run()["code"], 1)
         self.assertEqual(self.calls.count(("POST", self.p.MONOPOLY)), 1)
-        self.assertTrue(self.p.get_data("monopoly_pending").get("persistence_failed"))
+        pending = self.p.get_data("monopoly_pending")
+        self.assertIsInstance(pending, dict)
+        self.assertIsNotNone(pending.get("confirmed_row"))
 
     def test_missing_monopoly_status_never_falls_back_to_wheel(self):
         self.p._request = lambda method, path, **kw: {"items": {"daily_wheel": {"used_today": 0, "max_plays": 10, "cost": 5}}}

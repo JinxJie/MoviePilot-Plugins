@@ -40,6 +40,7 @@ def plugin(monkeypatch):
     client.get_res.return_value = response(text="当前用户拥有蝌蚪：153892.3<br>每次抽奖需要蝌蚪：2500")
     client.post_res.return_value = response({"ret": 0, "data": {"prize_text": "蝌蚪 800", "duration": 1200}})
     monkeypatch.setattr(module, "RequestUtils", Mock(return_value=client))
+    monkeypatch.setattr(obj._stop, "wait", lambda *_args, **_kwargs: False)
     return obj
 
 
@@ -80,7 +81,7 @@ def run(plugin, deferred):
 
 def test_metadata_and_local_contract(plugin):
     assert isinstance(plugin, _PluginBase)
-    assert plugin.plugin_version == "3.0.0"
+    assert plugin.plugin_version == "3.0.1"
     assert plugin.plugin_config_prefix == "qingwawheel_"
     assert plugin.get_render_mode() == ("vue", "dist/assets")
     form, defaults = plugin.get_form()
@@ -159,7 +160,7 @@ def test_single_exact_request_and_ledger(plugin, deferred):
     snapshot = run(plugin, deferred)
     client = module.RequestUtils.return_value
     client.post_res.assert_called_once_with(
-        "https://www.qingwapt.com/plugin/lucky-draw", data={}, allow_redirects=False
+        "https://www.qingwapt.com/plugin/lucky-draw", data={}, allow_redirects=False, timeout=90
     )
     assert snapshot["total"] == {"rounds": 1, "count": 1, "cost": 2500, "earned": 800, "pnl": -1700, "wins": 1}
     assert snapshot["balance"]["value"] == pytest.approx(152192.3)
@@ -179,7 +180,10 @@ def test_all_confirmed_batch_options(plugin, deferred, size):
     client.post_res.return_value = response({"ret": 0, "data": {"prize_text": "<br>".join(["蝌蚪 800"] * size)}})
     snapshot = run(plugin, deferred)
     client.post_res.assert_called_once_with(
-        "https://www.qingwapt.com/plugin/lucky-draw-bulk", data={"option": BATCH_OPTIONS[size]}, allow_redirects=False
+        "https://www.qingwapt.com/plugin/lucky-draw-bulk",
+        data={"option": BATCH_OPTIONS[size]},
+        allow_redirects=False,
+        timeout=90,
     )
     assert snapshot["total"]["count"] == size
     assert snapshot["total"]["cost"] == size * 2500
@@ -227,7 +231,7 @@ def test_resolve_does_not_attach_unrelated_recent_prizes(plugin, deferred):
     "bad",
     [None, {}, {"ret": False}, {"ret": "0"}, {"ret": 0, "data": {}}, {"ret": 0, "data": {"prize_text": "未知奖品"}}],
 )
-def test_ambiguous_response_persists_guard_across_reload(plugin, deferred, bad):
+def test_ambiguous_response_is_archived_before_later_runs(plugin, deferred, bad):
     client = module.RequestUtils.return_value
     client.post_res.return_value = response(bad)
     snapshot = run(plugin, deferred)
@@ -235,11 +239,17 @@ def test_ambiguous_response_persists_guard_across_reload(plugin, deferred, bad):
     assert snapshot["total"]["count"] == 0
     assert snapshot["balance"]["value"] is None
     plugin.init_plugin({"notify": False, "onlyonce": True})
-    assert len(deferred) == 1
-    assert not plugin._api_workbench_start()["success"]
+    # 开轮只归档旧请求并放行新轮，旧付费请求绝不重发。
+    assert client.post_res.call_count == 1
+    data = plugin._load_data()
+    assert data.get("pending") is None
+    assert data["unknown_history"][-1]["count"] == 1
+    assert data["unknown_history"][-1]["reason"].startswith("上次运行结果不明")
     other = QingWaWheel()
     other.get_data = plugin.get_data
-    assert not other._api_workbench_start()["success"]
+    reloaded = other._load_data()
+    assert reloaded.get("pending") is None
+    assert len(reloaded["unknown_history"]) == 1
     client.post_res.assert_called_once()
 
 
@@ -249,7 +259,8 @@ def test_lost_post_and_stop_never_retry(plugin, deferred):
     assert snapshot["outcome_unknown"]
     assert "secret" not in json.dumps(snapshot)
     plugin._api_workbench_stop()
-    assert not plugin._api_workbench_start()["success"]
+    # 下一次运行归档旧请求后准入，但旧付费请求不会被重发。
+    assert plugin._api_workbench_start()["success"]
     module.RequestUtils.return_value.post_res.assert_called_once()
 
 
@@ -267,7 +278,7 @@ def test_manual_resolution_of_unknown_outcome(plugin, deferred):
     module.RequestUtils.return_value.post_res.side_effect = TimeoutError("lost")
     snapshot = run(plugin, deferred)
     assert snapshot["outcome_unknown"]["count"] == 10
-    assert not plugin._api_workbench_start()["success"]
+    # 人工核对入口仍可直接处理当前待核对请求，不需要先跑一轮归档。
     assert plugin._api_workbench_resolve(module.ResolveRequest(consumed=True))["success"]
     after = plugin._api_workbench()
     assert after["outcome_unknown"] is None
@@ -315,7 +326,10 @@ def test_bulk_incomplete_or_unverified_money_aggregate_fails_closed(plugin, defe
     snapshot = run(plugin, deferred)
     assert snapshot["total"]["count"] == 0
     assert snapshot["outcome_unknown"]["count"] == 10
-    assert not plugin._api_workbench_start()["success"]
+    # 解析失败的已扣费批次按未知归档，下一轮准入但不重发旧请求。
+    assert plugin._api_workbench_start()["success"]
+    assert plugin._api_workbench()["unknown_history"][-1]["count"] == 10
+    module.RequestUtils.return_value.post_res.assert_called_once()
 
 
 def test_journal_precedes_post_and_silent_storage_failure_prevents_post(plugin, deferred):
@@ -338,11 +352,12 @@ def test_journal_precedes_post_and_silent_storage_failure_prevents_post(plugin, 
     assert not plugin._api_workbench_start()["success"]
 
 
-def test_commit_failure_preserves_pending_and_does_not_retry(plugin, deferred):
+def test_core_journal_write_failure_preserves_pending_and_does_not_retry(plugin, deferred):
     original = plugin.save_data
 
     def fail_commit(key, data):
-        if data["totals"].get("count"):
+        # 已确认流水写不进去时，必须先保住 pending，禁止下一笔付费。
+        if data.get("confirmed"):
             raise OSError("disk full")
         original(key, data)
 
@@ -352,6 +367,34 @@ def test_commit_failure_preserves_pending_and_does_not_retry(plugin, deferred):
     assert snapshot["total"]["count"] == 0
     assert not plugin._api_workbench_start()["success"]
     module.RequestUtils.return_value.post_res.assert_called_once()
+
+
+def test_derived_statistics_failure_keeps_round_going_then_recovers_once(plugin, deferred):
+    original = plugin.save_data
+
+    def fail_derived(key, data):
+        # 只让派生的累计统计写失败；基础流水已单独持久化成功。
+        if not data.get("confirmed") and data["totals"].get("count"):
+            raise OSError("disk full")
+        original(key, data)
+
+    plugin.init_plugin({"max_count": 2, "notify": False, "grand_stop": False})
+    plugin.save_data = fail_derived
+    snapshot = run(plugin, deferred)
+    assert snapshot["outcome_unknown"] is None
+    assert snapshot["state"] == "idle"
+    assert snapshot["statistics_dirty"] is True
+    assert snapshot["statistics_pending"] == 2
+    assert module.RequestUtils.return_value.post_res.call_count == 2
+
+    plugin.save_data = original
+    recovered = plugin._api_workbench()
+    assert recovered["statistics_dirty"] is False
+    assert recovered["statistics_pending"] == 0
+    assert recovered["total"]["count"] == 2
+    assert recovered["total"]["cost"] == 5000
+    # 补算必须幂等：再次读取不能重复累计。
+    assert plugin._api_workbench()["total"] == recovered["total"]
 
 
 def test_stop_during_post_still_commits_confirmed_result(plugin, deferred):
@@ -478,7 +521,10 @@ def test_account_history_refresh_is_read_only_and_preserves_guard(plugin, deferr
     assert after["site_records"]["total"] == 200
     assert after["site_records"]["records"][0]["result"] == "VIP 7天"
     client.post_res.assert_called_once()
-    assert not plugin._api_workbench_start()["success"]
+    # 刷新不消费待核对请求；下一轮归档后准入，旧请求仍不重发。
+    assert plugin._api_workbench_start()["success"]
+    assert plugin._api_workbench()["unknown_history"][-1]["count"] == 1
+    client.post_res.assert_called_once()
 
 
 def test_totals_outlive_retained_window(plugin, deferred):
@@ -842,7 +888,10 @@ def test_rules_and_incomplete_conversions_are_not_actual_income(plugin, deferred
     snapshot = run(plugin, deferred)
     assert snapshot["outcome_unknown"]
     assert snapshot["total"]["earned"] == snapshot["total"]["cost"] == 0
-    assert not plugin._api_workbench_start()["success"]
+    # 已扣费但收益无法确认：归档为未知，后续运行准入且不重发该笔。
+    assert plugin._api_workbench_start()["success"]
+    assert plugin._api_workbench()["unknown_history"][-1]["count"] == 1
+    module.RequestUtils.return_value.post_res.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -888,7 +937,10 @@ def test_records_http_500_preserves_local_ledger_cached_records_and_pending(plug
     assert after["site_records"] == {**before["site_records"], "error": result["message"]}
     assert after["balance"]["value"] == 153892.3
     assert site.post_res.call_count == 2
-    assert not plugin._api_workbench_start()["success"]
+    # 刷新失败只影响站点记录展示，不重发付费请求；下一轮归档未知后准入。
+    assert plugin._api_workbench_start()["success"]
+    assert plugin._api_workbench()["unknown_history"][-1]["count"] == 1
+    assert site.post_res.call_count == 2
 
 
 def test_resolution_write_failure_keeps_guard(plugin, deferred):

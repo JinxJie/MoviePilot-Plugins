@@ -24,9 +24,10 @@ from app.sdk.plugin import _PluginBase
 from apscheduler.triggers.cron import CronTrigger
 
 from .helpers import _load_site_oper, _number, _short_domain
+from .recovery import _JournalWriteError, _LotteryRecovery
 
 
-class HHLottery(_PluginBase):
+class HHLottery(_LotteryRecovery, _PluginBase):
     """
     HHCLUB幸运大转盘·焕新版
     """
@@ -35,7 +36,7 @@ class HHLottery(_PluginBase):
     plugin_name = "HHCLUB幸运大转盘·焕新版"
     plugin_desc = "HHCLUB 幸运大转盘焕新版 · 抽奖、通知、统计一站打理 · 大奖即时播报、站内信自动清理、Cron 定时运行 · 盈亏统计、奖品总览与命中明细（含占比饼图） · 或者使用我的油猴脚本：HHCLUB 自动抽奖 · 庆典版 https://greasyfork.org/zh-CN/scripts/591722"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/hhlotteryv3.png"
-    plugin_version = "3.0.1"
+    plugin_version = "3.0.2"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "hhlottery_"
@@ -1408,6 +1409,7 @@ class HHLottery(_PluginBase):
         """
         if token is not None and self._is_cancelled(token):
             return
+        self._journal_round_id = None
         self._last_duration_ms = 0
         self._last_draw_sent_at = 0.0
         self._quick_retry_ms = 0
@@ -1422,13 +1424,11 @@ class HHLottery(_PluginBase):
         if not self._active_cookie:
             stop_reason = f"❌ 取不到 Cookie：{cookie_note}"
             logger.error(stop_reason)
-            self._send_notification(
-                self._format_notification(
-                    "🔑 门还没开，我进不去",
-                    f"{stop_reason}\n\n"
-                    "先别急，这不是你的错，只是凭据没拿到。\n"
-                    "去「任务设置 → 站点设置」补一下 Cookie，我马上就能上场。",
-                )
+            self._notify_safely(
+                "🔑 门还没开，我进不去",
+                f"{stop_reason}\n\n"
+                "先别急，这不是你的错，只是凭据没拿到。\n"
+                "去「任务设置 → 站点设置」补一下 Cookie，我马上就能上场。",
             )
             self._set_state_error(stop_reason)
             return
@@ -1464,6 +1464,9 @@ class HHLottery(_PluginBase):
         # 连续限流计数
         consecutive_throttle = 0
 
+        # 冷却后仍连续限流的轮数；有界结束，避免永久占住运行锁
+        throttle_cycles = 0
+
         # 是否命中大奖
 
         try:
@@ -1472,13 +1475,11 @@ class HHLottery(_PluginBase):
             if balance is None or cost_per_draw <= 0:
                 stop_reason = f"无法安全解析余额或单次消耗（余额={balance!r}，单次消耗={cost_per_draw!r}），为避免误抽已停止"
                 logger.error(stop_reason)
-                self._send_notification(
-                    self._format_notification(
-                        "🧮 账没算明白，我选择先收手",
-                        f"{stop_reason}\n\n"
-                        "看不懂余额的时候硬抽，才是真的亏。\n"
-                        "这一轮我没有花掉任何憨豆，你安心。",
-                    )
+                self._notify_safely(
+                    "🧮 账没算明白，我选择先收手",
+                    f"{stop_reason}\n\n"
+                    "看不懂余额的时候硬抽，才是真的亏。\n"
+                    "这一轮我没有花掉任何憨豆，你安心。",
                 )
                 self._set_state_error(stop_reason)
                 return
@@ -1493,12 +1494,13 @@ class HHLottery(_PluginBase):
                 logger.info(
                     "🎲 赌徒模式已开启：最大抽奖次数将按 0 处理并锁定为不可修改"
                 )
+            self._begin_journal(balance)
             round_stats["start_balance"] = balance
             before_balance = balance
             vip_converted_total = 0
 
             # 更新余额到统计
-            self._update_stats_field("last_balance", balance)
+            self._cache_journal_balance(balance)
 
             def _prize_tags(prize_text: str, prize_type: str):
                 text = str(prize_text or "")
@@ -1549,8 +1551,20 @@ class HHLottery(_PluginBase):
 
                 # 检查停止条件：连续限流
                 if consecutive_throttle >= self.MAX_CONSECUTIVE_THROTTLE:
-                    stop_reason = f"连续 {consecutive_throttle} 次被限流"
-                    break
+                    throttle_cycles += 1
+                    if throttle_cycles >= 3:
+                        stop_reason = "站点持续限流，本轮结束；不会自动补抽"
+                        logger.warning("%s", stop_reason)
+                        break
+                    logger.warning(
+                        "连续 %s 次限流，冷却 60 秒后继续本轮（第 %s/3 轮）",
+                        consecutive_throttle, throttle_cycles,
+                    )
+                    if self._wait_for_stop(60, token):
+                        stop_reason = "用户停止或配置接管"
+                        break
+                    consecutive_throttle = 0
+                    continue
 
                 # 等待上一抽的动态冷却；请求发出后开始计时，响应耗时已包含在窗口内
                 wait_ms: float
@@ -1568,40 +1582,40 @@ class HHLottery(_PluginBase):
                     else:
                         wait_ms = fallback_ms
                 if wait_ms > 0:
-                    time.sleep(wait_ms / 1000)
+                    self._wait_for_stop(wait_ms / 1000, token)
                 if self._is_cancelled(token):
                     stop_reason = "检测到停止或更新配置，当前任务退出"
                     logger.info("♻️ %s", stop_reason)
                     break
 
-                # 请求发出时记录冷却起点；响应、记账和通知耗时都计入冷却
+                self._prepare_paid_draw(balance, cost_per_draw)
+                if self._is_cancelled(token):
+                    self._reject_paid_draw()
+                    stop_reason = "用户停止或配置接管，尚未发送本笔付费"
+                    break
+                # 以实际提交时刻为冷却起点，不把提交前的流水写入耗时算进去。
                 draw_sent_at = time.monotonic()
                 try:
                     result = self._do_draw()
                 except Exception:
-                    logger.exception("抽奖请求异常")
-                    consecutive_errors += 1
-                    consecutive_throttle = 0
-                    self._last_duration_ms = 0
-                    continue
+                    logger.exception("付费请求异常，先只读复核，不重发本笔")
+                    result = None
 
-                if result is None:
+                if not isinstance(result, dict) or result.get("ret") is None:
                     self._last_draw_sent_at = draw_sent_at
-                    # 请求失败时用配置间隔兜底，不沿用未知 duration
                     self._last_duration_ms = 0
-                    # 请求失败
-                    consecutive_errors += 1
-                    consecutive_throttle = 0
-                    self._last_duration_ms = 0
-                    continue
+                    stop_reason = self._review_unknown_draw()
+                    break
 
                 # 解析结果
                 self._last_draw_sent_at = draw_sent_at
                 ret = result.get("ret")
-                data = result.get("data", {})
+                raw_data = result.get("data")
+                data = raw_data if isinstance(raw_data, dict) else {}
 
                 if ret == -1 or ret == "throttle":
                     # 被限流：不扣憨豆、不重置上一抽服务端冷却，300ms 后补枪
+                    self._reject_paid_draw()
                     consecutive_throttle += 1
                     consecutive_errors = 0
                     self._quick_retry_ms = 300
@@ -1609,7 +1623,8 @@ class HHLottery(_PluginBase):
                     continue
 
                 if ret != 0 and ret != "0":
-                    # 其他错误
+                    # 明确业务拒绝，不计入付费确认；未知响应不走此分支。
+                    self._reject_paid_draw()
                     msg = data.get("msg", "") or data.get("message", "") or str(result)
                     logger.warning(f"抽奖返回异常：ret={ret}, msg={msg}")
                     consecutive_errors += 1
@@ -1617,10 +1632,23 @@ class HHLottery(_PluginBase):
                     self._last_duration_ms = 0
                     continue
 
+                # 业务成功先落最小确认流水，后续解析/统计不能抹掉付费事实。
+                self._confirm_paid_draw(result)
+                effect_before = {
+                    key: round_stats[key]
+                    for key in (
+                        "earned",
+                        "vip_hits",
+                        "invite_hits",
+                        "vip_converted_earned",
+                        "big_beans_earned",
+                    )
+                }
                 # 成功抽奖
-                self._update_duration(data, draw_sent_at)
+                self._auxiliary("冷却解析", self._update_duration, data, draw_sent_at)
                 consecutive_errors = 0
                 consecutive_throttle = 0
+                throttle_cycles = 0
 
                 # 恢复默认间隔
                 if current_interval > self._interval:
@@ -1632,7 +1660,7 @@ class HHLottery(_PluginBase):
 
                 # 解析奖品
                 prize_text = data.get("prize_text", "")
-                prize_type, prize_name, prize_value = self._parse_prize(prize_text)
+                prize_type, prize_name, prize_value = self._safe_parse_prize(prize_text)
 
                 # 记录请求实际发出间隔；第一抽没有上一抽，单独标记为首次
                 if draw_count > 1 and previous_draw_sent_at is not None:
@@ -1732,8 +1760,12 @@ class HHLottery(_PluginBase):
                     self._notify_interval > 0
                     and draw_count % self._notify_interval == 0
                 ):
-                    self._send_status_report(
-                        draw_count, segment_prizes, self._notify_interval
+                    self._auxiliary(
+                        "状态播报",
+                        self._send_status_report,
+                        draw_count,
+                        segment_prizes,
+                        self._notify_interval,
                     )
                     segment_prizes = {}
 
@@ -1747,22 +1779,37 @@ class HHLottery(_PluginBase):
                     "balance": balance,
                 }
                 round_stats["history"].append(history_item)
+                if isinstance(raw_data, dict):
+                    self._auxiliary(
+                        "统计事件构建",
+                        self._journal_outcome,
+                        prize_type,
+                        prize_name,
+                        prize_value,
+                        round_stats,
+                        effect_before,
+                        balance,
+                        history_item,
+                    )
+                else:
+                    self._stats_pending()
+                    self._sync_journal()
 
                 # 检查大奖
-                if self._is_big_prize(prize_text, prize_type, prize_value):
+                if self._auxiliary(
+                    "大奖判断", self._is_big_prize, prize_text, prize_type, prize_value
+                ):
                     stop_reason = f"命中大奖：{prize_text}"
                     logger.info(f"🏆 {stop_reason}")
 
                     # 立即通知（喜庆风格）
-                    self._send_notification(
-                        self._format_notification(
-                            "🎊✨ 天选之人！好运砸中你了！✨🎊",
-                            f"🏆 大奖降临：{prize_text}\n"
-                            f"💰 当前余额：{balance:,} 憨豆\n"
-                            f"🎲 本轮已抽：{draw_count} 次\n\n"
-                            "🌟 这一刻值得截图留念，答应我一定要炫一下好吗！\n"
-                            "🍀 建议顺手去买张彩票，今天运势真的拉满了。",
-                        )
+                    self._notify_safely(
+                        "🎊✨ 天选之人！好运砸中你了！✨🎊",
+                        f"🏆 大奖降临：{prize_text}\n"
+                        f"💰 当前余额：{balance:,} 憨豆\n"
+                        f"🎲 本轮已抽：{draw_count} 次\n\n"
+                        "🌟 这一刻值得截图留念，答应我一定要炫一下好吗！\n"
+                        "🍀 建议顺手去买张彩票，今天运势真的拉满了。",
                     )
 
                     # 赌徒模式开启：中奖后继续抽，不止损
@@ -1790,11 +1837,11 @@ class HHLottery(_PluginBase):
 
                     # 自动清理站内信
                     if self._clean_mail:
-                        self._clean_messages()
+                        self._auxiliary("清理站内信", self._clean_messages)
 
             # 3. 最终清理站内信
             if self._clean_mail and draw_count > 0:
-                self._clean_messages()
+                self._auxiliary("清理站内信", self._clean_messages)
 
             # 3.1 抽奖结束后再校准一次最新余额
             # 配置接管按 generation 识别，不能因宿主重复传入 config_seq 而保存旧任务结果。
@@ -1839,27 +1886,39 @@ class HHLottery(_PluginBase):
 
             # 5. 发送汇总通知
             if self._notify:
-                summary = self._build_summary(round_stats, balance, stop_reason)
-                self._send_notification(
-                    self._format_notification("🎡 本轮转盘落幕，战报奉上", summary)
+                summary = self._auxiliary(
+                    "结束汇总计算",
+                    self._build_summary,
+                    round_stats,
+                    balance,
+                    stop_reason,
                 )
-                overview = self._build_overview_summary(round_stats, balance)
-                self._send_notification(
-                    self._format_notification("📊 你的抽奖小金库 · 账本已更新", overview)
+                self._notify_safely("🎡 本轮转盘落幕，战报奉上", summary)
+                overview = self._auxiliary(
+                    "总览汇总计算", self._build_overview_summary, round_stats, balance
                 )
+                self._notify_safely("📊 你的抽奖小金库 · 账本已更新", overview)
 
+        except _JournalWriteError as e:
+            stop_reason = str(e)
+            self._set_state_error(stop_reason)
+            logger.exception("基础流水未可靠保存，本轮停止")
         except Exception as e:
             logger.exception("HHCLUB 抽奖任务异常")
             self._set_state_error("抽奖任务异常停止")
-            self._send_notification(
-                self._format_notification(
-                    "🛟 转盘打了个嗝，我先帮你踩住刹车",
-                    f"这次没能跑完，原因如下：\n{e}\n\n"
-                    "别担心，已经安全停下，没有多花一颗憨豆。\n"
-                    "稍后我会自动再试，你也可以点一下「立即执行」叫我回来。",
-                )
+            self._notify_safely(
+                "🛟 转盘打了个嗝，我先帮你踩住刹车",
+                f"这次没能跑完，原因如下：\n{e}\n\n"
+                "别担心，已经安全停下，没有多花一颗憨豆。\n"
+                "稍后我会自动再试，你也可以点一下「立即执行」叫我回来。",
             )
         finally:
+            if getattr(self, "_journal_round_id", None):
+                self._finish_journal_round(
+                    locals().get("balance", 0),
+                    stop_reason or "任务退出，已确认流水保留",
+                )
+                self._journal_round_id = None
             logger.info("🎡 HHCLUB幸运大转盘·焕新版 · 任务结束")
 
     def _update_duration(self, data: dict, sent_at: float) -> None:
@@ -2107,7 +2166,8 @@ class HHLottery(_PluginBase):
                 logger.info(
                     f"🧹 第 {round_num} 轮：删除 {len(delete_ids)} 封站内信（HTTP {status}）"
                 )
-                time.sleep(0.5)
+                if self._wait_for_stop(0.5, self._active_token):
+                    break
 
         except Exception:
             logger.exception("清理站内信异常")
@@ -2325,6 +2385,12 @@ class HHLottery(_PluginBase):
         stats["total_earned"] = total_earned
         stats["prize_detail"] = prize_detail
         stats["total_pnl"] = total_earned - total_cost
+        totals = data.get("totals")
+        if isinstance(totals, dict):
+            for key in ("count", "cost", "wins", "earned"):
+                stats["total_" + key] = self._safe_int(totals.get(key))
+            stats["total_pnl"] = stats["total_earned"] - stats["total_cost"]
+            stats["prize_detail"] = self._safe_prizes(totals.get("prizes", {}))
         data["stats"] = stats
         return data
 
@@ -2334,6 +2400,9 @@ class HHLottery(_PluginBase):
         """
         保存本轮统计到累计数据
         """
+        if getattr(self, "_journal_round_id", None):
+            self._finish_journal_round(final_balance, stop_reason)
+            return
         data = self._load_data()
         history = data.get("history", [])
 

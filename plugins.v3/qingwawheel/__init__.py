@@ -5,6 +5,7 @@ import time
 import uuid
 from copy import deepcopy
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Literal
 
 from app.sdk.logging import logger
@@ -25,6 +26,10 @@ from .helpers import (
     parse_prizes,
     plain_text,
 )
+
+
+class _BalanceUnavailable(AccountingError):
+    """A temporary read failure; no paid request has been made."""
 
 
 class ResolveRequest(BaseModel):
@@ -69,7 +74,7 @@ class QingWaWheel(_PluginBase):
     plugin_name = "青蛙幸运大转盘·焕新版"
     plugin_desc = "青蛙幸运大转盘工作台：单抽与 5/10 连抽、定时、通知、独立盈亏账本与只读站点记录"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/qingwawheel.png"
-    plugin_version = "3.0.0"
+    plugin_version = "3.0.1"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "qingwawheel_"
@@ -109,7 +114,14 @@ class QingWaWheel(_PluginBase):
         data.setdefault("round_records", [])
         if not isinstance(data["round_records"], list):
             raise ValueError("插件轮次账本格式无效")
-        data.setdefault("totals", _summary(data["round_records"]))
+        if "totals" not in data:
+            data["totals"] = _summary(data["round_records"])
+        data.setdefault("confirmed", [])
+        data.setdefault("confirmed_seq", 0)
+        data.setdefault("statistics_seq", 0)
+        if not isinstance(data["confirmed"], list):
+            raise ValueError("基础流水格式无效，禁止提交")
+        data.setdefault("unknown_history", [])
         if not isinstance(data["totals"], dict):
             raise ValueError("插件累计账本格式无效")
         data.setdefault("balance", {"value": None, "time": None})
@@ -127,6 +139,98 @@ class QingWaWheel(_PluginBase):
         except Exception:
             self._storage_failed = True
             raise
+
+    def _journal_result_locked(self, data, pending, result, cost, balance, stop_reason="运行中"):
+        """Keep only unapplied confirmations; this durable journal is the paid gate."""
+        seq = data["confirmed_seq"] + 1
+        data["confirmed"].append(
+            {"id": pending["id"], "seq": seq, "round_id": pending["round_id"],
+             "time": pending["time"], "result": deepcopy(result), "cost": cost,
+             "balance": balance, "stop_reason": stop_reason}
+        )
+        data["confirmed_seq"] = seq
+        data["statistics_dirty"] = True
+        data["balance"] = {"value": balance, "time": _now()}
+
+    def _store_statistics(self, data):
+        # A failed derived write must not poison the independently verified paid gate.
+        self.save_data(self.DATA_KEY, deepcopy(data))
+        if self.get_data(self.DATA_KEY) != data:
+            raise OSError("派生统计写入校验失败")
+
+    def _refresh_statistics(self, data):
+        """Apply only backlog after the checkpoint, then compact atomically with it."""
+        if not data["confirmed"]:
+            return data
+        try:
+            updated = deepcopy(data)
+            for entry in updated["confirmed"]:
+                if entry["seq"] <= updated["statistics_seq"]:
+                    continue
+                if entry["seq"] != updated["statistics_seq"] + 1:
+                    raise AccountingError("基础流水序号不连续")
+                self._apply_result_locked(
+                    updated, entry, entry["result"], entry["cost"], entry["balance"], entry["stop_reason"]
+                )
+                updated["statistics_seq"] = entry["seq"]
+            updated["confirmed"] = []
+            updated["statistics_dirty"] = False
+            self._store_statistics(updated)
+            return updated
+        except Exception as error:
+            logger.warning("%s 统计待补算，基础流水已保留（%s）", self.plugin_name, type(error).__name__)
+            return data
+
+    @staticmethod
+    def _close_client(client):
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                logger.warning("转盘会话关闭失败")
+
+    def _balance_for_run(self, client, token, settings, budget, unit_cost):
+        """Retry reads in bounded groups; wait for recovery without an initial budget."""
+        while not self._cancelled(token):
+            for attempt in range(3):
+                try:
+                    balance, cost = self._fetch_balance(client)
+                    return client, balance, cost
+                except _BalanceUnavailable:
+                    logger.warning("%s 余额暂时不可读（%s/3）", self.plugin_name, attempt + 1)
+                if attempt < 2 and self._stop.wait(max(1, settings["interval"])):
+                    return client, None, None
+                if self._cancelled(token):
+                    return client, None, None
+            self._close_client(client)
+            client = self._client()
+            if budget is not None and unit_cost is not None:
+                logger.warning("%s 已重建会话，沿用本轮保守余额预算", self.plugin_name)
+                return client, budget, unit_cost
+            if self._stop.wait(max(5, settings["interval"])):
+                return client, None, None
+        return client, None, None
+
+    @staticmethod
+    def _rate_limited(payload):
+        message = str(payload.get("msg") or "").casefold()
+        return any(word in message for word in ("限流", "频繁", "太快", "冷却", "请求过快", "too many requests", "rate limit"))
+
+    @staticmethod
+    def _refusal_delay(response, attempt, interval):
+        retry_after = 0
+        headers = getattr(response, "headers", None)
+        value = headers.get("Retry-After") if hasattr(headers, "get") else None
+        if isinstance(value, (str, int, float)):
+            try:
+                retry_after = max(0, float(value))
+            except (TypeError, ValueError):
+                try:
+                    retry_after = max(0, parsedate_to_datetime(value).timestamp() - time.time())
+                except (TypeError, ValueError, OverflowError):
+                    pass
+        delay = max(interval * 2 ** min(attempt - 1, 3), retry_after)
+        return max(30, interval * 4, delay) if attempt >= 3 else delay
 
     def init_plugin(self, config=None):
         with self._lock:
@@ -204,8 +308,13 @@ class QingWaWheel(_PluginBase):
                     pending = self._load_data().get("pending")
             except Exception:
                 return False, "无法读取账本，禁止提交"
-            if pending or self._storage_failed:
-                return False, "存在结果待确认的提交或账本写入异常，禁止重复抽奖"
+            if pending:
+                try:
+                    self._archive_pending("上次运行结果不明，已归档；未重发旧请求")
+                except Exception:
+                    return False, "无法归档上次待核对记录，禁止提交"
+            if self._storage_failed:
+                return False, "账本写入异常，禁止重复抽奖"
             settings = deepcopy(self._config)
             if (
                 not settings["gambler_mode"]
@@ -295,9 +404,14 @@ class QingWaWheel(_PluginBase):
         return RequestUtils(**kwargs)
 
     def _fetch_balance(self, client):
-        response = client.get_res(self.HOST + "/plugin/lucky-draw", allow_redirects=False)
+        try:
+            response = client.get_res(self.HOST + "/plugin/lucky-draw", allow_redirects=False)
+        except Exception as error:
+            raise _BalanceUnavailable("余额页面网络暂时不可用") from error
         if response is None:
-            raise AccountingError("余额页面读取失败，请检查网络或系统代理")
+            raise _BalanceUnavailable("余额页面读取失败，请检查网络或系统代理")
+        if response.status_code == 429 or response.status_code >= 500:
+            raise _BalanceUnavailable(f"余额页面暂时不可用（HTTP {response.status_code}）")
         if response.status_code != 200:
             # 站点对未登录/失效 Cookie 可能重定向到登录页，也可能直接返回 401/403。
             if response.status_code in (301, 302, 303, 307, 308, 401, 403):
@@ -315,7 +429,7 @@ class QingWaWheel(_PluginBase):
         path = "/plugin/lucky-draw" if size == 1 else "/plugin/lucky-draw-bulk"
         payload = {} if size == 1 else {"option": BATCH_OPTIONS[size]}
         # RequestUtils does not retry POST; redirects are disabled to prevent resubmission.
-        return client.post_res(self.HOST + path, data=payload, allow_redirects=False)
+        return client.post_res(self.HOST + path, data=payload, allow_redirects=False, timeout=90)
 
     def _begin_submission(self, token, size, cost, round_id):
         with self._lock:
@@ -346,15 +460,30 @@ class QingWaWheel(_PluginBase):
                 data["balance"] = {"value": None, "time": _now()}
                 self._store(data)
 
+    def _archive_pending(self, reason="结果不明，已归档"):
+        with self._data_lock:
+            data = self._load_data()
+            pending = data.pop("pending", None)
+            if not isinstance(pending, dict):
+                return None
+            data["unknown_history"].append(
+                {"time": pending.get("time") or _now(), "count": int(number(pending.get("count"))),
+                 "cost": number(pending.get("cost")), "reason": reason}
+            )
+            data["unknown_history"] = data["unknown_history"][-200:]
+            self._store(data)
+            return pending
+
     def _commit_result(self, result, cost, balance, round_id):
         with self._data_lock:
             data = self._load_data()
             pending = data.get("pending")
             if not pending or pending["round_id"] != round_id:
                 raise AccountingError("抽奖提交账本不匹配")
-            self._apply_result_locked(data, pending, result, cost, balance)
+            self._journal_result_locked(data, pending, result, cost, balance)
             data.pop("pending")
-            self._store(data)  # Guard removal and accounting are one durable value.
+            self._store(data)  # The confirmation and guard removal are verified before another POST.
+            self._refresh_statistics(data)
 
     def _apply_result_locked(self, data, pending, result, cost, balance, stop_reason="运行中"):
         """把一次已确认结果写入轮次与累计账本；调用方负责持久化。"""
@@ -390,13 +519,18 @@ class QingWaWheel(_PluginBase):
 
     def _finish_round(self, round_id, reason):
         with self._data_lock:
-            data = self._load_data()
+            data = self._refresh_statistics(self._load_data())
+            for entry in data["confirmed"]:
+                if entry["round_id"] == round_id:
+                    entry["stop_reason"] = reason
             record = next((item for item in data["round_records"] if item.get("id") == round_id), None)
             if record is not None:
                 record["stop_reason"] = reason
-                self._store(data)
-                return deepcopy(record)
-        return None
+            try:
+                self._store_statistics(data)
+            except Exception:
+                logger.warning("青蛙 轮次摘要待更新，基础流水未丢弃")
+            return deepcopy(record)
 
     def _is_big_prize(self, result, settings):
         keywords = [
@@ -421,6 +555,8 @@ class QingWaWheel(_PluginBase):
         count = 0
         next_report = settings["notify_interval"]
         reason = "已停止"
+        budget = unit_cost_known = None
+        refusal_attempts = 0
         client = None
         try:
             client = self._client()
@@ -445,13 +581,17 @@ class QingWaWheel(_PluginBase):
                         settings["batch_size"],
                     )
                     size = 1
-                balance, unit_cost = self._fetch_balance(client)
+                client, balance, unit_cost = self._balance_for_run(client, token, settings, budget, unit_cost_known)
+                if balance is None:
+                    break
+                budget, unit_cost_known = balance, unit_cost
                 cost = unit_cost * size
                 if balance - cost < settings["reserve_beans"]:
                     reason = "达到保留蝌蚪或余额不足"
                     break
                 if not self._begin_submission(token, size, cost, round_id):
                     break
+                budget = estimate = balance - cost
                 raw = None
                 try:
                     logger.info(
@@ -472,6 +612,16 @@ class QingWaWheel(_PluginBase):
                             data = self._load_data()
                             data.pop("pending", None)
                             self._store(data)
+                        budget = balance
+                        if self._rate_limited(payload):
+                            refusal_attempts += 1
+                            delay = self._refusal_delay(response, refusal_attempts, settings["interval"])
+                            logger.warning("青蛙 明确限流，等待 %s 秒后继续本轮", delay)
+                            if refusal_attempts >= 3:
+                                refusal_attempts = 0
+                            if self._stop.wait(delay) or self._cancelled(token):
+                                break
+                            continue
                         reason = "站点拒绝：" + plain_text(str(payload.get("msg") or "请求被拒绝"))[:200]
                         self._error = reason
                         logger.warning("青蛙 站点拒绝：%s", reason)
@@ -483,8 +633,9 @@ class QingWaWheel(_PluginBase):
                     # Only this POST's explicit prizes are evidence for this submission.
                     # Unrelated recent records cannot establish a paid request's actual outcome.
                     result = parse_prizes(raw, size)
-                    estimate = balance - cost + result["earned"]
+                    budget = estimate = balance - cost + result["earned"]
                     self._commit_result(result, cost, estimate, round_id)
+                    refusal_attempts = 0
                     logger.info(
                         "青蛙 抽奖确认：本批 %s 抽，奖品=%s，蝌蚪收益=%.2f，余额估计=%.2f",
                         size,
@@ -493,6 +644,9 @@ class QingWaWheel(_PluginBase):
                         estimate,
                     )
                 except Exception:
+                    if self._storage_failed:
+                        raise
+                    count += size  # Unknown consumption still occupies the target and budget.
                     self._unknown(raw)
                     reason = self._error or "抽奖结果待确认"
                     logger.warning("青蛙 抽奖结果待确认，已停止后续提交")
@@ -536,8 +690,7 @@ class QingWaWheel(_PluginBase):
                     logger.info("青蛙 本轮未产生记录：%s", self._error)
                     self._notify(settings, "任务停止", self._error)
             finally:
-                if client is not None:
-                    client.close()
+                self._close_client(client)
 
     @staticmethod
     def _build_summary(record, reason):
@@ -627,8 +780,7 @@ class QingWaWheel(_PluginBase):
                     self._error = "站点刷新或账本读取失败"
             return {"success": False, "message": message}
         finally:
-            if client is not None:
-                client.close()
+            self._close_client(client)
             self._refresh_lock.release()
 
     def _next_run(self):
@@ -652,7 +804,7 @@ class QingWaWheel(_PluginBase):
             pending = bool(active and not running or self._queued_generation is not None)
             with self._data_lock:
                 try:
-                    data = self._load_data()
+                    data = self._refresh_statistics(self._load_data())
                 except Exception:
                     data = {"round_records": [], "totals": _summary([]), "balance": {"value": None, "time": None}}
                     self._error = "插件账本读取失败，禁止提交"
@@ -699,6 +851,9 @@ class QingWaWheel(_PluginBase):
                 "site_records", {"records": [], "total": 0, "page": 1, "limit": 50, "refreshed_at": None, "error": None}
             ),
             "outcome_unknown": deepcopy(guard) if guard else None,
+            "unknown_history": deepcopy(data.get("unknown_history", []))[-20:],
+            "statistics_dirty": bool(data.get("statistics_dirty")),
+            "statistics_pending": len(data.get("confirmed", [])),
         }
 
     def _api_workbench_start(self):
@@ -756,37 +911,15 @@ class QingWaWheel(_PluginBase):
                 self._store(data)
             except Exception:
                 return {"success": False, "message": "账本写入失败，待核对记录已保留"}
+            self._refresh_statistics(data)
         if not request.consumed:
             return {"success": True, "message": "已按「站点未扣费」解除待核对"}
         return {"success": True, "message": "已按「站点已扣费」补记消耗（未取得关联奖品证据，未计入收益）"}
 
     def _apply_cost_only_locked(self, data, pending, count, cost):
-        """无法取得明细时，仅补记消耗，不虚构奖品。"""
-        round_id = pending["round_id"]
-        records = data["round_records"]
-        record = next((item for item in records if item.get("id") == round_id), None)
-        if record is None:
-            record = {
-                "id": round_id,
-                "number": int(number(data["totals"].get("rounds"))) + 1,
-                "time": str(pending.get("time") or _now()),
-                "count": 0,
-                "cost": 0,
-                "earned": 0,
-                "wins": 0,
-                "prizes": {},
-            }
-            records.append(record)
-            data["totals"]["rounds"] = number(data["totals"].get("rounds")) + 1
-        record["count"] += count
-        record["cost"] += cost
-        record["pnl"] = record["earned"] - record["cost"]
-        record["stop_reason"] = "人工核对：已扣除消耗，奖品未计入"
-        data["totals"]["count"] = number(data["totals"].get("count")) + count
-        data["totals"]["cost"] = number(data["totals"].get("cost")) + cost
-        data["totals"]["pnl"] = number(data["totals"].get("earned")) - data["totals"]["cost"]
-        data["round_records"] = records[-self.RECORD_LIMIT :]
-        data["balance"] = {"value": None, "time": _now()}
+        """Journal consumption independently from prize aggregation."""
+        result = {"count": count, "earned": 0, "wins": 0, "prizes": {}}
+        self._journal_result_locked(data, pending, result, cost, None, "人工核对：已扣除消耗，奖品未计入")
 
     def get_api(self):
         return [

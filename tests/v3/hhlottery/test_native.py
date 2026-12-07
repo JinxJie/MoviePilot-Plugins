@@ -78,11 +78,11 @@ def test_version_index_dependency_manifest_and_vue_federation_sdk():
     manifest = tomllib.loads(
         (ROOT / "plugins.v3/hhlottery/pyproject.toml").read_text(encoding="utf-8")
     )
-    assert entry["version"] == HHLottery.plugin_version == "3.0.1"
+    assert entry["version"] == HHLottery.plugin_version == "3.0.2"
     assert entry["system_version"] == ">=3.0.0"
     assert entry["release"] is True
-    assert next(iter(entry["history"])) == "v3.0.1"
-    assert legacy["version"] == "1.0.8"
+    assert next(iter(entry["history"])) == "v3.0.2"
+    assert legacy["version"] == "1.0.9"
     assert HHLottery.plugin_config_prefix == "hhlottery_"
     assert issubclass(HHLottery, _PluginBase)
     assert manifest["project"]["requires-python"] == ">=3.14"
@@ -734,11 +734,17 @@ def test_draw_logic_dynamic_cooldown_count_and_legacy_ledger(plugin, monkeypatch
     plugin._do_draw = draws
     plugin._fetch_balance = lambda: (100, 10)
     sleeps = Mock()
+    waits = Mock(wraps=plugin._wait_for_stop)
     monkeypatch.setattr(module.time, "sleep", sleeps)
+    monkeypatch.setattr(plugin, "_wait_for_stop", waits)
     plugin._lottery_run()
     record = plugin._load_data()["round_records"][-1]
     assert draws.call_count == 2
-    assert sleeps.call_args_list[0].args[0] == 8
-    assert 0 < sleeps.call_args_list[1].args[0] <= 1.2
+    assert waits.call_args_list[0].args[0] == 8
+    assert 0 < waits.call_args_list[1].args[0] <= 1.2
+    assert all(0 < call.args[0] <= 0.2 for call in sleeps.call_args_list)
+    assert sum(call.args[0] for call in sleeps.call_args_list) == pytest.approx(
+        sum(call.args[0] for call in waits.call_args_list)
+    )
     assert record["count"] == 2 and record["cost"] == 20 and record["earned"] == 40
     assert record["prizes"]["魔力 20"]["count"] == 2

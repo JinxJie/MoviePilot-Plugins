@@ -3,7 +3,7 @@
     "name": "HHCLUB 自动抽奖",
     "description": "HHCLUB 自动抽奖增强版，支持定时抽奖、手动停止、最新配置接管、大奖通知、今日/历史汇总。若你也在使用油猴脚本，可使用 [HHCLUB 自动抽奖 · 庆典版](https://greasyfork.org/zh-CN/scripts/591722)。",
     "labels": "站点,自动化,抽奖",
-    "version": "1.0.8",
+    "version": "1.0.9",
     "icon": "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/hhlottery.png",
     "author": "JinxJie",
     "level": 2,
@@ -17,7 +17,8 @@
       "v1.0.5": "抽奖结束后校准最新余额",
       "v1.0.6": "新增手动停止开关，支持最新配置接管运行",
       "v1.0.7": "重构 UI，优化插件界面与仓库首页说明",
-      "v1.0.8": "优化了一些细节问题"
+      "v1.0.8": "优化了一些细节问题",
+      "v1.0.9": "抽奖连续性增强：通知与站内信清理异常不影响抽奖；新增确认流水与统计增量补算，统计失败只标记待更新，核心流水写入失败才阻止下一笔付费；明确限流冷却 60 秒后继续本轮，连续 3 个冷却周期仍限流才结束；付费响应未知先只读复核，不重发。"
     },
     "v3": false
   },

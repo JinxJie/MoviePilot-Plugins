@@ -54,7 +54,7 @@ class Dian115Sign(_PluginBase):
     plugin_name = "癫影签到·焕新版"
     plugin_desc = "癫影每日自动签到 · 普通签/运气签 · 失败按间隔自动重试 · 签到后可选最大抽奖 · 两页工作台"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/dian115sign.png?v=3.1.0"
-    plugin_version = "3.1.0"
+    plugin_version = "3.1.1"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "dian115sign_"
@@ -124,6 +124,7 @@ class Dian115Sign(_PluginBase):
         self._visitor_id = str(uuid.uuid4())
         self._last_error = ""
         self._wheel_lock = threading.Lock()
+        self._wheel_stop = threading.Event()
         # 失败重试：同一时刻只跑一个签到任务；延迟重试用独立定时器，不占用调度线程。
         self._sign_lock = threading.Lock()
         self._retry_timer: Optional[threading.Timer] = None
@@ -145,6 +146,8 @@ class Dian115Sign(_PluginBase):
     def init_plugin(self, config: dict = None):
         # 保存配置时宿主会在同一实例上重新初始化：解除停止标记，并记住此前安排的延迟重试。
         resume_at = self._cancel_retry()
+        self._wheel_stop.set()
+        self._wheel_stop = threading.Event()
         self._stopped = False
         self._account_cache = None
         if config:
@@ -333,6 +336,7 @@ class Dian115Sign(_PluginBase):
     def stop_service(self):
         """停用或重载插件：取消待执行的延迟重试，并拦截之后触发的签到。"""
         self._stopped = True
+        self._wheel_stop.set()
         self._cancel_retry()
 
     def _api_signin(self) -> Dict[str, Any]:
@@ -1025,6 +1029,46 @@ class Dian115Sign(_PluginBase):
         rows = self.get_data("dian115_wheel_records") or []
         return rows if isinstance(rows, list) else []
 
+    def _wheel_wait(self, seconds):
+        event = getattr(self, "_active_wheel_stop", None) or self._wheel_stop
+        if self._stopped or event.wait(max(0, seconds)):
+            raise RuntimeError("已停止抽奖，取消恢复等待")
+
+    def _wheel_read(self, path, fallback=None):
+        """有界只读重试、重建会话；无可靠预算时可中断地等待读取恢复。"""
+        attempts = 0
+        while True:
+            self._wheel_wait(0)
+            try:
+                return self._wheel_request("GET", path)
+            except AssertionError:
+                raise
+            except Exception as exc:
+                message = str(exc) if isinstance(exc, RuntimeError) else ""
+                if any(code in message for code in ("no_token", "invalid_token", "token_revoked", "unauthorized", "HTTP 401", "HTTP 403")):
+                    raise RuntimeError("登录身份失效，停止抽奖") from None
+                if isinstance(exc, RuntimeError) and "HTTP 4" in message and "429" not in message:
+                    raise
+                attempts += 1
+                if attempts < 3:
+                    self._wheel_wait(2)
+                    continue
+                attempts = 0
+                previous, self._session = self._session, None
+                self._wheel_session_expiry = 0
+                self._session_expires_at = 0
+                self._proof_expires_at = 0
+                if previous is not None:
+                    try:
+                        previous.close()
+                    except Exception:
+                        logger.warning("癫影余额恢复时关闭旧会话失败")
+                if fallback is not None:
+                    logger.warning("癫影签到转盘余额暂不可读，沿用已确认预算上限")
+                    return fallback
+                logger.warning("癫影签到转盘只读暂不可用，等待恢复；未发送抽奖请求")
+                self._wheel_wait(20)
+
     def _wheel_pace(self):
         """在消费尝试之间节流；等待不能保证站点不再限流。"""
         stamp = self.get_data("dian115_wheel_paid_at")
@@ -1037,7 +1081,7 @@ class Dian115Sign(_PluginBase):
             raise RuntimeError("系统时间早于上次消费记录，已停止抽奖")
         wait = random.uniform(15.0, 25.0) - elapsed
         if wait > 0:
-            time.sleep(wait)
+            self._wheel_wait(wait)
 
     def _wheel_reconcile_rejection(self, marker):
         """仅完整解析的限流拒绝可按请求前快照只读核对。"""
@@ -1048,8 +1092,8 @@ class Dian115Sign(_PluginBase):
                 isinstance(before, int) and not isinstance(before, bool) and before >= 0):
             raise RuntimeError("限流核对快照缺失，停止自动抽奖")
         self._wheel_pace()
-        status = self._wheel_request("GET", f"{self.API_BASE}/games/status")
-        account = self._wheel_request("GET", f"{self.API_BASE}/me")
+        status = self._wheel_read(f"{self.API_BASE}/games/status")
+        account = self._wheel_read(f"{self.API_BASE}/me")
         wheel = (status.get("items") or {}).get("daily_wheel") or {}
         used, points = wheel.get("used_today"), (account.get("user") or {}).get("points")
         try:
@@ -1080,7 +1124,7 @@ class Dian115Sign(_PluginBase):
                 raise RuntimeError("待核对记录快照缺失，停止抽奖")
             # 旧版本未记录成本时只读补取，不发送任何消费请求。
             if cost is None:
-                status = self._wheel_request("GET", f"{self.API_BASE}/games/status")
+                status = self._wheel_read(f"{self.API_BASE}/games/status")
                 cost = ((status.get("items") or {}).get("daily_wheel") or {}).get("cost")
                 if isinstance(cost, str) and cost.isdigit():
                     cost = int(cost)
@@ -1122,8 +1166,10 @@ class Dian115Sign(_PluginBase):
         """每次消费前预检；未知请求占一个计划名额，保留核对后继续剩余名额。"""
         if not self._wheel_lock.acquire(blocking=False):
             return {"status": "执行中", "results": [], "error": "转盘任务正在运行"}
+        self._active_wheel_stop = self._wheel_stop
         results, error, initial_remaining, uncertain = [], "", None, False
         attempted, paid_result_received = 0, False
+        throttles = 0
         last_used, last_maximum, baseline_used = None, None, None
         today = datetime.now().strftime("%Y-%m-%d")
         progress = None
@@ -1139,11 +1185,12 @@ class Dian115Sign(_PluginBase):
             progress = self.get_data("dian115_wheel_progress")
             if not isinstance(progress, dict) or progress.get("date") != today:
                 progress = None
-            for _ in range(100):
+            while attempted < 100:
+                self._wheel_wait(0)
                 if datetime.now().strftime("%Y-%m-%d") != today:
                     raise RuntimeError("日期已切换，停止本轮抽奖")
                 self._wheel_pace()
-                status = self._wheel_request("GET", f"{self.API_BASE}/games/status")
+                status = self._wheel_read(f"{self.API_BASE}/games/status")
                 wheel = (status.get("items") or {}).get("daily_wheel") or {}
                 raw_used, raw_maximum = wheel.get("used_today"), wheel.get("max_plays")
                 if not isinstance(raw_used, (int, str)) or isinstance(raw_used, bool) or not isinstance(raw_maximum, (int, str)) or isinstance(raw_maximum, bool):
@@ -1173,7 +1220,10 @@ class Dian115Sign(_PluginBase):
                 if isinstance(raw_cost, bool) or not isinstance(raw_cost, (int, str)) or int(raw_cost) < 0:
                     raise RuntimeError("站点未返回有效抽奖成本，已停止")
                 cost = int(raw_cost)
-                me = self._wheel_request("GET", f"{self.API_BASE}/me")
+                fallback = None
+                if progress is not None and isinstance(progress.get("points_limit"), int) and not isinstance(progress["points_limit"], bool) and progress["points_limit"] >= 0:
+                    fallback = {"user": {"points": progress["points_limit"]}}
+                me = self._wheel_read(f"{self.API_BASE}/me", fallback=fallback)
                 raw_points = (me.get("user") or {}).get("points")
                 if isinstance(raw_points, bool) or not isinstance(raw_points, (int, str)) or int(raw_points) < 0:
                     raise RuntimeError("站点未返回有效积分，已停止")
@@ -1195,6 +1245,11 @@ class Dian115Sign(_PluginBase):
                     raise RuntimeError("消费冷却记录未成功保存，停止抽奖")
                 if datetime.now().strftime("%Y-%m-%d") != today:
                     raise RuntimeError("日期已切换，付费请求未发送")
+                progress = progress or {"date": today, "baseline": used, "count": 0}
+                self.save_data("dian115_wheel_progress", progress)
+                if self.get_data("dian115_wheel_progress") != progress:
+                    raise RuntimeError("本地额度记录保存失败，未发送抽奖请求")
+                self._wheel_wait(0)
                 # 每个未知请求仅占用一个计划名额，后续仅执行剩余名额。
                 # 发送付费 POST 前持久化未确认状态；即使进程在响应前退出，也不会在下次签到时盲目重抽。
                 self.save_data("dian115_wheel_last", {"date": today, "status": "结果待核对",
@@ -1235,9 +1290,22 @@ class Dian115Sign(_PluginBase):
                         uncertain = False
                         continue
                     if message.startswith("站点明确拒绝本次抽奖；"):
+                        rejected = {**marker, "rejected": "rate_limited"}
+                        self.save_data("dian115_wheel_last", rejected)
+                        if self.get_data("dian115_wheel_last") != rejected:
+                            raise RuntimeError("限流拒绝记录保存失败，停止抽奖") from None
+                        self._wheel_reconcile_rejection(rejected)
+                        uncertain = False
                         attempted -= 1
+                        throttles += 1
+                        if throttles >= 3:
+                            error = "站点连续限流，本轮停止；不会自动补抽"
+                            break
+                        self._wheel_wait(20)
+                        continue
                     raise
                 paid_result_received = True
+                throttles = 0
                 records = (self._wheel_records() + [row])[-500:]
                 self.save_data("dian115_wheel_records", records)
                 if self._wheel_records() != records:
@@ -1280,6 +1348,7 @@ class Dian115Sign(_PluginBase):
                 except Exception:
                     logger.warning("限流拒绝标记保存失败，继续保留待核对状态")
         finally:
+            self._active_wheel_stop = None
             self._wheel_lock.release()
         try:
             history = self.get_data("dian115_wheel_pending_history")
@@ -1540,6 +1609,13 @@ class Dian115Sign(_PluginBase):
             self._send_notify(result)
 
     def _send_notify(self, result: dict):
+        # 汇总/奖品分类是派生展示；确认流水已保存，计算失败不传播至调度。
+        try:
+            self._send_notify_content(result)
+        except Exception:
+            logger.warning("癫影通知汇总暂不可用，已确认流水保留，可稍后重新查看")
+
+    def _send_notify_content(self, result: dict):
         """发送签到结果通知"""
         if not result:
             return

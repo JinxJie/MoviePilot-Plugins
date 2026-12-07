@@ -6,7 +6,9 @@ import threading
 import time
 import uuid
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List
+from urllib.parse import urlsplit
 
 from apscheduler.triggers.cron import CronTrigger
 from app.sdk.plugin import _PluginBase
@@ -26,11 +28,19 @@ class PaidRateLimited(RuntimeError):
     """Complete business rejection, not a lost or ambiguous response."""
 
 
+class SharedPaidFailure(RuntimeError):
+    """身份、共同预算或基础账本不能确认，两个玩法都不得继续消费。"""
+
+
+class PaidStopped(SharedPaidFailure):
+    """可中断恢复等待或消费冷却收到了停止请求。"""
+
+
 class Dian115Wheel(_PluginBase):
     plugin_name = "癫影娱乐"
     plugin_desc = "癫影幸运转盘与幸运大富翁：独立开关，依次运行，支持次数、余额限制、记录及通知；游玩消耗积分。"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/dian115entertainment.png"
-    plugin_version = "3.1.2"
+    plugin_version = "3.1.3"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "dian115wheel_"
@@ -42,6 +52,11 @@ class Dian115Wheel(_PluginBase):
     MONOPOLY = API + "/games/monopoly/play"
     STATUS = API + "/games/status"
     ME = API + "/me"
+    # 只读恢复最多重来几组（每组三次），避免站点全断时无限等待锁住后续任务。
+    PAID_READ_MAX_GROUPS = 5
+    # 连续明确限流或连续无法确认时，本轮有界结束，避免无限循环重复提交。
+    MAX_CONSECUTIVE_THROTTLES = 3
+    MAX_UNCONFIRMED_RETRIES = 3
 
     def __init__(self):
         super().__init__()
@@ -70,9 +85,15 @@ class Dian115Wheel(_PluginBase):
         self._signature_version = 1
         self._visitor_id = str(uuid.uuid4())
         self._lock = threading.Lock()
+        self._stop_paid = threading.Event()
+        self._ui_config = {}
 
     def init_plugin(self, config: dict = None):
         config = config or {}
+        # 旧任务的 Event 保持已停止；新配置使用新 Event，不能把旧等待重新唤活。
+        self._stop_paid.set()
+        self._stop_paid = threading.Event()
+        self._ui_config = dict(config)
         self._enabled = bool(config.get("enabled", False))
         self._token = self._extract_token(config.get("token") or "")
         self._cron = config.get("cron") or "0 10 * * *"
@@ -286,9 +307,11 @@ class Dian115Wheel(_PluginBase):
     def _run(self):
         if not self._lock.acquire(blocking=False):
             return {"code": 1, "msg": "抽奖任务正在运行"}
+        self._active_paid_stop = self._stop_paid
         try:
             return self._run_locked()
         finally:
+            self._active_paid_stop = None
             self._lock.release()
 
     def _run_locked(self):
@@ -311,27 +334,249 @@ class Dian115Wheel(_PluginBase):
                 "msg": f"转盘：{wheel['msg']}；大富翁：{monopoly['msg']}",
                 "data": wheel["data"] + monopoly["data"]}
 
+    def _wait_paid(self, seconds):
+        event = getattr(self, "_active_paid_stop", None) or self._stop_paid
+        if event.wait(max(0, seconds)):
+            raise PaidStopped("已停止游玩，取消恢复等待")
+
+    def _paid_store(self, key, value):
+        try:
+            self.save_data(key, value)
+            if self.get_data(key) != value:
+                raise ValueError("readback")
+        except Exception:
+            raise SharedPaidFailure(f"基础消费记录 {key} 未能持久保存，停止游玩") from None
+
+    def _paid_data(self, key):
+        try:
+            return self.get_data(key)
+        except Exception:
+            raise SharedPaidFailure(f"基础消费记录 {key} 无法读取，停止游玩") from None
+
+    def _paid_read(self, path, fallback=None):
+        """每组最多三次只读；组间重建会话，依据不足时仅等待，不发送消费。"""
+        attempts = 0
+        groups = 0
+        while True:
+            self._wait_paid(0)
+            try:
+                return self._request("GET", path)
+            except AssertionError:
+                raise  # 测试和程序断言不是网络故障。
+            except Exception as exc:
+                message = str(exc) if isinstance(exc, RuntimeError) else ""
+                # 浏览器会话/签名引导失败不是瞬时网络抖动，重试只会拖慢并掩盖真实原因。
+                if "browser-challenge" in message or "browser-session" in message:
+                    raise
+                if any(code in message for code in ("no_token", "invalid_token", "token_revoked", "unauthorized", "HTTP 401", "HTTP 403")):
+                    raise SharedPaidFailure("登录身份失效，停止两个玩法") from None
+                if isinstance(exc, RuntimeError) and "HTTP 4" in message and "429" not in message:
+                    raise
+                attempts += 1
+                if attempts < 3:
+                    self._wait_paid(2)
+                    continue
+                attempts = 0
+                groups += 1
+                previous, self._session = self._session, None
+                self._session_expiry = 0
+                if previous is not None:
+                    try:
+                        previous.close()
+                    except Exception:
+                        logger.warning("癫影恢复时关闭旧会话失败")
+                if fallback is not None:
+                    logger.warning("癫影余额暂不可读，沿用已持久化的共同预算上限")
+                    return fallback
+                if groups >= self.PAID_READ_MAX_GROUPS:
+                    # 持续读不到依据时不能无限等待并锁住后续定时任务。
+                    raise SharedPaidFailure("只读请求持续不可用，已停止本次；未发送游玩请求，请稍后重试")
+                logger.warning("癫影只读请求暂不可用，冷却后继续恢复；未发送游玩请求")
+                self._wait_paid(20)
+
+    def _paid_budget(self):
+        state = self._paid_data("paid_budget")
+        today = datetime.now().date().isoformat()
+        if state is None or isinstance(state, dict) and state.get("date") != today:
+            return None
+        if not isinstance(state, dict):
+            raise SharedPaidFailure("共同积分预算记录异常")
+        try:
+            return self._nonnegative_int(state.get("points"), "共同预算")
+        except RuntimeError:
+            raise SharedPaidFailure("共同积分预算记录异常") from None
+
+    def _paid_points(self):
+        budget = self._paid_budget()
+        fallback = {"user": {"points": budget}} if budget is not None else None
+        data = self._paid_read(self.ME, fallback=fallback)
+        value = (data.get("user") or {}).get("points")
+        try:
+            points = self._nonnegative_int(value, "账户积分")
+        except (AttributeError, RuntimeError):
+            raise SharedPaidFailure("站点未返回有效账户积分，停止两个玩法") from None
+        self._paid_account_snapshot = points if data is not fallback else None
+        return points if budget is None else min(points, budget)
+
+    def _paid_progress(self, game):
+        today = datetime.now().date().isoformat()
+        progress = self._paid_data(f"{game}_progress")
+        if progress is None or isinstance(progress, dict) and progress.get("date") != today:
+            return None
+        if not isinstance(progress, dict):
+            raise SharedPaidFailure("本地额度记录异常")
+        try:
+            self._nonnegative_int(progress.get("baseline"), "本地基准次数")
+            self._nonnegative_int(progress.get("count"), "本地消费次数")
+        except RuntimeError:
+            raise SharedPaidFailure("本地额度记录异常") from None
+        return progress
+
+    def _prepare_paid(self, game, used, cost, points):
+        self._wait_paid(0)
+        today = datetime.now().date().isoformat()
+        progress = self._paid_progress(game) or {"date": today, "baseline": used, "count": 0}
+        # 即使是本轮第一笔也验证进度可写，不能扣费后才发现账本不可用。
+        self._paid_store(f"{game}_progress", progress)
+        self._paid_store("paid_budget", {"date": today, "points": points})
+        self._mark_paid_attempt()
+        marker = {"id": uuid.uuid4().hex, "date": today, "expected_used": used,
+                  "budget_before": points, "points_before": getattr(self, "_paid_account_snapshot", None), "cost": cost}
+        self._paid_store(f"{game}_pending", marker)
+        self._wait_paid(0)
+        if datetime.now().date().isoformat() != today:
+            raise SharedPaidFailure("日期已切换，付费请求未发送")
+        return marker
+
+    def _finish_paid(self, game, marker, row=None, live_points=None):
+        """单笔确认事实先落盘；幂等推进次数、共同预算，之后才清 pending。"""
+        today = datetime.now().date().isoformat()
+        if marker.get("date") != today:
+            raise SharedPaidFailure("日期已切换，保留消费记录等待核对")
+        progress = self._paid_progress(game)
+        used = self._nonnegative_int(marker.get("expected_used"), "请求前次数")
+        progress = progress or {"date": today, "baseline": used, "count": 0}
+        if row is not None:
+            rows = self._paid_data("wheel_records")
+            if rows is None:
+                rows = []
+            if not isinstance(rows, list):
+                raise SharedPaidFailure("基础游玩流水异常")
+            if not any(isinstance(item, dict) and item.get("id") == marker["id"] for item in rows):
+                self._paid_store("wheel_records", (rows + [row])[-500:])
+        progress = {**progress, "count": max(progress["baseline"] + progress["count"], used + 1) - progress["baseline"]}
+        self._paid_store(f"{game}_progress", progress)
+        reward = row["points"] if row is not None else 0
+        points = max(0, marker["budget_before"] - (row["cost"] if row is not None else marker["cost"]) + reward)
+        current = self._paid_budget()
+        checkpoint = self._paid_data("paid_budget") or {}
+        # 单笔 checkpoint：清标前崩溃也不能再次扣减预算或重复增加奖励。
+        if checkpoint.get("last_id") == marker["id"]:
+            points = current
+        elif current is not None and current != marker["budget_before"]:
+            points = min(points, current)
+        if live_points is not None:
+            points = min(points, live_points)
+        self._paid_store("paid_budget", {"date": today, "points": points, "last_id": marker["id"]})
+        if row is None:
+            history = self._paid_data("paid_unknown_history") or []
+            if not isinstance(history, list):
+                raise SharedPaidFailure("未知消费归档异常")
+            archived = {**marker, "game": game}
+            if not any(item.get("id") == marker["id"] for item in history if isinstance(item, dict)):
+                self._paid_store("paid_unknown_history", history + [archived])
+        self._paid_store(f"{game}_pending", None)
+
+    def _recover_paid(self, game):
+        try:
+            return self._recover_paid_checked(game)
+        except SharedPaidFailure:
+            raise
+        except Exception as exc:
+            raise SharedPaidFailure(f"共同消费核对尚未完成：{type(exc).__name__}") from None
+
+    def _recover_paid_checked(self, game):
+        marker = self._paid_data(f"{game}_pending")
+        if marker is None:
+            return
+        today = datetime.now().date().isoformat()
+        if isinstance(marker, dict) and marker.get("confirmed_row") is not None:
+            self._finish_paid(game, marker, row=marker["confirmed_row"])
+            return
+        if isinstance(marker, dict) and marker.get("persistence_failed"):
+            raise SharedPaidFailure("先前确认流水保存失败，须恢复基础账本后核对")
+        old = marker if isinstance(marker, dict) else {"date": marker}
+        for check in range(3):
+            self._pace_after_paid()
+            status = self._paid_read(self.STATUS)
+            key = "daily_wheel" if game == "wheel" else "monopoly"
+            item = (status.get("items") or {}).get(key)
+            if not isinstance(item, dict):
+                raise SharedPaidFailure("未知消费对应额度无法核对，停止两个玩法")
+            used = self._nonnegative_int(item.get("used_today"), "核对已用次数")
+            cost = self._nonnegative_int(old.get("cost", item.get("cost")), "核对消耗")
+            account = self._paid_read(self.ME)
+            live = self._nonnegative_int((account.get("user") or {}).get("points"), "核对账户积分")
+            expected = old.get("expected_used")
+            if old.get("rejected") == "rate_limited":
+                # 明确业务拒绝才证明未消费；站点次数必须仍等于请求前，否则差异来源不明。
+                if isinstance(expected, int) and not isinstance(expected, bool) and used == expected:
+                    self._paid_store(f"{game}_pending", None)
+                    return "not_executed"
+                raise SharedPaidFailure("限流拒绝后站点次数已变化，保留标记待核对")
+            if game == "monopoly" and (expected is None or old.get("date") == today and used <= expected):
+                # 大富翁可能有负奖励，票价不是最大损失，不能预扣票价后盲玩另一游戏。
+                before = old.get("points_before")
+                if check == 2:
+                    if (old.get("date") == today and isinstance(expected, int) and used == expected and
+                            isinstance(before, int) and not isinstance(before, bool) and live >= before):
+                        self._paid_store(f"{game}_pending", None)
+                        return "not_executed"
+                    raise SharedPaidFailure("大富翁三次只读核对仍无法界定扣分，已停止本次；保留标记下次核对")
+                logger.warning("大富翁未知扣分尚无已执行证据，继续有界只读核对")
+                self._wait_paid(20)
+                continue
+            progress = self._paid_progress(game)
+            local_used = progress["baseline"] + progress["count"] if progress else 0
+            reserve_used = max(local_used, expected if isinstance(expected, int) else used)
+            budget = self._paid_budget()
+            before = old.get("budget_before", live)
+            if not isinstance(before, int) or isinstance(before, bool) or before < 0:
+                raise SharedPaidFailure("未知消费预算快照无效")
+            before = min(before, live, budget if budget is not None else live)
+            recovered = {**old, "id": old.get("id") or uuid.uuid4().hex, "date": today,
+                         "original_date": old.get("date"), "expected_used": reserve_used,
+                         "budget_before": before, "cost": cost}
+            # 大富翁以已推进额度和实时余额共同恢复，额外扣票价只收紧预算。
+            self._paid_store(f"{game}_pending", recovered)
+            self._finish_paid(game, recovered, live_points=live)
+            return
+
+    def _recover_all_paid(self):
+        # 即使另一玩法关闭，也必须先处理它留下的共同资金风险。
+        self._recover_paid("wheel")
+        self._recover_paid("monopoly")
+
     def _pace_after_paid(self):
         """从持久化的最近消费尝试起节流；只保证单实例顺序执行。"""
-        stamp = self.get_data("last_paid_attempt_at")
+        self._wait_paid(0)
+        stamp = self._paid_data("last_paid_attempt_at")
         if stamp is None:
             return
         if isinstance(stamp, bool) or not isinstance(stamp, (int, float)) or stamp <= 0:
-            raise RuntimeError("消费冷却记录无效，已停止以保护积分")
+            raise SharedPaidFailure("消费冷却记录无效，已停止以保护积分")
         elapsed = time.time() - stamp
         if elapsed < 0:
-            raise RuntimeError("系统时间早于上次消费记录，已停止以保护积分")
+            raise SharedPaidFailure("系统时间早于上次消费记录，已停止以保护积分")
         wait = random.uniform(15.0, 25.0) - elapsed
         if wait > 0:
             logger.info("癫影娱乐等待消费冷却后继续预检")
-            time.sleep(wait)
+            self._wait_paid(wait)
 
     def _mark_paid_attempt(self):
         """POST 前保存时间戳；保存失败时绝不发送消费请求。"""
         stamp = time.time()
-        self.save_data("last_paid_attempt_at", stamp)
-        if self.get_data("last_paid_attempt_at") != stamp:
-            raise RuntimeError("无法保存消费冷却记录，未发送游玩请求")
+        self._paid_store("last_paid_attempt_at", stamp)
 
     def _run_wheel(self):
         results = []
@@ -339,18 +584,19 @@ class Dian115Wheel(_PluginBase):
         unsafe_stop = False
         initial_remaining = None
         progress = None
+        throttles = 0
         logger.info("癫影转盘开始核对站点额度和积分")
         try:
-            if self.get_data("wheel_pending") == datetime.now().date().isoformat():
-                raise RuntimeError("先前转盘结果待核对；请在站点核对今日次数和积分，今日不再自动抽奖")
+            self._recover_all_paid()
             today = datetime.now().date().isoformat()
-            progress = self.get_data("wheel_progress")
-            if not isinstance(progress, dict) or progress.get("date") != today:
-                progress = None
-            # 每次读取站点限额，并用本地已完成次数兜底防止滞后计数。
-            for _ in range(self._max_spins if self._spin_mode == "custom" else 100):
+            progress = self._paid_progress("wheel")
+            attempted = 0
+            # 限流不占目标名额，只有已发送且未明确拒绝的请求才占一次。
+            while attempted < (self._max_spins if self._spin_mode == "custom" else 100):
                 self._pace_after_paid()
-                status = self._request("GET", self.STATUS)
+                if datetime.now().date().isoformat() != today:
+                    raise SharedPaidFailure("日期已切换，停止本轮游玩")
+                status = self._paid_read(self.STATUS)
                 wheel = (status.get("items") or {}).get("daily_wheel") or {}
                 if not isinstance(wheel, dict) or any(key not in wheel for key in ("used_today", "max_plays")):
                     raise RuntimeError("站点未返回完整转盘额度，已停止以保护积分")
@@ -362,7 +608,7 @@ class Dian115Wheel(_PluginBase):
                     used = max(used, baseline + count)
                 if initial_remaining is None:
                     initial_remaining = max(0, maximum - used)
-                if len(results) >= initial_remaining:
+                if attempted >= initial_remaining:
                     break
                 raw_cost = wheel.get("cost")
                 if isinstance(raw_cost, bool) or raw_cost is None or int(raw_cost) < 0:
@@ -371,43 +617,47 @@ class Dian115Wheel(_PluginBase):
                 if maximum <= used:
                     error = "今日转盘次数已用完或站点未开放"
                     break
-                account = self._request("GET", self.ME)
-                points = int((account.get("user") or {}).get("points") or 0)
+                points = self._paid_points()
                 if points - cost < self._min_balance:
                     error = f"积分不足：余额 {points}，单次消耗 {cost}，需保留 {self._min_balance}"
                     break
                 logger.info(f"癫影转盘第 {len(results) + 1} 次预检通过：今日剩余 {maximum - used} 次，单次消耗 {cost} 积分")
-                # 请求前写入并读回待核对标记；结果未知时禁止后续轮次再次消费。
-                today = datetime.now().date().isoformat()
-                self.save_data("wheel_pending", today)
-                if self.get_data("wheel_pending") != today:
-                    raise RuntimeError("无法保存转盘待核对标记，未发送抽奖请求")
-                self._mark_paid_attempt()
-                result = self._request("POST", self.WHEEL, retry=False)
-                prize = result.get("prize")
-                if not isinstance(prize, dict) or not any(key in prize for key in ("label", "points", "vip_days")):
-                    raise RuntimeError("抽奖请求已发送但站点未返回可识别奖品；请先在站点核实积分，勿重试")
-                row = {"date": datetime.now().isoformat(timespec="seconds"), "cost": int(result.get("cost") if result.get("cost") is not None else cost),
-                       "label": str(prize.get("label") or "未知"), "points": int(prize.get("points") or 0),
-                       "vip_days": int(prize.get("vip_days") or 0)}
-                records = (self._records() + [row])[-500:]
-                self.save_data("wheel_records", records)
-                if self._records() != records:
-                    raise RuntimeError("转盘结果未能持久保存；请在站点核对，勿重试")
-                if progress is None:
-                    progress = {"date": today, "baseline": used, "count": 0}
-                progress = {**progress, "count": self._nonnegative_int(progress["count"], "转盘本地已抽次数") + 1}
-                self.save_data("wheel_progress", progress)
-                if self.get_data("wheel_progress") != progress:
-                    raise RuntimeError("转盘额度记录未能持久保存；请在站点核对，勿重试")
+                marker = self._prepare_paid("wheel", used, cost, points)
+                attempted += 1
+                try:
+                    result = self._request("POST", self.WHEEL, retry=False)
+                    prize = result.get("prize")
+                    if not isinstance(prize, dict) or not any(key in prize for key in ("label", "points", "vip_days")):
+                        raise ValueError("unknown prize")
+                    row = {"id": marker["id"], "date": datetime.now().isoformat(timespec="seconds"),
+                           "cost": self._nonnegative_int(result.get("cost", cost), "转盘消耗"),
+                           "label": str(prize.get("label") or "未知"), "points": int(prize.get("points") or 0),
+                           "vip_days": int(prize.get("vip_days") or 0)}
+                    if row["points"] < 0:
+                        raise ValueError("unknown negative wheel award")
+                except PaidRateLimited:
+                    self._paid_store("wheel_pending", {**marker, "rejected": "rate_limited"})
+                    self._recover_paid("wheel")
+                    throttles += 1
+                    attempted -= 1
+                    if throttles >= self.MAX_CONSECUTIVE_THROTTLES:
+                        error = "站点连续限流，本轮停止；不会自动补抽"
+                        break
+                    self._wait_paid(20)
+                    continue
+                except Exception:
+                    self._recover_paid("wheel")
+                    progress = self._paid_progress("wheel")
+                    continue
+                self._paid_store("wheel_pending", {**marker, "confirmed_row": row})
+                self._finish_paid("wheel", marker, row=row)
+                progress = self._paid_progress("wheel")
+                throttles = 0
                 results.append(row)
-                self.save_data("wheel_pending", None)
-                if self.get_data("wheel_pending") is not None:
-                    raise RuntimeError("转盘待核对标记未清除；请核对站点后再运行")
                 logger.info(f"癫影转盘第 {len(results)} 次完成：奖励积分 {row['points']}，消耗 {row['cost']}")
         except Exception as exc:
             # 不记录请求头/Token/返回体，避免凭据泄露。
-            unsafe_stop = True
+            unsafe_stop = isinstance(exc, SharedPaidFailure)
             error = str(exc)[:200] if isinstance(exc, RuntimeError) else type(exc).__name__
             logger.warning(f"癫影转盘执行中断：{error}")
         if results and self._notify:
@@ -520,20 +770,19 @@ class Dian115Wheel(_PluginBase):
         if not self._token:
             return {"code": 1, "msg": "请先填写登录 Token"}
         results, error, initial_remaining, progress = [], "", None, None
+        throttles = 0
+        unconfirmed = 0
         logger.info("癫影大富翁开始核对站点额度和积分")
         try:
-            if self._monopoly_pending():
-                if not self._auto_reconcile_monopoly_pending():
-                    raise RuntimeError("先前大富翁结果待核对或站点次数变化；无法确认奖励与扣分，今日停止自动游玩")
+            self._recover_all_paid()
             today = datetime.now().date().isoformat()
-            progress = self.get_data("monopoly_progress")
-            if not isinstance(progress, dict) or progress.get("date") != today:
-                progress = None
-            for _ in range(self._monopoly_max_spins if self._monopoly_spin_mode == "custom" else 100):
-                if self._monopoly_pending():
-                    raise RuntimeError("大富翁结果仍待核对；今日不再自动游玩")
+            progress = self._paid_progress("monopoly")
+            attempted = 0
+            while attempted < (self._monopoly_max_spins if self._monopoly_spin_mode == "custom" else 100):
                 self._pace_after_paid()
-                status = self._request("GET", self.STATUS)
+                if datetime.now().date().isoformat() != today:
+                    raise SharedPaidFailure("日期已切换，停止本轮游玩")
+                status = self._paid_read(self.STATUS)
                 items = status.get("items")
                 game = items.get("monopoly") if isinstance(items, dict) else None
                 if not isinstance(game, dict):
@@ -547,54 +796,53 @@ class Dian115Wheel(_PluginBase):
                     used = max(used, baseline + count)
                 if initial_remaining is None:
                     initial_remaining = max(0, maximum - used)
-                if len(results) >= initial_remaining:
+                if attempted >= initial_remaining:
                     break
                 if used >= maximum:
                     error = "今日大富翁次数已用完或站点未开放"
                     break
-                points = self._current_points()
+                points = self._paid_points()
                 if points - cost < self._monopoly_min_balance:
                     error = f"积分不足：余额 {points}，单次消耗 {cost}，需保留 {self._monopoly_min_balance}"
                     break
                 logger.info(f"癫影大富翁第 {len(results) + 1} 次预检通过：今日剩余 {maximum - used} 次，单次消耗 {cost} 积分")
-                # POST 前落盘；若请求结果未知，重启后也不可再次消费。
-                today = datetime.now().date().isoformat()
-                pending = {"date": today, "expected_used": used}
-                self.save_data("monopoly_pending", pending)
-                if self.get_data("monopoly_pending") != pending:
-                    raise RuntimeError("无法保存大富翁待核对标记，未发送游玩请求")
-                self._mark_paid_attempt()
+                marker = self._prepare_paid("monopoly", used, cost, points)
+                attempted += 1
                 try:
                     result = self._request("POST", self.MONOPOLY, retry=False)
+                    award = self._award_int(result.get("award_points"))
+                    steps = result.get("steps")
+                    if not isinstance(steps, list) or not steps:
+                        raise ValueError("unknown steps")
+                    row = {"id": marker["id"], "date": datetime.now().isoformat(timespec="seconds"), "game": "monopoly",
+                           "cost": cost, "label": f"大富翁奖励 {award} 积分", "points": award, "vip_days": 0}
                 except PaidRateLimited:
-                    # Only a parsed, complete rate_limited response is a definite rejection.
-                    rejected = {**pending, "rejected": "rate_limited"}
-                    self.save_data("monopoly_pending", rejected)
-                    # If persistence fails, leave the original ambiguous marker in place.
-                    raise
-                award = self._award_int(result.get("award_points"))
-                steps = result.get("steps")
-                if not isinstance(steps, list) or not steps:
-                    raise RuntimeError("大富翁请求已发送但结果不明确；请在站点核对，勿重试")
-                # 站点前端用 award_points 和 steps 展示结果；不把前端默认格子当成服务端结果。
-                row = {"date": datetime.now().isoformat(timespec="seconds"), "game": "monopoly",
-                       "cost": cost, "label": f"大富翁奖励 {award} 积分", "points": award, "vip_days": 0}
-                records = (self._records() + [row])[-500:]
-                self.save_data("wheel_records", records)
-                if self._records() != records:
-                    self.save_data("monopoly_pending", {**pending, "persistence_failed": True})
-                    raise RuntimeError("大富翁结果未能持久保存；请在站点核对，勿重试")
-                if progress is None:
-                    progress = {"date": today, "baseline": used, "count": 0}
-                progress = {**progress, "count": self._nonnegative_int(progress["count"], "本地已玩次数") + 1}
-                self.save_data("monopoly_progress", progress)
-                if self.get_data("monopoly_progress") != progress:
-                    self.save_data("monopoly_pending", {**pending, "persistence_failed": True})
-                    raise RuntimeError("大富翁额度记录未能持久保存；请在站点核对，勿重试")
+                    self._paid_store("monopoly_pending", {**marker, "rejected": "rate_limited"})
+                    self._recover_paid("monopoly")
+                    throttles += 1
+                    attempted -= 1
+                    if throttles >= self.MAX_CONSECUTIVE_THROTTLES:
+                        error = "站点连续限流，本轮停止；不会自动补玩"
+                        break
+                    self._wait_paid(20)
+                    continue
+                except Exception:
+                    recovery = self._recover_paid("monopoly")
+                    if recovery == "not_executed":
+                        # 有证据证明本次未执行：不占目标次数，但有界重试。
+                        unconfirmed += 1
+                        attempted -= 1
+                        if unconfirmed >= self.MAX_UNCONFIRMED_RETRIES:
+                            error = "连续多次提交未获得有效结果，本轮停止；请核对站点"
+                            break
+                        self._wait_paid(20)
+                    progress = self._paid_progress("monopoly")
+                    continue
+                self._paid_store("monopoly_pending", {**marker, "confirmed_row": row})
+                self._finish_paid("monopoly", marker, row=row)
+                progress = self._paid_progress("monopoly")
+                throttles = unconfirmed = 0
                 results.append(row)
-                self.save_data("monopoly_pending", None)
-                if self.get_data("monopoly_pending") is not None:
-                    raise RuntimeError("大富翁记录已保存但待核对标记未清除；请核对站点后再运行")
                 logger.info(f"癫影大富翁第 {len(results)} 次完成：奖励积分 {award}，消耗 {cost}")
         except Exception as exc:
             error = str(exc)[:200] if isinstance(exc, RuntimeError) else type(exc).__name__
@@ -636,14 +884,200 @@ class Dian115Wheel(_PluginBase):
                  "func": self._run, "kwargs": {}}]
 
     def get_api(self) -> List[Dict[str, Any]]:
-        return [{"path": "/spin", "endpoint": self._run, "methods": ["POST"], "auth": "bear"}]
+        return [{"path": "/spin", "endpoint": self._run, "methods": ["POST"], "auth": "bear"},
+                {"path": "/workbench", "endpoint": self.workbench, "methods": ["GET"], "auth": "bear"},
+                {"path": "/config", "endpoint": self._api_config, "methods": ["GET"], "auth": "bear"},
+                {"path": "/config", "endpoint": self.save_config, "methods": ["PUT"], "auth": "bear"}]
+
+    @staticmethod
+    def get_render_mode() -> tuple[str, str]:
+        if (Path(__file__).parent / "dist/assets/remoteEntry.js").is_file():
+            return "vue", "dist/assets"
+        return "vuetify", ""
+
+    def get_sidebar_nav(self) -> list[dict[str, Any]]:
+        return [{"nav_key": "main", "title": "癫影娱乐工作台", "icon": "mdi-dice-multiple",
+                 "section": "organize", "permission": "manage", "order": 22}]
+
+    def _raw_ui_config(self):
+        reader = getattr(self, "get_config", None)
+        stored = reader() if callable(reader) else None
+        return dict(stored if isinstance(stored, dict) else self._ui_config)
+
+    def _api_config(self):
+        """仅返回界面所需设置，凭据是否存在与凭据本身分开。"""
+        return {"enabled": self._enabled, "has_token": bool(self._token), "cron": self._cron,
+                "wheel_enabled": self._wheel_enabled, "monopoly_enabled": self._monopoly_enabled,
+                "maximum_spins": self._maximum_spins, "spin_mode": self._spin_mode,
+                "max_spins": self._max_spins, "min_balance": self._min_balance,
+                "monopoly_maximum_spins": self._monopoly_maximum_spins,
+                "monopoly_max_spins": self._monopoly_max_spins,
+                "monopoly_min_balance": self._monopoly_min_balance,
+                "notify": self._notify, "use_system_proxy": self._use_system_proxy,
+                "proxy": "", "has_proxy": bool(self._proxy), "onlyonce": False}
+
+    def _refresh_ui_runtime(self):
+        from app.sdk.scheduler import update_plugin_job
+        update_plugin_job(self.__class__.__name__)
+
+    def save_config(self, config: dict):
+        """合并配置补丁；空凭据保留，清除必须显式选择。"""
+        if not isinstance(config, dict):
+            return {"code": 1, "msg": "配置格式无效"}
+        if not self._lock.acquire(blocking=False):
+            return {"code": 1, "msg": "任务正在运行，请结束后再保存设置"}
+        try:
+            stored = self._raw_ui_config()
+            safe = self._api_config()
+            old = {**stored, **{key: value for key, value in safe.items()
+                               if key not in ("has_token", "has_proxy", "proxy")},
+                   "token": self._token, "proxy": self._proxy, "onlyonce": False}
+            merged = dict(old)
+            switches = ("enabled", "wheel_enabled", "monopoly_enabled", "maximum_spins",
+                        "monopoly_maximum_spins", "notify", "use_system_proxy")
+            for key in switches:
+                if key in config:
+                    if not isinstance(config[key], bool):
+                        return {"code": 1, "msg": "开关设置格式无效"}
+                    merged[key] = config[key]
+            for key, minimum, maximum in (("max_spins", 1, 100), ("monopoly_max_spins", 1, 100),
+                                          ("min_balance", 0, None), ("monopoly_min_balance", 0, None)):
+                if key not in config:
+                    continue
+                value = config[key]
+                if isinstance(value, bool) or not isinstance(value, (int, str)):
+                    return {"code": 1, "msg": "次数与积分必须为整数"}
+                try:
+                    value = int(value)
+                except (TypeError, ValueError):
+                    return {"code": 1, "msg": "次数与积分必须为整数"}
+                if value < minimum or (maximum is not None and value > maximum):
+                    return {"code": 1, "msg": "次数或积分超出允许范围"}
+                merged[key] = value
+            if "cron" in config:
+                cron = str(config["cron"] or "").strip()
+                if len(cron.split()) != 5:
+                    return {"code": 1, "msg": "请输入有效的五段 Cron 表达式"}
+                try:
+                    CronTrigger.from_crontab(cron)
+                except (ValueError, TypeError):
+                    return {"code": 1, "msg": "Cron 表达式无效"}
+                merged["cron"] = cron
+            for key in ("token", "proxy"):
+                clear = config.get("clear_" + key, False)
+                if not isinstance(clear, bool):
+                    return {"code": 1, "msg": "凭据清除选项格式无效"}
+                raw = config.get(key)
+                if raw is not None and not isinstance(raw, str):
+                    return {"code": 1, "msg": "凭据格式无效"}
+                raw = str(raw or "").strip()
+                if clear:
+                    merged[key] = ""
+                elif raw:
+                    value = self._extract_token(raw) if key == "token" else raw
+                    if key == "token" and not value:
+                        return {"code": 1, "msg": "未找到有效的登录 Token"}
+                    if key == "proxy":
+                        try:
+                            address = urlsplit(value)
+                            valid = (address.scheme in ("http", "https", "socks4", "socks5", "socks5h")
+                                     and bool(address.hostname) and (address.port is None or address.port > 0))
+                        except ValueError:
+                            valid = False
+                        if not valid:
+                            return {"code": 1, "msg": "代理地址格式无效"}
+                    merged[key] = value
+            merged["spin_mode"] = "maximum" if merged["maximum_spins"] else "custom"
+            merged["onlyonce"] = False
+            for key in ("has_token", "has_proxy", "clear_token", "clear_proxy"):
+                merged.pop(key, None)
+            try:
+                if self.update_config(merged) is False:
+                    return {"code": 1, "msg": "配置保存失败，请重试"}
+                self.stop_service()
+                self.init_plugin(merged)
+                self._refresh_ui_runtime()
+            except Exception:
+                logger.warning("癫影娱乐设置更新失败，尝试恢复原配置")
+                try:
+                    self.update_config(old)
+                    self.init_plugin(old)
+                    self._refresh_ui_runtime()
+                except Exception:
+                    logger.warning("癫影娱乐设置恢复失败，请在宿主中重新保存设置")
+                return {"code": 1, "msg": "设置未完成更新，请刷新确认后重试"}
+            return {"code": 0, "msg": "配置已保存", "config": self._api_config()}
+        finally:
+            self._lock.release()
+
+    @staticmethod
+    def _record_integer(value):
+        if isinstance(value, bool) or not isinstance(value, (int, str)):
+            return None
+        try:
+            return int(value)
+        except (ValueError, TypeError):
+            return None
+
+    def workbench(self):
+        """只读快照，不执行游玩，也不尝试自动核对未知消费。"""
+        today = datetime.now().date().isoformat()
+        records = []
+        for row in self._records():
+            if not isinstance(row, dict):
+                continue
+            record = {"date": str(row.get("date") or ""), "label": str(row.get("label") or "未知奖励"),
+                      "game": str(row.get("game") or "wheel")}
+            for key in ("cost", "points", "vip_days"):
+                record[key] = self._record_integer(row.get(key, 0 if key == "vip_days" else None))
+            records.append(record)
+        unknown = sum(row["points"] is None or row["cost"] is None for row in records)
+        pending = 0
+        for key in ("wheel_pending", "monopoly_pending"):
+            value = self.get_data(key)
+            if value == today or (isinstance(value, dict) and value.get("date") == today):
+                pending += 1
+        cost = sum(row["cost"] for row in records if row["cost"] is not None)
+        points = sum(row["points"] for row in records if row["points"] is not None)
+        balance = None
+        running = self._lock.locked()
+        balance_error = "任务运行中，结束后刷新积分" if running else "尚未配置登录 Token"
+        if self._token and not running:
+            if self._lock.acquire(blocking=False):
+                try:
+                    balance = self._current_points()
+                    balance_error = ""
+                except Exception:
+                    balance_error = "积分获取失败，请稍后刷新"
+                    logger.warning("癫影娱乐工作台读取当前积分失败")
+                finally:
+                    self._lock.release()
+            else:
+                running = True
+                balance_error = "任务运行中，结束后刷新积分"
+        summary = {"balance": balance, "balance_error": balance_error, "total_plays": len(records),
+                   "total_cost": cost, "total_points": None if unknown or pending else points,
+                   "net_points": None if unknown or pending else points - cost,
+                   "vip_days": sum(row["vip_days"] for row in records if row["vip_days"] is not None),
+                   "today_plays": sum(row["date"][:10] == today for row in records),
+                   "unknown_records": unknown, "pending_count": pending}
+        return {"plugin": {"id": "Dian115Wheel", "name": self.plugin_name, "version": self.plugin_version},
+                "config": self._api_config(), "summary": summary, "records": list(reversed(records)),
+                "running": running, "updated_at": datetime.now().astimezone().isoformat(timespec="seconds")}
 
     def get_state(self):
         return self._enabled and bool(self._token)
 
     def stop_service(self):
+        self._stop_paid.set()
+        active = getattr(self, "_active_paid_stop", None)
+        if active is not None:
+            active.set()
         if self._session is not None:
-            self._session.close()
+            try:
+                self._session.close()
+            except Exception:
+                logger.warning("癫影停止时关闭会话失败")
             self._session = None
 
     def get_form(self):
