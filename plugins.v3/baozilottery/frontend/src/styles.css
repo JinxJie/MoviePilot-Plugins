@@ -933,6 +933,7 @@
   font-size: 12.5px;
 }
 .bz-record-pnl small {
+  display: block;
   color: var(--bz-subtle);
   font-size: 10px;
 }
@@ -1400,7 +1401,8 @@
   overflow: hidden auto;
   overscroll-behavior-y: contain;
   -webkit-overflow-scrolling: touch;
-  /* 只保留系统弹窗的一层圆角。 */
+  /* 保留奶油纸底与暖橙光斑：App 里仍要是包子自己的白天观感。
+     底部安全区由客户端绘制在网页视图之外，插件背景无法覆盖，只能由宿主处理。 */
   border-radius: 0;
   font-family:
     -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'HarmonyOS Sans SC', Roboto, 'PingFang SC',

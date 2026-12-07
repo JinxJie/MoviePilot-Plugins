@@ -256,6 +256,7 @@ async function saveConfig(next: PluginConfig): Promise<void> {
       pluginPath(props.pluginId),
       next,
       controller.signal,
+      45_000, // 配置保存可能等待后端最多 35 秒收尾；读取仍用默认超时。
     );
     if (!mounted || controller.signal.aborted) return;
     const message =
@@ -382,6 +383,11 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
+        <div v-if="snapshot.last_stop_reason && !actionIsStop" class="bz-alert" role="status">
+          <Icon name="info" :size="15" />
+          <div><strong>上轮停止原因</strong> {{ snapshot.last_stop_reason }}</div>
+        </div>
+
         <div v-if="loading" class="bz-loading"><span class="bz-spinner" />正在读取工作台…</div>
 
         <template v-else>
@@ -482,12 +488,18 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
                 <div class="bz-panel-body">
+                  <div class="bz-table-wrap">
                   <table class="bz-table">
                     <tbody>
                       <tr><td class="is-name">抽奖轮次</td><td class="is-num">{{ formatNumber(snapshot.today.rounds) }} 轮</td></tr>
                       <tr><td class="is-name">抽奖次数</td><td class="is-num">{{ formatNumber(snapshot.today.count) }} 次</td></tr>
                       <tr><td class="is-name">消耗魔力</td><td class="is-num">{{ formatNumber(snapshot.today.cost) }}</td></tr>
-                      <tr><td class="is-name">获得魔力</td><td class="is-num">{{ formatNumber(snapshot.today.magic) }}</td></tr>
+                      <tr><td class="is-name">总获得魔力（含已确认回收）</td><td class="is-num">{{ formatNumber(snapshot.today.magic) }}</td></tr>
+                      <tr><td class="is-name">抽奖获得魔力</td><td class="is-num">{{ formatNumber(snapshot.today.draw_magic ?? 0) }}</td></tr>
+                      <tr><td class="is-name">其中：邀请达上限自动兑换</td><td class="is-num">{{ formatNumber(snapshot.today.invite_conversion_count ?? 0) }} 次 · {{ formatNumber(snapshot.today.invite_conversion_magic ?? 0) }} 魔力</td></tr>
+                      <tr><td class="is-name">邀请回收数量</td><td class="is-num">{{ formatNumber(snapshot.today.reclaim_count ?? 0) }} 个</td></tr>
+                      <tr><td class="is-name">邀请回收获得魔力</td><td class="is-num">{{ formatNumber(snapshot.today.reclaim_magic ?? 0) }}</td></tr>
+                      <tr v-if="snapshot.today.reclaim_unconfirmed"><td class="is-name">回收数量 / 收益待确认</td><td class="is-num">{{ formatNumber(snapshot.today.reclaim_unconfirmed) }} 笔</td></tr>
                       <tr>
                         <td class="is-name">魔力盈亏</td>
                         <td class="is-num" :class="pnlClass(snapshot.today.pnl)">{{ signed(snapshot.today.pnl) }}</td>
@@ -495,7 +507,8 @@ onBeforeUnmount(() => {
                       <tr><td class="is-name">中奖 / 谢谢参与</td><td class="is-num">{{ snapshot.today.wins }} / {{ snapshot.today.thankyou }}</td></tr>
                     </tbody>
                   </table>
-                  <p class="bz-note">今日按本机日期统计；盈亏只计算抽奖获得减去消耗，不含邀请回收等其他变动。</p>
+                  </div>
+                  <p class="bz-note">今日按本机日期统计；总获得 = 抽奖魔力 + 已确认回收魔力，盈亏再减抽奖消耗。达上限自动兑换已包含在抽奖魔力中，不重复相加；待确认回收收益不计入。</p>
                 </div>
               </section>
 
@@ -509,9 +522,10 @@ onBeforeUnmount(() => {
                 </div>
                 <div class="bz-panel-body">
                   <div v-if="recentRecords.length" class="bz-records">
-                    <div v-for="record in recentRecords" :key="record.number ?? record.time" class="bz-record">
-                      <div class="bz-record-time"><strong>{{ formatDateTime(record.time) }}</strong>{{ record.count }} 次</div>
+                    <div v-for="record in recentRecords" :key="record.number ?? record.id ?? record.time" class="bz-record">
+                      <div class="bz-record-time"><strong>{{ formatDateTime(record.time) }}</strong>{{ record.type === 'reclaim' ? '邀请回收' : `${record.count} 次` }}</div>
                       <div class="bz-record-prizes">
+                        <span v-if="record.type === 'reclaim'" class="bz-tag">邀请回收</span>
                         <span
                           v-for="prize in record.prizes.slice(0, 4)"
                           :key="prize[0]"
@@ -585,6 +599,33 @@ onBeforeUnmount(() => {
               </article>
             </div>
 
+            <section class="bz-panel bz-glass" aria-labelledby="bz-earnings-heading">
+              <div class="bz-panel-head">
+                <div class="bz-panel-title">
+                  <Icon name="coin" :size="15" />
+                  <h2 id="bz-earnings-heading">魔力收益明细</h2>
+                </div>
+              </div>
+              <div class="bz-panel-body">
+                <div class="bz-table-wrap">
+                  <table class="bz-table" aria-label="今日与累计魔力收益明细">
+                    <thead><tr><th>项目</th><th class="is-num">今日</th><th class="is-num">累计</th></tr></thead>
+                    <tbody>
+                      <tr><td class="is-name">抽奖获得魔力</td><td class="is-num">{{ formatNumber(snapshot.today.draw_magic ?? 0) }}</td><td class="is-num">{{ formatNumber(snapshot.total.draw_magic ?? 0) }}</td></tr>
+                      <tr><td class="is-name">其中：邀请达上限自动兑换次数</td><td class="is-num">{{ formatNumber(snapshot.today.invite_conversion_count ?? 0) }}</td><td class="is-num">{{ formatNumber(snapshot.total.invite_conversion_count ?? 0) }}</td></tr>
+                      <tr><td class="is-name">其中：邀请达上限自动兑换魔力</td><td class="is-num">{{ formatNumber(snapshot.today.invite_conversion_magic ?? 0) }}</td><td class="is-num">{{ formatNumber(snapshot.total.invite_conversion_magic ?? 0) }}</td></tr>
+                      <tr><td class="is-name">邀请回收数量</td><td class="is-num">{{ formatNumber(snapshot.today.reclaim_count ?? 0) }}</td><td class="is-num">{{ formatNumber(snapshot.total.reclaim_count ?? 0) }}</td></tr>
+                      <tr><td class="is-name">邀请回收获得魔力</td><td class="is-num">{{ formatNumber(snapshot.today.reclaim_magic ?? 0) }}</td><td class="is-num">{{ formatNumber(snapshot.total.reclaim_magic ?? 0) }}</td></tr>
+                      <tr><td class="is-name">回收数量 / 收益待确认</td><td class="is-num">{{ formatNumber(snapshot.today.reclaim_unconfirmed ?? 0) }}</td><td class="is-num">{{ formatNumber(snapshot.total.reclaim_unconfirmed ?? 0) }}</td></tr>
+                      <tr><td class="is-name">总获得魔力</td><td class="is-num">{{ formatNumber(snapshot.today.magic) }}</td><td class="is-num">{{ formatNumber(snapshot.total.magic) }}</td></tr>
+                      <tr><td class="is-name">魔力盈亏</td><td class="is-num" :class="pnlClass(snapshot.today.pnl)">{{ signed(snapshot.today.pnl) }}</td><td class="is-num" :class="pnlClass(snapshot.total.pnl)">{{ signed(snapshot.total.pnl) }}</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+                <p class="bz-note">总获得 = 抽奖魔力 + 已确认回收魔力；达上限自动兑换是抽奖收益的一部分，不再相加。回收数量与收益分别确认，待确认收益不计入；回收不是抽奖奖品，不增加抽奖次数、中奖次数或奖品占比。旧记录缺少的拆分字段显示 0，不从余额推算。</p>
+              </div>
+            </section>
+
             <section class="bz-panel bz-glass">
               <div class="bz-panel-head">
                 <div class="bz-panel-title">
@@ -640,12 +681,13 @@ onBeforeUnmount(() => {
               </div>
               <div class="bz-panel-body">
                 <div v-if="filteredRecords.length" class="bz-records">
-                  <div v-for="record in filteredRecords" :key="record.number ?? record.time" class="bz-record">
+                  <div v-for="record in filteredRecords" :key="record.number ?? record.id ?? record.time" class="bz-record">
                     <div class="bz-record-time">
                       <strong>{{ formatDateTime(record.time, true) }}</strong>
-                      {{ record.count }} 次 · 余额 {{ record.balance === null ? '—' : formatNumber(record.balance) }}
+                      {{ record.type === 'reclaim' ? '邀请回收 · 独立入账' : `${record.count} 次 · 余额 ${record.balance === null ? '—' : formatNumber(record.balance)}` }}
                     </div>
                     <div class="bz-record-prizes">
+                      <span v-if="record.type === 'reclaim'" class="bz-tag">邀请回收</span>
                       <span
                         v-for="prize in record.prizes"
                         :key="prize[0]"
@@ -655,7 +697,8 @@ onBeforeUnmount(() => {
                     </div>
                     <div class="bz-record-pnl">
                       <strong :class="pnlClass(record.pnl)">{{ signed(record.pnl) }}</strong>
-                      <small>消耗 {{ formatNumber(record.cost) }} · 获得 {{ formatNumber(record.earned) }}</small>
+                      <small>消耗 {{ formatNumber(record.cost) }} · 总获得 {{ formatNumber(record.earned) }}</small>
+                      <small>抽奖 {{ formatNumber(record.draw_magic ?? 0) }} · 回收 {{ formatNumber(record.reclaim_count ?? 0) }} 个 / {{ formatNumber(record.reclaim_magic ?? 0) }} 魔力</small>
                     </div>
                   </div>
                 </div>

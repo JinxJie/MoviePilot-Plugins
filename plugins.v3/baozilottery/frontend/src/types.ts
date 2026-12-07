@@ -1,6 +1,15 @@
 export type WorkbenchState = 'idle' | 'running' | 'stopping';
 
-export interface Summary {
+export interface EarningsBreakdown {
+  draw_magic?: number;
+  reclaim_count?: number;
+  reclaim_magic?: number;
+  invite_conversion_count?: number;
+  invite_conversion_magic?: number;
+  reclaim_unconfirmed?: number;
+}
+
+export interface Summary extends EarningsBreakdown {
   rounds: number;
   count: number;
   cost: number;
@@ -10,7 +19,7 @@ export interface Summary {
   thankyou: number;
 }
 
-export interface DailySummary {
+export interface DailySummary extends EarningsBreakdown {
   date: string;
   count: number;
   cost: number;
@@ -28,10 +37,15 @@ export type PrizeTuple = [string, number];
 
 export interface RoundRecord {
   number?: number;
+  id?: number;
+  type?: 'draw' | 'reclaim';
   time?: string;
   count: number;
   cost: number;
   earned: number;
+  draw_magic?: number;
+  reclaim_count?: number;
+  reclaim_magic?: number;
   pnl: number;
   balance: number | null;
   prizes: PrizeTuple[];
@@ -46,6 +60,7 @@ export interface WorkbenchSnapshot {
   unknown_guard: boolean;
   enabled: boolean;
   error: string | null;
+  last_stop_reason?: string | null;
   balance: { value: number | null; time: string | null };
   today: Summary;
   total: Summary;

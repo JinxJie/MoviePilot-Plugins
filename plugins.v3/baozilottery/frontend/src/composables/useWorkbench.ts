@@ -2,7 +2,7 @@ import { onBeforeUnmount, onMounted, ref } from 'vue';
 import { errorMessage, pluginPath, requestHost, snapshotFromResponse } from '../lib/api';
 import type { HostApi, WorkbenchSnapshot } from '../types';
 
-const emptySnapshot: WorkbenchSnapshot = {
+const emptySnapshot: WorkbenchSnapshot = snapshotFromResponse({
   state: 'idle',
   running: false,
   starting: false,
@@ -21,7 +21,7 @@ const emptySnapshot: WorkbenchSnapshot = {
   next_run: null,
   interval: 8,
   mode: 'auto',
-};
+});
 
 /** 轮询当前插件实例的只读工作台，并提供显式启动/停止动作。 */
 export function useWorkbench(api: HostApi | undefined, pluginId: string, pollIntervalMs = 6000) {

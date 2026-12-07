@@ -130,6 +130,18 @@ function text(value: unknown): string {
   return typeof value === 'string' ? value : '';
 }
 
+function earnings(source: Record<string, unknown>, combinedMagic: unknown) {
+  return {
+    // 旧响应只提供抽奖魔力；不从奖品或余额变化猜测回收收入。
+    draw_magic: numeric(source.draw_magic ?? combinedMagic),
+    reclaim_count: numeric(source.reclaim_count),
+    reclaim_magic: numeric(source.reclaim_magic),
+    invite_conversion_count: numeric(source.invite_conversion_count),
+    invite_conversion_magic: numeric(source.invite_conversion_magic),
+    reclaim_unconfirmed: numeric(source.reclaim_unconfirmed),
+  };
+}
+
 function summary(value: unknown): Summary {
   const source = isRecord(value) ? value : {};
   return {
@@ -137,6 +149,7 @@ function summary(value: unknown): Summary {
     count: numeric(source.count),
     cost: numeric(source.cost),
     magic: numeric(source.magic),
+    ...earnings(source, source.magic),
     pnl: numeric(source.pnl),
     wins: numeric(source.wins),
     thankyou: numeric(source.thankyou),
@@ -155,10 +168,15 @@ function prizeTuple(value: unknown): [string, number] | null {
 function record(value: Record<string, unknown>): RoundRecord {
   return {
     number: typeof value.number === 'number' ? value.number : undefined,
+    id: typeof value.id === 'number' ? value.id : undefined,
+    type: value.type === 'reclaim' ? 'reclaim' : undefined,
     time: text(value.time),
     count: numeric(value.count),
     cost: numeric(value.cost),
     earned: numeric(value.earned),
+    draw_magic: numeric(value.draw_magic ?? value.earned),
+    reclaim_count: numeric(value.reclaim_count),
+    reclaim_magic: numeric(value.reclaim_magic),
     pnl: numeric(value.pnl),
     balance: nullableNumeric(value.balance),
     prizes: Array.isArray(value.prizes)
@@ -188,6 +206,7 @@ export function snapshotFromResponse(value: unknown): WorkbenchSnapshot {
     unknown_guard: Boolean(value.unknown_guard),
     enabled: Boolean(value.enabled),
     error: value.error == null ? null : String(value.error),
+    last_stop_reason: text(value.last_stop_reason) || null,
     balance: {
       value: nullableNumeric(balance.value),
       time: typeof balance.time === 'string' ? balance.time : null,
@@ -201,6 +220,7 @@ export function snapshotFromResponse(value: unknown): WorkbenchSnapshot {
         count: numeric(item.count),
         cost: numeric(item.cost),
         magic: numeric(item.magic),
+        ...earnings(item, item.magic),
         pnl: numeric(item.pnl),
       }))
       .filter((item) => item.date),

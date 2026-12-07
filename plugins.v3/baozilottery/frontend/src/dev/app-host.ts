@@ -2,10 +2,10 @@
 import { createApp } from 'vue';
 import AppPage from '../components/AppPage.vue';
 import Config from '../components/Config.vue';
-import { DEFAULT_CONFIG } from '../lib/api';
-import type { HostApi, WorkbenchSnapshot } from '../types';
+import { DEFAULT_CONFIG, snapshotFromResponse } from '../lib/api';
+import type { HostApi } from '../types';
 
-const snapshot: WorkbenchSnapshot = {
+const snapshot = snapshotFromResponse({
   state: 'idle',
   running: false,
   starting: false,
@@ -60,7 +60,7 @@ const snapshot: WorkbenchSnapshot = {
   next_run: '2026-12-05T10:00:00+08:00',
   interval: 8,
   mode: 'auto',
-};
+});
 
 const api: HostApi = {
   get: async (path: string) => {

@@ -122,7 +122,6 @@ def test_mail_verification_retries_reads_without_resubmitting_delete(failure):
                 Response(text=inbox),
                 failure,
                 Response(text=after),
-                Response(text=after),
             ]
         ),
         post=MagicMock(return_value=Response(status=302)),
@@ -131,7 +130,8 @@ def test_mail_verification_retries_reads_without_resubmitting_delete(failure):
     obj._stop_requested.wait = lambda seconds: waits.append(seconds) or False
     assert obj._clean_messages(session) == 1
     session.post.assert_called_once()
-    assert session.get.call_count == 4 and waits == [2]
+    # 删除后的核验页面直接复用为下一页扫描起点，不再重复 GET 首页。
+    assert session.get.call_count == 3 and waits == [2]
     assert parse_qs(session.post.call_args.kwargs["data"])["csrf"] == ["token-1"]
 
 

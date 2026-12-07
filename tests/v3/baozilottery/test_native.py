@@ -337,7 +337,8 @@ def test_confirmation_during_active_task_cannot_clear_its_unknown_request(caplog
     # 未知结果归档后继续，本轮不会再留下 pending；运行中确认依然被拒绝。
     assert obj.get_data("pending") is None and obj.config["confirm_unknown"] is False
     assert "确认未执行" in caplog.text
-    obj._clean_messages.assert_called_once_with(session)
+    # 配置变更会停止本轮收尾的辅助联网，不清信。
+    obj._clean_messages.assert_not_called()
     obj.init_plugin({**config, "confirm_unknown": True})
     assert obj.get_data("pending") is None
     assert len(obj.get_data("unknown_history")) == 1
@@ -1163,14 +1164,15 @@ def test_mail_cleanup_never_resubmits_a_deleted_id_that_reappears_on_another_pag
     )
     session = types.SimpleNamespace(
         get=MagicMock(
-            side_effect=[Response(text=page) for page in [inbox, empty, empty, inbox]]
+            side_effect=[Response(text=page) for page in [inbox, empty, inbox]]
         ),
         post=MagicMock(return_value=Response(status=302)),
     )
     with pytest.raises(RuntimeError, match="再次出现"):
         obj._clean_messages(session)
     session.post.assert_called_once()
-    assert session.get.call_count == 4
+    # 删除核验页复用后少一次首页 GET：启动、核验、第 1 页共 3 次。
+    assert session.get.call_count == 3
 
 
 @pytest.mark.parametrize("clean_mail", [True, False])
@@ -1242,9 +1244,17 @@ def test_run_cleans_confirmed_mail_after_stopping(ending, clean_mail):
     elif ending == "unknown":
         expected_posts = 1 + module.BaoziLottery.UNKNOWN_RESULT_MAX_STREAK
     assert len(session.posts) == expected_posts
-    should_clean = clean_mail
+    should_clean = clean_mail and ending != "stop_service"
     assert len(mail_posts) == int(should_clean)
     assert bool(mail_gets) is should_clean
+    if ending == "stop_service":
+        # 服务停止/重载只保证写账收敛，跳过清信与结算通知。
+        assert not any(
+            message["title"].endswith("抽奖结束") for message in obj.messages
+        )
+        assert "服务停止" in result["message"]
+        assert not obj._lock.locked() and obj._run_finished.is_set()
+        return
     if should_clean:
         settlement = next(
             message["text"]
@@ -1297,6 +1307,16 @@ def test_stop_before_first_draw_still_cleans_old_wins_and_sends_settlement(contr
         result = obj._run()
     assert waits and result["count"] == 0 and not session.posts
     assert "停止" in result["message"] and obj.get_data("pending") is None
+    if control == "stop_service":
+        # 服务停止优先收敛：不启动清信，也不发送结算通知。
+        clean.assert_not_called()
+        assert not [
+            message
+            for message in obj.messages
+            if message["title"].endswith("抽奖结束")
+        ]
+        assert not obj._lock.locked() and not obj._stop_requested.is_set()
+        return
     clean.assert_called_once_with(session)
     settlements = [
         message for message in obj.messages if message["title"].endswith("抽奖结束")
@@ -3404,12 +3424,14 @@ def test_reclaim_pauses_after_repeated_no_effect_without_aborting_run(before, af
 @pytest.mark.parametrize(
     "before, changes, expected",
     [
-        (3, [0], 3),
-        (3, [1, 0], 3),
+        (3, [0], 1),
+        (3, [1, 0], 2),
     ],
 )
-def test_reclaim_counts_actual_drop_even_larger_than_one(before, changes, expected):
-    """库存下降多少就记多少，其他来源同时回收也不会误判。"""
+def test_reclaim_counts_only_own_posts_when_stock_drop_is_larger(
+    before, changes, expected
+):
+    """一次提交只确认一个；额外下降可能来自用户回收或邀请到期，不归给插件。"""
     obj, session, events = _invite_site(before, changes)
 
     result = obj._reclaim_invites(session, obj._run_generation)
@@ -4677,3 +4699,164 @@ def test_page_nonwinning_rounds_keep_costs_without_fabricating_prize_chart():
         node.get("component") == "VApexChart" for node in _invite_nodes(page)
     )
     assert _page_table_rows(card) == [["暂无记录"]]
+
+
+def _reward_invite_response(count, reward="25,000.0"):
+    """构造带真实回收行的工作台页面，用于金额解析与入账回归。"""
+    html = (
+        '<tr class="mybonus-exchange-row"><td>'
+        '<form id="bonus-exchange-15" action="?action=exchange" method="post">'
+        '<input form="bonus-exchange-15" type="hidden" name="option" value="15"></form></td>'
+        '<td><h1>回收1个邀请</h1><select form="bonus-exchange-15" name="invite_type">'
+        f'<option value="temporary">临时邀请（可用 {count} 个）</option></select></td>'
+        f'<td class="mybonus-reclaim-reward"><strong>+{reward}</strong>'
+        "<small>返还</small></td>"
+        '<td><input form="bonus-exchange-15" type="submit" name="submit" value="回收"></td>'
+        "</tr>"
+    )
+    return _invite_response(count, text=html)
+
+
+@pytest.mark.parametrize(
+    "html, expected",
+    [
+        (EMPTY_INVITE_ROW, 25000.0),
+        (_reward_invite_response(2, "30,000.5").text, 30000.5),
+    ],
+)
+def test_parse_invite_reward_reads_the_associated_reclaim_row(html, expected):
+    assert module.parse_invite_reward(html) == expected
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        _reward_invite_response(0).text.replace(
+            'form="bonus-exchange-15" name="invite_type"',
+            'form="unrelated" name="invite_type"',
+        ),
+        _reward_invite_response(0).text.replace(
+            "+25,000.0", "+25,000.0 (+10,000.0)"
+        ),
+        _reward_invite_response(0).text
+        + _reward_invite_response(0).text.replace("25,000.0", "30,000.0"),
+    ],
+)
+def test_parse_invite_reward_rejects_unrelated_or_ambiguous_rewards(html):
+    with pytest.raises(ValueError):
+        module.parse_invite_reward(html)
+
+
+def test_invite_conversion_is_a_subset_of_draw_magic():
+    prizes, magic = module.parse_prizes("临时邀请（已达上限，自动兑换 10,000 魔力）")
+    assert prizes == [("临时邀请（已达上限，自动兑换 10,000 魔力）", 1)]
+    assert magic == 10000.0
+    assert module.invite_conversion(prizes) == (1, 10000.0)
+    assert module.invite_conversion([("临时邀请 1 枚（7 天）", 1)]) == (0, 0)
+
+
+def test_reclaim_settles_one_confirmed_invite_and_reward_per_own_post():
+    obj, session = _invite_plugin()
+    session.get.side_effect = [
+        _reward_invite_response(2),
+        _reward_invite_response(1),
+        _reward_invite_response(0),
+    ]
+    session.post.side_effect = None
+    session.post.return_value = _invite_response(
+        text="", path="/mybonus.php?action=exchange"
+    )
+
+    assert obj._reclaim_invites(session, obj._run_generation) == 2
+    ledger = obj.get_data("reclaim_ledger")
+    assert "pending" not in ledger
+    assert ledger["total"] == {
+        "reclaim_count": 2,
+        "reclaim_magic": 50000.0,
+        "reclaim_unconfirmed": 0,
+    }
+    assert len(ledger["facts"]) == 2
+    assert all(
+        fact["reclaim_count"] == 1 and fact["reclaim_magic"] == 25000.0
+        for fact in ledger["facts"]
+    )
+
+
+def test_reclaim_settlement_is_idempotent_and_requires_matching_pending():
+    obj, _ = _invite_plugin()
+    fact = {
+        "id": 1,
+        "before": 2,
+        "reward": 25000.0,
+        "time": "2026-12-07T09:00:00+08:00",
+        "draw_sequence": None,
+    }
+    obj.save_data(
+        "reclaim_ledger",
+        {
+            "sequence": 1,
+            "total": {},
+            "days": {},
+            "facts": [],
+            "pending": fact,
+        },
+    )
+    settled = {
+        **fact,
+        "reclaim_count": 1,
+        "reclaim_magic": 25000.0,
+        "reclaim_unconfirmed": 0,
+        "after": 1,
+    }
+
+    obj._settle_reclaim(settled)
+    obj._settle_reclaim(settled)
+
+    ledger = obj.get_data("reclaim_ledger")
+    assert ledger["total"] == {
+        "reclaim_count": 1,
+        "reclaim_magic": 25000.0,
+        "reclaim_unconfirmed": 0,
+    }
+    assert len(ledger["facts"]) == 1
+    with pytest.raises(RuntimeError, match="提交事实缺失"):
+        obj._settle_reclaim({**settled, "id": 2})
+
+
+def test_confirm_unknown_clears_reclaim_pending_without_estimating_income():
+    obj, _ = _invite_plugin()
+    fact = {
+        "id": 1,
+        "before": 2,
+        "reward": 25000.0,
+        "time": "2026-12-07T09:00:00+08:00",
+        "draw_sequence": None,
+    }
+    obj.save_data(
+        "reclaim_ledger",
+        {
+            "sequence": 1,
+            "total": {},
+            "days": {},
+            "facts": [],
+            "pending": fact,
+        },
+    )
+
+    obj.init_plugin(
+        {"cookie": "test=value", "auto_reclaim": True, "confirm_unknown": True}
+    )
+
+    ledger = obj.get_data("reclaim_ledger")
+    assert "pending" not in ledger
+    assert ledger["total"] == {
+        "reclaim_count": 0,
+        "reclaim_magic": 0,
+        "reclaim_unconfirmed": 1,
+    }
+    assert len(ledger["facts"]) == 1
+    assert ledger["facts"][0]["reclaim_magic"] == 0
+    obj.init_plugin(
+        {"cookie": "test=value", "auto_reclaim": True, "confirm_unknown": True}
+    )
+    assert len(obj.get_data("reclaim_ledger")["facts"]) == 1

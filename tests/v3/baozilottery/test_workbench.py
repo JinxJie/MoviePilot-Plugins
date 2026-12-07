@@ -118,6 +118,12 @@ def test_workbench_snapshot_is_local_only_and_summarizes_history():
         "pnl": -1095,
         "wins": 1,
         "thankyou": 10,
+        "draw_magic": 5,
+        "reclaim_count": 0,
+        "reclaim_magic": 0,
+        "invite_conversion_count": 0,
+        "invite_conversion_magic": 0,
+        "reclaim_unconfirmed": 0,
     }
     assert snapshot["daily"][-1] == {
         "date": "2026-12-04",
@@ -125,6 +131,12 @@ def test_workbench_snapshot_is_local_only_and_summarizes_history():
         "cost": 100,
         "magic": 0,
         "pnl": -100,
+        "draw_magic": 0,
+        "reclaim_count": 0,
+        "reclaim_magic": 0,
+        "invite_conversion_count": 0,
+        "invite_conversion_magic": 0,
+        "reclaim_unconfirmed": 0,
     }
     assert snapshot["prizes"][0] == {
         "name": "谢谢参与",
@@ -270,3 +282,133 @@ def test_confirmed_draw_records_balance_for_workbench():
     record = obj.get_data("history")[0]
     assert record["balance"] == 2200.0
     assert obj._build_workbench_snapshot()["balance"]["value"] == 2200.0
+
+
+def test_workbench_adds_confirmed_reclaim_without_double_counting_conversion():
+    obj, _ = plugin([])
+    prize = "临时邀请（已达上限，自动兑换 10,000 魔力）"
+    obj.save_data(
+        "history",
+        [
+            {
+                "time": "2026-12-07T09:00:00+08:00",
+                "prizes": [[prize, 1]],
+                "count": 1,
+                "cost": 100,
+                "magic": 10000,
+                "balance": 30000,
+                "sequence": 1,
+                "invite_conversion_count": 1,
+                "invite_conversion_magic": 10000,
+            }
+        ],
+    )
+    facts = [
+        {
+            "id": 1,
+            "time": "2026-12-07T09:01:00+08:00",
+            "draw_sequence": 1,
+            "reclaim_count": 1,
+            "reclaim_magic": 25000,
+            "reclaim_unconfirmed": 0,
+        },
+        {
+            "id": 2,
+            "time": "2026-12-07T09:02:00+08:00",
+            "draw_sequence": 1,
+            "reclaim_count": 1,
+            "reclaim_magic": 25000,
+            "reclaim_unconfirmed": 0,
+        },
+    ]
+    obj.save_data(
+        "reclaim_ledger",
+        {
+            "sequence": 2,
+            "total": {
+                "reclaim_count": 2,
+                "reclaim_magic": 50000,
+                "reclaim_unconfirmed": 0,
+            },
+            "days": {
+                "2026-12-07": {
+                    "reclaim_count": 2,
+                    "reclaim_magic": 50000,
+                    "reclaim_unconfirmed": 0,
+                }
+            },
+            "facts": facts,
+        },
+    )
+
+    snapshot = obj._build_workbench_snapshot()
+
+    total = snapshot["total"]
+    assert total["draw_magic"] == 10000
+    assert total["invite_conversion_count"] == 1
+    assert total["invite_conversion_magic"] == 10000
+    assert total["reclaim_count"] == 2 and total["reclaim_magic"] == 50000
+    # 自动兑换是抽奖魔力的子项，回收只加一次；总收益 = 10000 + 50000。
+    assert total["magic"] == 60000 and total["pnl"] == 59900
+    assert total["count"] == 1 and total["wins"] == 1
+    day = next(row for row in snapshot["daily"] if row["date"] == "2026-12-07")
+    assert day["magic"] == 60000 and day["reclaim_magic"] == 50000
+    assert day["invite_conversion_magic"] == 10000
+    record = snapshot["records"][0]
+    assert record["count"] == 1 and record["earned"] == 60000
+    assert record["draw_magic"] == 10000 and record["reclaim_magic"] == 50000
+    assert record["reclaim_count"] == 2 and record["pnl"] == 59900
+
+
+def test_workbench_shows_standalone_reclaim_as_its_own_record():
+    obj, _ = plugin([])
+    obj.save_data(
+        "history",
+        [
+            {
+                "time": "2026-12-07T09:00:00+08:00",
+                "prizes": [["谢谢参与", 1]],
+                "count": 1,
+                "cost": 100,
+                "magic": 0,
+                "sequence": 1,
+            }
+        ],
+    )
+    obj.save_data(
+        "reclaim_ledger",
+        {
+            "sequence": 1,
+            "total": {
+                "reclaim_count": 1,
+                "reclaim_magic": 25000,
+                "reclaim_unconfirmed": 0,
+            },
+            "days": {
+                "2026-12-08": {
+                    "reclaim_count": 1,
+                    "reclaim_magic": 25000,
+                    "reclaim_unconfirmed": 0,
+                }
+            },
+            "facts": [
+                {
+                    "id": 1,
+                    "time": "2026-12-08T00:05:00+08:00",
+                    "draw_sequence": None,
+                    "reclaim_count": 1,
+                    "reclaim_magic": 25000,
+                    "reclaim_unconfirmed": 0,
+                }
+            ],
+        },
+    )
+
+    snapshot = obj._build_workbench_snapshot()
+
+    reclaim = snapshot["records"][0]
+    assert reclaim["id"] == 1 and reclaim["type"] == "reclaim"
+    assert reclaim["count"] == 0
+    assert reclaim["draw_magic"] == 0 and reclaim["earned"] == 25000
+    assert reclaim["reclaim_count"] == 1 and reclaim["reclaim_magic"] == 25000
+    assert snapshot["total"]["magic"] == 25000 and snapshot["total"]["count"] == 1
