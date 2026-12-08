@@ -4,11 +4,12 @@ import AppPage from '../AppPage.vue';
 import Config from '../Config.vue';
 import SettingsEditor from '../SettingsEditor.vue';
 import { previewConfig, previewPluginId, previewSnapshot } from '../../dev/fixtures';
+import { DEFAULT_CONFIG } from '../../lib/api';
 import type { HostApi, PluginConfig, WorkbenchSnapshot } from '../../types';
 
-function makeApi(initial = previewSnapshot) {
+function makeApi(initial = previewSnapshot, configOverrides: Partial<PluginConfig> = {}) {
   let snapshot: WorkbenchSnapshot = structuredClone(initial);
-  let config: PluginConfig = { ...previewConfig };
+  let config: PluginConfig = { ...previewConfig, ...configOverrides };
   const api: HostApi = {
     get: vi.fn(async (path: string) => {
       if (path.endsWith('/workbench')) return structuredClone(snapshot);
@@ -24,7 +25,7 @@ function makeApi(initial = previewSnapshot) {
       return { success: true, message: '操作已完成' };
     }),
     put: vi.fn(async (_path: string, next: Record<string, unknown>) => {
-      config = { ...next, onlyonce: false, stop_current: false };
+      config = { ...next, onlyonce: false, stop_current: false, confirm_unknown_mail: false };
       return { success: true, message: '配置已保存' };
     }),
   };
@@ -113,7 +114,9 @@ describe('PandaPTWheel frontend', () => {
 
   it('submits only supported config fields and preserves the selected batch count', async () => {
     const wrapper = mount(SettingsEditor, {
-      props: { initialConfig: { ...previewConfig, cookie: 'stale=value' } },
+      props: {
+        initialConfig: { ...previewConfig, cookie: 'stale=value', unsupported_mail_action: true },
+      },
     });
     await wrapper.get('#pandaptwheel-batch').setValue('100');
     await wrapper.get('form').trigger('submit');
@@ -138,8 +141,123 @@ describe('PandaPTWheel frontend', () => {
         'batch_size',
         'cookie_source',
         'cookie',
+        'clean_mail',
+        'confirm_unknown_mail',
       ].sort(),
     );
+    wrapper.unmount();
+  });
+
+  it('defaults both mail switches off and explains their scope in the existing strategy group', async () => {
+    expect(DEFAULT_CONFIG).toMatchObject({ clean_mail: false, confirm_unknown_mail: false });
+    const wrapper = mount(SettingsEditor);
+    const strategy = wrapper.get('#settings-lottery');
+    for (const name of ['clean-mail', 'confirm-unknown-mail']) {
+      const id = `pandaptwheel-${name}`;
+      const input = strategy.get<HTMLInputElement>(`#${id}`);
+      expect(input.element.checked).toBe(false);
+      expect(input.attributes('role')).toBe('switch');
+      expect(strategy.get(`label[for="${id}"]`).find('input').attributes('id')).toBe(id);
+      expect(strategy.get(`#${id}-help`).text()).toContain('默认关闭');
+    }
+    expect(strategy.get('#pandaptwheel-clean-mail-help').text()).toContain(
+      '「幸运大转盘 中奖通知」',
+    );
+    expect(strategy.text()).toContain('不删除其他信件');
+    expect(strategy.text()).toContain('当前待确认或历史未知结果未经核对时保留');
+    expect(strategy.text()).toContain('配置重载或服务关闭不清信');
+    expect(strategy.text()).toContain('已在站点核对所有未知抽奖结果');
+    expect(strategy.text()).toContain('不补记抽奖或收益统计');
+    expect(wrapper.findAll('.settings-toc > a')).toHaveLength(3);
+    await wrapper.get('form').trigger('submit');
+    expect(wrapper.emitted('save')?.[0][0]).toMatchObject({
+      clean_mail: false,
+      confirm_unknown_mail: false,
+    });
+    wrapper.unmount();
+  });
+
+  it.each([
+    [true, false],
+    [false, true],
+    [true, true],
+  ])('submits independent mail switches clean=%s confirm=%s', async (clean, confirm) => {
+    const wrapper = mount(SettingsEditor);
+    await wrapper.get('#pandaptwheel-clean-mail').setValue(clean);
+    await wrapper.get('#pandaptwheel-confirm-unknown-mail').setValue(confirm);
+    expect(wrapper.emitted('save')).toBeUndefined();
+    await wrapper.get('form').trigger('submit');
+    expect(wrapper.emitted('save')?.[0][0]).toMatchObject({
+      clean_mail: clean,
+      confirm_unknown_mail: confirm,
+    });
+    wrapper.unmount();
+  });
+
+  it('keeps persisted clean_mail while editing other fields and can persist it off', async () => {
+    window.scrollTo = vi.fn();
+    const { api } = makeApi(previewSnapshot, { clean_mail: true });
+    const wrapper = mount(AppPage, { props: { api, pluginId: previewPluginId } });
+    await flushPromises();
+    await selectTab(wrapper, '任务设置').trigger('click');
+    expect(wrapper.get<HTMLInputElement>('#pandaptwheel-clean-mail').element.checked).toBe(true);
+    await wrapper.get('#pandaptwheel-interval').setValue('9');
+    await wrapper.get('input[aria-label="手动填写 Cookie"]').setValue(true);
+    await wrapper.get('#pandaptwheel-cookie').setValue('uid=offline');
+    await wrapper.get('input[aria-label="手动填写 Cookie"]').setValue(false);
+    await wrapper.get('form').trigger('submit');
+    await flushPromises();
+    expect(api.put).toHaveBeenLastCalledWith(
+      `plugin/${previewPluginId}`,
+      expect.objectContaining({ interval: 9, cookie_source: 'site', clean_mail: true }),
+    );
+    expect(wrapper.get<HTMLInputElement>('#pandaptwheel-clean-mail').element.checked).toBe(true);
+    await wrapper.get('#pandaptwheel-clean-mail').setValue(false);
+    await wrapper.get('form').trigger('submit');
+    await flushPromises();
+    expect(api.put).toHaveBeenLastCalledWith(
+      `plugin/${previewPluginId}`,
+      expect.objectContaining({ clean_mail: false, confirm_unknown_mail: false }),
+    );
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '重新读取')!
+      .trigger('click');
+    await flushPromises();
+    expect(wrapper.get<HTMLInputElement>('#pandaptwheel-clean-mail').element.checked).toBe(false);
+    expect(api.put).toHaveBeenCalledTimes(2);
+    expect(api.post).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it('saves mail settings through the existing API and resets confirmation from backend reload', async () => {
+    window.scrollTo = vi.fn();
+    const { api } = makeApi();
+    const wrapper = mount(AppPage, { props: { api, pluginId: previewPluginId } });
+    await flushPromises();
+    await selectTab(wrapper, '任务设置').trigger('click');
+    await wrapper.get('#pandaptwheel-clean-mail').setValue(true);
+    await wrapper.get('#pandaptwheel-confirm-unknown-mail').setValue(true);
+    expect(api.put).not.toHaveBeenCalled();
+    await wrapper.get('form').trigger('submit');
+    await flushPromises();
+    expect(api.put).toHaveBeenLastCalledWith(
+      `plugin/${previewPluginId}`,
+      expect.objectContaining({ clean_mail: true, confirm_unknown_mail: true }),
+    );
+    expect(api.get).toHaveBeenCalledWith(`plugin/${previewPluginId}`);
+    expect(wrapper.get<HTMLInputElement>('#pandaptwheel-clean-mail').element.checked).toBe(true);
+    expect(
+      wrapper.get<HTMLInputElement>('#pandaptwheel-confirm-unknown-mail').element.checked,
+    ).toBe(false);
+    await wrapper.get('form').trigger('submit');
+    await flushPromises();
+    expect(api.put).toHaveBeenLastCalledWith(
+      `plugin/${previewPluginId}`,
+      expect.objectContaining({ clean_mail: true, confirm_unknown_mail: false }),
+    );
+    expect(api.put).toHaveBeenCalledTimes(2);
+    expect(api.post).not.toHaveBeenCalled();
     wrapper.unmount();
   });
 
@@ -262,9 +380,11 @@ describe('PandaPTWheel frontend', () => {
     });
     expect(wrapper.text()).toContain('PANDA 抽奖设置');
     await wrapper.get('#pandaptwheel-batch').setValue('50');
+    await wrapper.get('#pandaptwheel-clean-mail').setValue(true);
+    await wrapper.get('#pandaptwheel-confirm-unknown-mail').setValue(true);
     await wrapper.get('form').trigger('submit');
     const config = wrapper.emitted('save')?.[0][0] as PluginConfig;
-    expect(config.batch_size).toBe(50);
+    expect(config).toMatchObject({ batch_size: 50, clean_mail: true, confirm_unknown_mail: true });
     expect(api.put).not.toHaveBeenCalled();
     wrapper.unmount();
   });

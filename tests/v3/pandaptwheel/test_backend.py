@@ -84,7 +84,7 @@ def run(plugin, deferred):
 
 def test_metadata_and_local_contract(plugin):
     assert isinstance(plugin, _PluginBase)
-    assert plugin.plugin_version == "3.0.3"
+    assert plugin.plugin_version == "3.0.4"
     assert plugin.plugin_config_prefix == "pandaptwheel_"
     assert plugin.get_render_mode() == ("vue", "dist/assets")
     form, defaults = plugin.get_form()
@@ -661,7 +661,7 @@ def test_manual_cookie_source_is_saved_masked_and_used(plugin):
     assert saved["cookie_source"] == "manual"
     assert saved["cookie"] == "a=1; b=2; c=3"
     assert "host" not in saved
-    assert saved["clean_mail"] is False
+    assert saved["clean_mail"] is True
     plugin._site_service.side_effect = AssertionError("手动模式不得读取站点管理")
     assert load_site_credentials(None, "manual", saved["cookie"])["cookie"] == "a=1; b=2; c=3"
     snapshot = plugin._api_workbench()
@@ -998,3 +998,288 @@ def test_notification_balance_read_does_not_write_storage(plugin, monkeypatch):
     monkeypatch.setattr(plugin, "_store", store)
     assert plugin._read_balance(module.RequestUtils.return_value) == (2363777, 2000)
     store.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "value, expected", [(True, True), (False, False), ("false", False), ("true", True)]
+)
+def test_mail_option_normalization_and_one_shot_default(plugin, value, expected):
+    plugin.init_plugin({"clean_mail": value})
+    saved = plugin.update_config.call_args.args[0]
+    assert saved["clean_mail"] is expected
+    assert saved["confirm_unknown_mail"] is False
+
+
+def test_unknown_mail_confirmation_preserves_history_and_accounts(plugin, monkeypatch):
+    data = plugin._load_data()
+    data["unknown_history"] = [
+        {"time": "2026-12-07", "count": 1, "cost": 2000, "reason": "unknown"}
+    ]
+    plugin._store(data)
+    client = Mock()
+    plugin._cleanup_mail(client, {"clean_mail": True})
+    assert plugin._mail_status["state"] == "protected"
+    assert not client.mock_calls
+    plugin.init_plugin({"clean_mail": True, "confirm_unknown_mail": True})
+    saved = deepcopy(plugin.update_config.call_args.args[0])
+    after = plugin._load_data()
+    assert after["unknown_history"] == [
+        {**data["unknown_history"][0], "mail_reviewed": True}
+    ]
+    assert after["totals"] == data["totals"]
+    assert not plugin._api_workbench()["mail_cleanup"]["blocked_unknown"]
+    assert saved["confirm_unknown_mail"] is False
+    cleaner = Mock(deleted=2)
+    cleaner.clean.return_value = 2
+    monkeypatch.setattr(module, "MailboxCleaner", Mock(return_value=cleaner))
+    plugin._cleanup_mail(client, plugin._config)
+    cleaner.clean.assert_called_once()
+    assert plugin._mail_status == {"state": "completed", "deleted": 2}
+    again = plugin.__class__()
+    again.get_data = plugin.get_data
+    again.save_data = plugin.save_data
+    again.update_config = Mock()
+    again.init_plugin(saved)
+    assert not again._api_workbench()["mail_cleanup"]["blocked_unknown"]
+    after["pending"] = {"id": "new", "count": 1, "cost": 2000}
+    plugin._store(after)
+    plugin._archive_pending()
+    plugin.init_plugin(saved)
+    assert plugin._api_workbench()["mail_cleanup"]["blocked_unknown"]
+    assert len(plugin._load_data()["unknown_history"]) == 2
+    cleaner.clean.reset_mock()
+    plugin._cleanup_mail(client, plugin._config)
+    cleaner.clean.assert_not_called()
+    assert plugin._mail_status["state"] == "protected"
+
+
+def test_pending_is_not_resolved_by_mail_confirmation(plugin):
+    data = plugin._load_data()
+    data["pending"] = {"id": "pending", "count": 1, "cost": 2000}
+    data["unknown_history"] = [{"count": 1}]
+    plugin._store(data)
+    plugin.init_plugin({"clean_mail": True, "confirm_unknown_mail": True})
+    assert plugin._load_data() == data
+    client = Mock()
+    plugin._cleanup_mail(client, plugin._config)
+    assert plugin._mail_status["state"] == "protected"
+    assert not client.mock_calls
+    assert plugin.update_config.call_args.args[0]["confirm_unknown_mail"] is False
+
+
+def test_failed_mail_confirmation_does_not_poison_accounting(plugin):
+    data = plugin._load_data()
+    data["unknown_history"] = [{"count": 1}]
+    plugin._store(data)
+    plugin.save_data = lambda *_args: None
+    plugin.init_plugin({"confirm_unknown_mail": True})
+    assert plugin._api_workbench()["mail_cleanup"]["blocked_unknown"]
+    assert plugin._load_data() == data
+    assert not plugin._storage_failed
+
+
+def test_mail_failure_is_isolated_from_ledger_notification_and_close(
+    plugin, deferred, monkeypatch
+):
+    plugin.init_plugin(
+        {"clean_mail": True, "notify": True, "grand_stop": False, "max_count": 1}
+    )
+    cleaner = Mock(deleted=0)
+    cleaner.clean.side_effect = RuntimeError("synthetic mail failure")
+    monkeypatch.setattr(module, "MailboxCleaner", Mock(return_value=cleaner))
+    snapshot = run(plugin, deferred)
+    assert snapshot["total"]["count"] == 1
+    assert snapshot["outcome_unknown"] is None
+    assert snapshot["mail_cleanup"] == {
+        "state": "failed",
+        "deleted": 0,
+        "blocked_unknown": False,
+    }
+    assert snapshot["state"] == "idle"
+    assert snapshot["error"] is None
+    plugin.post_message.assert_called_once()
+    module.RequestUtils.return_value.close.assert_called_once()
+
+
+def test_mail_runs_with_lock_before_close_and_end_notification(
+    plugin, deferred, monkeypatch
+):
+    plugin.init_plugin(
+        {"clean_mail": True, "notify": True, "grand_stop": False, "max_count": 1}
+    )
+    client = module.RequestUtils.return_value
+    cleaner = Mock(deleted=2)
+
+    def clean():
+        assert plugin._active_token is not None and plugin._running
+        assert not plugin._api_workbench_start()["success"]
+        client.close.assert_not_called()
+        plugin.post_message.assert_not_called()
+        return 2
+
+    cleaner.clean.side_effect = clean
+    monkeypatch.setattr(module, "MailboxCleaner", Mock(return_value=cleaner))
+    snapshot = run(plugin, deferred)
+    assert snapshot["mail_cleanup"]["state"] == "completed"
+    assert snapshot["mail_cleanup"]["deleted"] == 2
+    plugin.post_message.assert_called_once()
+    client.close.assert_called_once()
+
+
+@pytest.mark.parametrize("cause", ["reload", "service", "manual", "stop_current"])
+def test_mail_lifecycle_distinguishes_manual_stop_and_reload(
+    plugin, deferred, monkeypatch, cause
+):
+    plugin.init_plugin(
+        {"clean_mail": True, "notify": True, "grand_stop": False, "max_count": 1}
+    )
+    client = module.RequestUtils.return_value
+    paid_response = client.post_res.return_value
+
+    def paid(*_args, **_kwargs):
+        if cause == "service":
+            plugin.stop_service()
+        elif cause == "reload":
+            plugin.init_plugin(deepcopy(plugin._config))
+        elif cause == "stop_current":
+            plugin.init_plugin({**plugin._config, "stop_current": True})
+        else:
+            plugin._api_workbench_stop()
+        return paid_response
+
+    client.post_res.side_effect = paid
+    cleaner = Mock(deleted=1)
+    cleaner.clean.return_value = 1
+    factory = Mock(return_value=cleaner)
+    monkeypatch.setattr(module, "MailboxCleaner", factory)
+    snapshot = run(plugin, deferred)
+    assert snapshot["total"]["count"] == 1
+    if cause in ("manual", "stop_current"):
+        cleaner.clean.assert_called_once()
+        plugin.post_message.assert_called_once()
+    else:
+        factory.assert_not_called()
+        plugin.post_message.assert_not_called()
+        assert snapshot["mail_cleanup"]["state"] == "skipped"
+    client.close.assert_called_once()
+
+
+def test_cleanup_rechecks_protection_before_each_network_request(plugin):
+    plugin.init_plugin({"clean_mail": True})
+    client = Mock()
+
+    def new_unknown(*_args, **_kwargs):
+        data = plugin._load_data()
+        data["pending"] = {"id": "new"}
+        plugin._store(data)
+        return SimpleNamespace(
+            status_code=200,
+            url=plugin.HOST + "/messages.php?action=viewmailbox&box=1",
+            text='<form action="messages.php" method="post"><input type="hidden" name="action" '
+            'value="moveordel"><input type="submit" name="delete" value="删除"></form>'
+            '<a href="?action=viewmailbox&amp;box=1&amp;page=1">下一页</a>',
+        )
+
+    client.get_res.side_effect = new_unknown
+    plugin._cleanup_mail(client, plugin._config)
+    client.get_res.assert_called_once()
+    client.post_res.assert_not_called()
+    assert plugin._mail_status["state"] == "failed"
+
+
+def test_reload_cannot_be_downgraded_by_a_later_manual_stop(
+    plugin, deferred, monkeypatch
+):
+    plugin.init_plugin(
+        {"clean_mail": True, "notify": True, "grand_stop": False, "max_count": 1}
+    )
+    client = module.RequestUtils.return_value
+    paid_response = client.post_res.return_value
+
+    def paid(*_args, **_kwargs):
+        plugin.init_plugin(deepcopy(plugin._config))
+        plugin.init_plugin({**plugin._config, "stop_current": True})
+        plugin._api_workbench_stop()
+        return paid_response
+
+    client.post_res.side_effect = paid
+    factory = Mock()
+    monkeypatch.setattr(module, "MailboxCleaner", factory)
+    snapshot = run(plugin, deferred)
+    assert snapshot["total"]["count"] == 1
+    assert snapshot["mail_cleanup"]["state"] == "skipped"
+    factory.assert_not_called()
+    plugin.post_message.assert_not_called()
+
+
+@pytest.mark.parametrize("cause", ["reload", "service"])
+def test_cleanup_stops_between_inbox_requests(plugin, deferred, cause):
+    plugin.init_plugin(
+        {"clean_mail": True, "notify": True, "grand_stop": False, "max_count": 1}
+    )
+    client = module.RequestUtils.return_value
+    balance_response = client.get_res.return_value
+    mail_reads = []
+
+    def read(url, **_kwargs):
+        if "/messages.php" not in url:
+            return balance_response
+        mail_reads.append(url)
+        if cause == "reload":
+            plugin.init_plugin(deepcopy(plugin._config))
+        else:
+            plugin.stop_service()
+        return SimpleNamespace(
+            status_code=200,
+            url=url,
+            text='<form action="messages.php" method="post"><input type="hidden" name="action" '
+            'value="moveordel"><input type="submit" name="delete" value="删除"></form>'
+            '<a href="?action=viewmailbox&amp;box=1&amp;page=1">下一页</a>',
+        )
+
+    client.get_res.side_effect = read
+    snapshot = run(plugin, deferred)
+    assert len(mail_reads) == 1
+    assert client.post_res.call_count == 1  # Paid request only; no deletion POST.
+    assert snapshot["total"]["count"] == 1
+    assert snapshot["mail_cleanup"]["deleted"] == 0
+    plugin.post_message.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"clean_mail": False},
+        {"cookie_source": "manual", "cookie": "new-session=value"},
+        {"cookie": "rotated=value"},
+    ],
+)
+def test_configuration_change_with_stop_current_skips_old_session_cleanup(
+    plugin, deferred, monkeypatch, change
+):
+    plugin.init_plugin(
+        {
+            "clean_mail": True,
+            "notify": True,
+            "grand_stop": False,
+            "max_count": 1,
+            "cookie_source": "manual",
+            "cookie": "old-session=value",
+        }
+    )
+    client = module.RequestUtils.return_value
+    paid_response = client.post_res.return_value
+
+    def paid(*_args, **_kwargs):
+        plugin.init_plugin({**plugin._config, **change, "stop_current": True})
+        return paid_response
+
+    client.post_res.side_effect = paid
+    factory = Mock()
+    monkeypatch.setattr(module, "MailboxCleaner", factory)
+    snapshot = run(plugin, deferred)
+    assert snapshot["total"]["count"] == 1
+    assert snapshot["mail_cleanup"]["state"] == "skipped"
+    factory.assert_not_called()
+    plugin.post_message.assert_not_called()
+    client.close.assert_called_once()

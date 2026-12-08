@@ -19,6 +19,7 @@ DEFAULTS = {
     "cookie_source": "site",
     "cookie": "",
     "clean_mail": False,
+    "confirm_unknown_mail": False,
 }
 
 
@@ -40,9 +41,25 @@ def build_form():
         "batch_size": "每次提交抽数",
         "cookie_source": "Cookie 来源",
         "cookie": "手动填写 Cookie",
+        "clean_mail": "清理中奖站内信",
+        "confirm_unknown_mail": "已在站点核对所有未知抽奖结果",
+    }
+    hints = {
+        "clean_mail": (
+            "默认关闭。开启后仅在轮次收尾清理主题精确为「幸运大转盘 中奖通知」的站内信，"
+            "不删除其他信件；当前待确认或历史未知结果未经核对时保留。"
+            "清理失败不影响抽奖与统计，配置重载或服务关闭不清信。"
+        ),
+        "confirm_unknown_mail": (
+            "默认关闭。仅在你已人工核对站点上的所有未知抽奖结果后勾选并保存；"
+            "一次性确认由后端消费后复位，不补记抽奖或收益统计。"
+        ),
     }
     for key, label in labels.items():
         props: dict[str, Any] = {"model": key, "label": label}
+        if key in hints:
+            props["hint"] = hints[key]
+            props["persistent-hint"] = True
         component = "VTextField"
         if isinstance(DEFAULTS[key], bool):
             component = "VSwitch"
@@ -76,7 +93,9 @@ def build_form():
                         "仅实际返回明确转换金额才计入收益。改名卡不累计，彩虹时间累计。"
                         "记录接口不可用时保留本地账本与上次站点记录并显示错误。"
                         "持续抽奖忽略次数上限和命中大奖后停止，仍受余额、保留蝌蚪与手动停止限制。"
-                        "批量内命中大奖无法撤销余下抽数。站内信清理尚未验证，保持关闭。"
+                        "批量内命中大奖无法撤销余下抽数。中奖站内信清理默认关闭，"
+                        "仅在轮次收尾清理精确主题「幸运大转盘 中奖通知」，不删除其他信件；"
+                        "未知结果未经人工核对时保留，确认不补记统计。"
                     ),
                 },
                 {"component": "VRow", "content": rows},

@@ -27,6 +27,7 @@ from .helpers import (
     parse_record_prizes,
     plain_text,
 )
+from .mail import MailboxCleaner, safe_exception_info
 
 
 class _BalanceUnavailable(AccountingError):
@@ -75,7 +76,7 @@ class PandaPTWheel(_PluginBase):
     plugin_name = "PANDA幸运大转盘·焕新版"
     plugin_desc = "PANDA 幸运大转盘工作台：单抽与 10/20/50/100 连抽、定时、通知、独立盈亏账本与只读站点记录"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/pandaptwheel.png"
-    plugin_version = "3.0.3"
+    plugin_version = "3.0.4"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "pandaptwheel_"
@@ -99,7 +100,9 @@ class PandaPTWheel(_PluginBase):
         self._lock = threading.RLock()
         self._data_lock = threading.RLock()
         self._refresh_lock = threading.Lock()
-        self._config = dict(DEFAULTS)
+        self._config = {**DEFAULTS, "confirm_unknown_mail": False}
+        self._stop_cause = None
+        self._mail_status = {"state": "idle", "deleted": 0}
         self._generation = 0
         self._active_token = None
         self._queued_generation = None
@@ -267,15 +270,30 @@ class PandaPTWheel(_PluginBase):
             normalized["cookie"] = (
                 normalize_cookie(normalized["cookie"]) if normalized["cookie_source"] == "manual" else ""
             )
-            normalized["clean_mail"] = False  # No verified deletion form exists.
+            normalized["clean_mail"] = str(config.get("clean_mail", False)).strip().lower() in (
+                "true", "1"
+            )
+            normalized["confirm_unknown_mail"] = False
             normalized["onlyonce"] = normalized["stop_current"] = False
             self._generation += 1
             self._queued_generation = None
             active = self._active_token is not None
             if active:
+                changed = any(
+                    normalized.get(key) != self._config.get(key)
+                    for key in set(normalized) | set(self._config)
+                    if key not in ("onlyonce", "stop_current", "confirm_unknown_mail")
+                )
+                self._stop_cause = (
+                    "config"
+                    if self._stop_cause == "config" or not config.get("stop_current") or changed
+                    else "manual"
+                )
                 self._stop.set()
             self._config = normalized
             self.update_config(deepcopy(normalized))
+            if str(config.get("confirm_unknown_mail", False)).strip().lower() in ("true", "1"):
+                self._confirm_unknown_mail()
             if config.get("onlyonce") and not config.get("stop_current"):
                 if active:
                     self._queued_generation = self._generation
@@ -342,6 +360,7 @@ class PandaPTWheel(_PluginBase):
             self._active_token = token
             self._queued_generation = None
             self._stop.clear()
+            self._stop_cause = None
             self._running = False
             self._error = None
             settings = deepcopy(self._config)
@@ -372,6 +391,88 @@ class PandaPTWheel(_PluginBase):
 
     def _cancelled(self, token):
         return self._service_stopping or self._stop.is_set() or token != self._generation
+
+    def _skip_optional_network(self):
+        # Manual stop settles the round; reload/service stop start no new I/O.
+        return self._service_stopping or self._stop_cause == "config"
+
+    @staticmethod
+    def _mail_protected(data):
+        history = data.get("unknown_history", [])
+        return (
+            bool(data.get("pending"))
+            or not isinstance(history, list)
+            or any(
+                not isinstance(entry, dict) or entry.get("mail_reviewed") is not True
+                for entry in history
+            )
+        )
+
+    def _confirm_unknown_mail(self):
+        """Acknowledge archived evidence without resolving pending or changing accounts."""
+        try:
+            with self._data_lock:
+                data = self._load_data()
+                if self._active_token is not None or data.get("pending"):
+                    logger.warning(
+                        "%s 清信确认未应用：请先停止运行并核对 pending",
+                        self.plugin_name,
+                    )
+                    return
+                history = data.get("unknown_history", [])
+                if not isinstance(history, list) or any(
+                    not isinstance(item, dict) for item in history
+                ):
+                    raise TypeError("未知历史格式无效")
+                if any(item.get("mail_reviewed") is not True for item in history):
+                    for entry in history:
+                        entry["mail_reviewed"] = True
+                    self._store_statistics(
+                        data
+                    )  # Auxiliary failure must not poison the paid gate.
+        except Exception as error:
+            logger.warning(
+                "%s 清信确认保存失败，继续保护邮件",
+                self.plugin_name,
+                exc_info=safe_exception_info(error),
+            )
+
+    def _cleanup_mail(self, client, settings):
+        cleaner = None
+        try:
+            self._mail_status = {"state": "skipped", "deleted": 0}
+            if (
+                not settings.get("clean_mail")
+                or client is None
+                or self._skip_optional_network()
+            ):
+                return
+
+            def protected():
+                if self._skip_optional_network():
+                    return True
+                with self._data_lock:
+                    return self._mail_protected(self._load_data())
+
+            if protected():
+                self._mail_status["state"] = "protected"
+                logger.info("%s 保留中奖邮件：存在未核对结果", self.plugin_name)
+                return
+            self._mail_status["state"] = "running"
+            cleaner = MailboxCleaner(client, self.HOST, protected)
+            deleted = cleaner.clean()
+            self._mail_status = {"state": "completed", "deleted": deleted}
+            logger.info("%s 清信完成：已只读核验删除 %s 封", self.plugin_name, deleted)
+        except Exception as error:
+            self._mail_status = {
+                "state": "failed",
+                "deleted": cleaner.deleted if cleaner else 0,
+            }
+            logger.warning(
+                "%s 清信失败；抽奖账本、结果和结束通知不受影响",
+                self.plugin_name,
+                exc_info=safe_exception_info(error),
+            )
 
     def _worker_entry(self, token, settings):
         try:
@@ -701,7 +802,7 @@ class PandaPTWheel(_PluginBase):
         ]
 
     def _notify(self, settings, title, body):
-        if settings["notify"]:
+        if settings["notify"] and not self._skip_optional_network():
             try:
                 lines = [f"🕒 {_now()}", "", body]
                 try:
@@ -977,6 +1078,7 @@ class PandaPTWheel(_PluginBase):
         finally:
             try:
                 record = self._finish_round(round_id, reason)
+                self._cleanup_mail(client, settings)
                 if record:
                     logger.info(
                         "PANDA 本轮结束：原因=%s，确认抽数=%s，消耗=%s，收益=%s，盈亏=%s",
@@ -1187,6 +1289,7 @@ class PandaPTWheel(_PluginBase):
             "unknown_history": deepcopy(data.get("unknown_history", []))[-20:],
             "statistics_dirty": bool(data.get("statistics_dirty")),
             "statistics_pending": len(data.get("confirmed", [])),
+            "mail_cleanup": {**self._mail_status, "blocked_unknown": self._mail_protected(data)},
         }
 
     def _api_workbench_start(self):
@@ -1196,6 +1299,8 @@ class PandaPTWheel(_PluginBase):
     def _api_workbench_stop(self):
         self._stop.set()
         with self._lock:
+            if self._stop_cause != "config":
+                self._stop_cause = "manual"
             self._generation += 1
             self._queued_generation = None
             return {"success": True, "message": "已请求停止；已确认抽奖会保留入账"}

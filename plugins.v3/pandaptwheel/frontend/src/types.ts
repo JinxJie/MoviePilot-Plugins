@@ -113,6 +113,8 @@ export type PluginConfig = Record<string, unknown> & {
   batch_size?: number | string;
   cookie_source?: 'site' | 'manual' | string;
   cookie?: string;
+  clean_mail?: boolean;
+  confirm_unknown_mail?: boolean;
 };
 
 export interface HostApi {

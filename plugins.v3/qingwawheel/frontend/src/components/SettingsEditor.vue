@@ -162,6 +162,8 @@ function save(event: Event) {
     batch_size: integer('batch_size') ?? 1,
     cookie_source: manualCookie.value ? 'manual' : 'site',
     cookie: manualCookie.value ? normalizeCookie(draft.value.cookie) : '',
+    clean_mail: Boolean(draft.value.clean_mail),
+    confirm_unknown_mail: Boolean(draft.value.confirm_unknown_mail),
   });
 }
 
@@ -348,7 +350,7 @@ function scrollToGroup(id: string): void {
                 <p>批量、次数上限与蝌蚪保护</p>
               </div>
             </div>
-            <span class="config-section-count">8 项设置</span>
+            <span class="config-section-count">10 项设置</span>
           </div>
           <div class="config-grid">
             <div class="form-field config-field">
@@ -435,6 +437,44 @@ function scrollToGroup(id: string): void {
                 type="text"
               /><small>多个关键词用逗号分隔。</small>
             </div>
+            <label class="setting-row config-switch config-wide" for="qingwawheel-clean-mail">
+              <span
+                ><strong>清理中奖站内信</strong
+                ><small id="qingwawheel-clean-mail-help"
+                  >默认关闭。开启后仅在轮次收尾清理主题精确为「幸运大转盘 中奖通知」的站内信，
+                  不删除其他信件；当前待确认或历史未知结果未经核对时保留。
+                  清理失败不影响抽奖与统计，配置重载或服务关闭不清信。</small
+                ></span
+              >
+              <input
+                id="qingwawheel-clean-mail"
+                v-model="draft.clean_mail"
+                type="checkbox"
+                role="switch"
+                aria-label="清理中奖站内信"
+                aria-describedby="qingwawheel-clean-mail-help"
+              /><span class="switch" />
+            </label>
+            <label
+              class="setting-row config-switch config-wide"
+              for="qingwawheel-confirm-unknown-mail"
+            >
+              <span
+                ><strong>已在站点核对所有未知抽奖结果</strong
+                ><small id="qingwawheel-confirm-unknown-mail-help"
+                  >默认关闭。仅在你已人工核对站点上的所有未知抽奖结果后勾选并保存；
+                  一次性确认由后端消费后复位，不补记抽奖或收益统计。</small
+                ></span
+              >
+              <input
+                id="qingwawheel-confirm-unknown-mail"
+                v-model="draft.confirm_unknown_mail"
+                type="checkbox"
+                role="switch"
+                aria-label="已在站点核对所有未知抽奖结果"
+                aria-describedby="qingwawheel-confirm-unknown-mail-help"
+              /><span class="switch" />
+            </label>
           </div>
           <div class="config-alert warning">
             <Icon name="info" />

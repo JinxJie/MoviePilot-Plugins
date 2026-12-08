@@ -18,6 +18,8 @@ export const DEFAULT_CONFIG: PluginConfig = {
   batch_size: 1,
   cookie_source: 'site',
   cookie: '',
+  clean_mail: false,
+  confirm_unknown_mail: false,
 };
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
