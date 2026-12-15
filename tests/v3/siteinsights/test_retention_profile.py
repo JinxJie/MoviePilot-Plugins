@@ -658,3 +658,16 @@ def test_evaluate_profile_precedence_and_future_fallback():
         {"profile": "2026-12-12", "signin": "2026-12-14"},
     )
     assert ignored.source == "站点个人中心" and ignored.last == "2026-12-12"
+
+
+def test_http_site_upgrades_to_https_for_read_only_profile(monkeypatch):
+    FakeHTTP.calls = []
+    FakeHTTP.responses = [
+        FakeResponse(200, page("<tr><td>最近登录</td><td>2026-12-13 21:00</td></tr>"))
+    ]
+    monkeypatch.setattr(profile, "RequestUtils", FakeHTTP)
+    http_site = site()
+    http_site.url = "http://one.invalid/"
+    result = profile.read_last_login(http_site, "42", "alice", TODAY)
+    assert result.day == date(2026, 12, 13) and result.message == profile.MESSAGE_OK
+    assert FakeHTTP.calls == [("https://one.invalid/userdetails.php?id=42", False)]

@@ -6,6 +6,7 @@ from hashlib import sha256
 from threading import Lock
 from time import monotonic
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 from app.sdk.config import settings
 from app.sdk.network import RequestUtils, SiteUtils
@@ -109,21 +110,154 @@ def parse_homepage(text: str) -> bool | None:
     return signals.pop() if len(signals) == 1 else None
 
 
-def read_homepage(site: Any, url: str) -> bool | None:
+_SECONDARY_HREF = re.compile(
+    r"(?:^|/)(?:attendance\.php|bakatest\.php)(?:[?#]|$)", re.IGNORECASE
+)
+
+
+def _secondary_links(html: str, base: str) -> list[str]:
+    """只跟随同站签到/签到记录页，避免把导航链接或外站地址当签到凭据。"""
+    root = etree.HTML(html)
+    if root is None:
+        return []
+    host = urlsplit(base).netloc.lower()
+    links: list[str] = []
+    for href in root.xpath("//a/@href"):
+        if not isinstance(href, str) or not _SECONDARY_HREF.search(href.strip()):
+            continue
+        target = urljoin(base, href.strip())
+        parts = urlsplit(target)
+        if parts.scheme != "https" or parts.netloc.lower() != host:
+            continue
+        if target not in links:
+            links.append(target)
+    return links[:3]
+
+
+def parse_attendance_page(text: str, today: str = "", url: str = "") -> bool | None:
+    """解析只读签到页/签到记录页；只在页面给出明确状态时返回布尔值。"""
+    if not text or not SiteUtils.is_logged_in(text):
+        return None
+    root = etree.HTML(text)
+    if root is None:
+        return None
+    for hidden in root.xpath(
+        "//script | //style | //template | //*[@hidden or @aria-hidden='true']"
+    ):
+        parent = hidden.getparent()
+        if parent is not None:
+            parent.remove(hidden)
+    for hidden in root.xpath("//*[@style]"):
+        if re.search(
+            r"(?:display://s*none|visibility://s*hidden)",
+            hidden.get("style", ""),
+            re.IGNORECASE,
+        ):
+            parent = hidden.getparent()
+            if parent is not None:
+                parent.remove(hidden)
+    translations = str.maketrans("簽還經點擊補領", "签还经点击补领")
+    whole = re.sub(r"\s+", "", "".join(root.itertext())).translate(translations)
+    if re.search(
+        r"(?:今天|今日)?已(?:经)?(?:签到|打卡)|签到成功|打卡成功|签到已得\d+|签到得\d+|"
+        r"今天已经签过到了|今天已签过到",
+        whole,
+    ):
+        return True
+    if today:
+        dates = set()
+        for match in re.finditer(
+            r"(?:签到日|签到时间|签到日期|簽到日|簽到時間)[:：]?\s*"
+            r"(20\d{2})[-/.年]?(\d{1,2})[-/.月]?(\d{1,2})",
+            whole,
+        ):
+            dates.add(
+                f"{match.group(1)}-{int(match.group(2)):02d}-{int(match.group(3)):02d}"
+            )
+        if dates:
+            return today in dates
+    for node in root.xpath(
+        "//input[@type='submit' or @type='button'] | //button | "
+        "//*[@id='sign_in' or @id='signed' or @id='showup']"
+    ):
+        label = (
+            node.get("value")
+            or "".join(node.itertext())
+            or node.get("title")
+            or node.get("aria-label")
+            or ""
+        )
+        label = re.sub(r"\s+", "", label).translate(translations).strip("[]【】()（）")
+        if label in {"签到", "立即签到", "每日签到", "打卡", "立即打卡"}:
+            return False
+    if re.search(
+        r"(?:您|你)?(?:今天|今日)(?:尚未|还未|未)(?:签到|打卡)|"
+        r"(?:尚未|还未)(?:签到|打卡)|今天还没有签到",
+        whole,
+    ):
+        return False
+    if "bakatest.php" in url.lower():
+        # 答题签到页未出现已签到提示时视为今天尚未签到。
+        return False
+    return None
+
+
+def _get_page(client: Any, url: str) -> tuple[str, str]:
+    """GET 页面：网络失败重试一次，只跟随同站 HTTPS 重定向。"""
+    current = url
+    for _ in range(3):
+        response = client.get_res(url=current, allow_redirects=False)
+        if response is None:
+            response = client.get_res(url=current, allow_redirects=False)
+            if response is None:
+                return "", ""
+        status = getattr(response, "status_code", None)
+        if status in (301, 302, 303, 307, 308):
+            headers = getattr(response, "headers", None)
+            location = headers.get("Location") if hasattr(headers, "get") else None
+            if not isinstance(location, str) or not location.strip():
+                return "", ""
+            target = urljoin(current, location.strip())
+            current_parts, target_parts = urlsplit(current), urlsplit(target)
+            if (
+                target_parts.scheme != "https"
+                or target_parts.netloc.lower() != current_parts.netloc.lower()
+            ):
+                return "", ""
+            current = target
+            continue
+        if status != 200:
+            return "", ""
+        html = RequestUtils.get_decoded_html_content(response)
+        return (html if isinstance(html, str) else ""), current
+    return "", ""
+
+
+def read_homepage(site: Any, url: str, today: str = "") -> bool | None:
     with closing(
         RequestUtils(
             cookies=site.cookie,
             ua=site.ua or settings.SITE_USER_AGENT,
             proxies=settings.PROXY if site.proxy else None,
-            timeout=6,
+            timeout=10,
             verify=True,
             accept_type="text/html",
         )
     ) as client:
-        response = client.get_res(url=url, allow_redirects=False)
-        if response is None or response.status_code != 200:
+        html, final = _get_page(client, url)
+        if not html:
             return None
-        return parse_homepage(RequestUtils.get_decoded_html_content(response))
+        result = parse_homepage(html)
+        if result is not None or not today:
+            return result
+        for target in _secondary_links(html, final or url):
+            page, _ = _get_page(client, target)
+            if not page:
+                continue
+            parsed = parse_attendance_page(page, today, target)
+            if parsed is not None:
+                return parsed
+        return None
 
 
 class AttendanceChecks:
@@ -135,6 +269,9 @@ class AttendanceChecks:
 
     def check(self, site: Any, result: Attendance, refresh: bool) -> None:
         url = homepage(site.url)
+        if url.startswith("http://"):
+            # 站点配置仍为 HTTP 时只读核验尝试同主机 HTTPS，Cookie 不经过明文连接。
+            url = "https://" + url[len("http://") :]
         if not url.startswith("https://") or not (site.cookie or "").strip():
             return
         key = (result.today, url, sha256(site.cookie.encode()).digest())
@@ -147,7 +284,7 @@ class AttendanceChecks:
                     result.signed_today = cached[2]
                     return
             try:
-                result.signed_today = read_homepage(site, url)
+                result.signed_today = read_homepage(site, url, result.today)
             except (OSError, ValueError, TypeError, RuntimeError, etree.LxmlError):
                 result.signed_today = None
             self._cache[result.site_id] = (key, monotonic(), result.signed_today)

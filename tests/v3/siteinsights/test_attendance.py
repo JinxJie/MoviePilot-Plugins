@@ -117,3 +117,131 @@ def test_explicit_snapshot_beats_history(monkeypatch):
         ),
     )
     assert [s.signed_today for s in instance.snapshot(None).sites] == [False, True]
+
+
+class FakeAttendanceHTTP:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    def __call__(self, **kwargs):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def close(self):
+        pass
+
+    def get_res(self, url, allow_redirects=True):
+        self.calls.append((url, allow_redirects))
+        return self.responses.pop(0) if self.responses else None
+
+    @staticmethod
+    def get_decoded_html_content(response):
+        return response.text
+
+
+class FakeAttendanceResponse:
+    def __init__(self, status=200, text="", headers=None):
+        self.status_code = status
+        self.text = text
+        self.headers = headers or {}
+
+
+def test_homepage_follows_same_host_redirect_and_retries_network_failure(monkeypatch):
+    http = FakeAttendanceHTTP(
+        [
+            None,
+            FakeAttendanceResponse(302, headers={"Location": "/index.php"}),
+            FakeAttendanceResponse(200, LOGIN + "<span>签到已得 20 魔力值</span>"),
+        ]
+    )
+    monkeypatch.setattr(checks, "RequestUtils", http)
+    site = SimpleNamespace(cookie="c=1", ua="ua", proxy=False)
+    assert checks.read_homepage(site, "https://one.invalid/", "2026-12-15") is True
+    assert http.calls == [
+        ("https://one.invalid/", False),
+        ("https://one.invalid/", False),
+        ("https://one.invalid/index.php", False),
+    ]
+
+    cross = FakeAttendanceHTTP(
+        [FakeAttendanceResponse(302, headers={"Location": "https://other.invalid/"})]
+    )
+    monkeypatch.setattr(checks, "RequestUtils", cross)
+    assert checks.read_homepage(site, "https://one.invalid/", "2026-12-15") is None
+    assert cross.calls == [("https://one.invalid/", False)]
+
+
+@pytest.mark.parametrize(
+    ("home", "page", "url", "expected"),
+    [
+        (
+            '<a href="attendance.php">[今日签到，得到魔力加成]</a>',
+            '<form action="attendance.php" method="post"><input type="submit" value="立即签到"></form>',
+            "https://one.invalid/attendance.php",
+            False,
+        ),
+        (
+            '<a href="attendance.php?type=list">签到详情</a>',
+            (
+                "<p>签到日：20261215</p><p>时间：2026-12-15 09:30:04</p>"
+                "<p>只能补签7天内的未签到。</p>"
+            ),
+            "https://one.invalid/attendance.php?type=list",
+            True,
+        ),
+        (
+            '<a href="attendance.php?type=list">签到详情</a>',
+            "<p>签到日：20261214</p>",
+            "https://one.invalid/attendance.php?type=list",
+            False,
+        ),
+        (
+            '<a href="bakatest.php">每日签到</a>',
+            "<p>今天已经签过到了(已连续47天签到)</p>",
+            "https://one.invalid/bakatest.php",
+            True,
+        ),
+    ],
+)
+def test_secondary_attendance_page_resolves_homepage_ambiguity(
+    monkeypatch, home, page, url, expected
+):
+    http = FakeAttendanceHTTP(
+        [
+            FakeAttendanceResponse(200, LOGIN + home),
+            FakeAttendanceResponse(200, LOGIN + page),
+        ]
+    )
+    monkeypatch.setattr(checks, "RequestUtils", http)
+    site = SimpleNamespace(cookie="c=1", ua="ua", proxy=False)
+    assert checks.read_homepage(site, "https://one.invalid/", "2026-12-15") is expected
+    assert http.calls[1] == (url, False)
+
+
+def test_http_site_attendance_upgrades_to_https(monkeypatch):
+    instance = plugin.SiteInsights()
+    instance.init_plugin({})
+    site = SimpleNamespace(
+        is_active=True,
+        domain="one.invalid",
+        url="http://one.invalid/",
+        cookie="test=one",
+        ua="test",
+        proxy=False,
+    )
+    oper = Mock()
+    oper.get.return_value = site
+    monkeypatch.setattr(plugin, "SiteOper", lambda: oper)
+    http = Mock()
+    monkeypatch.setattr(checks, "RequestUtils", http)
+    get = http.return_value.get_res
+    get.return_value.status_code = 200
+    http.get_decoded_html_content.return_value = LOGIN + "<span>今日已签到</span>"
+    assert instance.attendance(None, 1).signed_today is True
+    get.assert_called_once_with(url="https://one.invalid/", allow_redirects=False)

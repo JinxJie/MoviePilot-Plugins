@@ -197,6 +197,56 @@ describe('站点总览', () => {
       w.unmount();
     }
   });
+  it('个人中心本次读取失败但快照已有最近动向时保留日期', async () => {
+    const rows = [
+      {
+        ...sites[0],
+        id: '1',
+        name: '站点1',
+        icon: '',
+        joined: '',
+        updated: '',
+        history: [],
+        retention: {
+          state: 'ok' as const,
+          days: 30,
+          remaining: 30,
+          last: '2026-12-14',
+          last_at: '2026-12-14 09:00:00',
+          due: '2027-01-13',
+          source: '站点个人中心',
+          reason: '',
+          revision: 'r1',
+          label: '剩余 30 天',
+        },
+      },
+    ];
+    const get = vi.fn(async (path: string) => {
+      const site_id = new URLSearchParams(path.split('?')[1]).get('site_id') ?? '';
+      if (path.includes('/attendance?')) return { site_id, today, signed_today: true };
+      return {
+        site_id,
+        today,
+        ok: false,
+        updated: false,
+        last_login: '',
+        last_at: '',
+        parked: null,
+        checked_at: `${today} 12:00:00`,
+        message: '暂时无法读取站点个人中心，请稍后重试或手动补录。',
+      };
+    });
+    const w = mount(SiteStatus, {
+      props: { sites: rows, today, api: { get, put: vi.fn() }, pluginId: 'Demo' },
+    });
+    try {
+      await flushPromises();
+      expect(w.find('.status-badge').text()).toBe('今天 09:00');
+      expect(w.find('.status-badge').classes()).not.toContain('si-warn');
+    } finally {
+      w.unmount();
+    }
+  });
   it('核验全部站点时强制刷新所有分页的签到与个人中心', async () => {
     const rows = Array.from({ length: 12 }, (_, i) => ({
       ...sites[0],

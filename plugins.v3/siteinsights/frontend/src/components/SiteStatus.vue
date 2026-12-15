@@ -207,14 +207,14 @@ const rows = computed(() =>
     const pending = checking.value && direct.value[site.id] === undefined;
     const profile = profiles.value[site.id];
     const pendingProfile = checkingProfile.value && profile === undefined;
-    const activity = profile
-      ? profile.last_at || profile.last_login
-      : (site.retention?.last_at ?? site.retention?.last ?? '');
+    const fallback = site.retention?.last_at || site.retention?.last || '';
+    const profileActivity = profile?.ok ? profile.last_at || profile.last_login : '';
+    const activity = profileActivity || fallback;
     const activityTitle = profile
-      ? activity || profile.message
-      : site.retention?.last_at || site.retention?.last || '';
+      ? profileActivity || (profile.ok ? '' : profile.message) || fallback
+      : fallback;
     const label = activityLabel(activity, props.today);
-    const failed = !!profile && !profile.ok;
+    const failed = !!profile && !profile.ok && !fallback;
     const activityText =
       label ||
       (pendingProfile

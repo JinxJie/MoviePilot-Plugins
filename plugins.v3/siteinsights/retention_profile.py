@@ -629,6 +629,10 @@ def read_last_login(
 ) -> ProfileResult:
     """只读 GET 个人中心，失败不更新任何保号记录。"""
     base = homepage(getattr(site, "url", ""))
+    insecure = base.startswith("http://")
+    if insecure:
+        # 站点配置仍为 HTTP 时，只读核验尝试同主机 HTTPS，Cookie 不经过明文连接。
+        base = "https://" + base[len("http://") :]
     if not base.startswith("https://"):
         return ProfileResult(message=MESSAGE_NOT_SECURE)
     cookie = str(getattr(site, "cookie", "") or "").strip()
@@ -640,7 +644,7 @@ def read_last_login(
     if not candidates or (not userid and not username):
         return ProfileResult(message=MESSAGE_NO_ACCOUNT)
     now = today or plugin_now().date()
-    last_message = MESSAGE_UNAVAILABLE
+    last_message = MESSAGE_NOT_SECURE if insecure else MESSAGE_UNAVAILABLE
     states: set[bool] = set()
     day = None
     at = ""
@@ -663,8 +667,11 @@ def read_last_login(
                 if status in (301, 302, 303, 307, 308):
                     if _redirects_to_login(response):
                         last_message = MESSAGE_LOGGED_OUT
+                    else:
+                        last_message = MESSAGE_UNAVAILABLE
                     continue
                 if status != 200:
+                    last_message = MESSAGE_UNAVAILABLE
                     continue
                 html = RequestUtils.get_decoded_html_content(response)
                 if not isinstance(html, str) or not html.strip():
@@ -686,6 +693,8 @@ def read_last_login(
                 last_message = MESSAGE_OK
                 break
     except (OSError, ValueError, TypeError, RuntimeError, etree.LxmlError):
-        return ProfileResult(message=MESSAGE_UNAVAILABLE)
+        return ProfileResult(
+            message=MESSAGE_NOT_SECURE if insecure else MESSAGE_UNAVAILABLE
+        )
     parked = next(iter(states)) if len(states) == 1 else None
     return ProfileResult(day=day, message=last_message, parked=parked, at=at)
