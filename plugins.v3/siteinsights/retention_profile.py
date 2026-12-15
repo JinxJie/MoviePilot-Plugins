@@ -1,0 +1,487 @@
+"""只读读取站点个人中心明确标注的最近登录日期。"""
+
+import re
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from typing import Any
+from urllib.parse import quote, urljoin
+
+from app.sdk.config import settings
+from app.sdk.network import RequestUtils
+from lxml import etree
+
+from .statistics import homepage
+
+MESSAGE_OK = "已读取站点个人中心的最近登录日期。"
+MESSAGE_NO_COOKIE = "站点管理未配置 Cookie，无法读取个人中心，请手动补录实际登录日期。"
+MESSAGE_NOT_SECURE = "站点必须使用 HTTPS 才能读取个人中心，请手动补录实际登录日期。"
+MESSAGE_UNAVAILABLE = "暂时无法读取站点个人中心，请稍后重试或手动补录。"
+MESSAGE_LOGGED_OUT = "站点登录状态已失效，请更新站点 Cookie 或手动补录。"
+MESSAGE_NO_DATE = "个人中心未显示明确的最近登录日期，请手动补录。"
+MESSAGE_MISMATCH = "无法核实个人中心账号与当前快照一致，未更新。"
+MESSAGE_NO_ACCOUNT = "缺少有效的站点账号标识，请先更新站点数据或手动补录。"
+
+_LOGIN_LABEL = (
+    r"(?:最近|上次|最后|最後)(?:登[录錄陆陸入])"
+    r"|last\s+(?:log\s*in|login|logged\s+in|sign[\s-]*in|signed\s+in)"
+)
+_LOGIN_LABEL_RE = re.compile(
+    rf"^\s*(?P<label>{_LOGIN_LABEL})"
+    r"(?:\s*(?:时间|時間|日期|time|date))?\s*[:：\-—|]?\s*(?P<rest>.*)$",
+    re.IGNORECASE,
+)
+_LOGIN_SEARCH_RE = re.compile(
+    rf"(?P<label>{_LOGIN_LABEL})"
+    r"(?:\s*(?:时间|時間|日期|time|date))?\s*[:：\-—|]?\s*",
+    re.IGNORECASE,
+)
+_USERNAME_LABEL_RE = re.compile(
+    r"^\s*(?:用户名|用戶名|用户名称|用戶名稱|username|user\s*name)"
+    r"\s*[:：\-—|]?\s*(?P<rest>.*)$",
+    re.IGNORECASE,
+)
+_USERID_LABEL_RE = re.compile(
+    r"^\s*(?:用户\s*id|用戶\s*id|user\s*id|uid|用户编号|用戶編號|用户号码|帳號\s*id)"
+    r"\s*[:：\-—|]?\s*(?P<rest>.*)$",
+    re.IGNORECASE,
+)
+_NUMERIC_DATE_RE = re.compile(
+    r"(?<!\d)(?P<y>(?:19|20)\d{2})\s*[-/.年]\s*(?P<m>\d{1,2})\s*[-/.月]\s*(?P<d>\d{1,2})(?:\s*日)?(?!\d)"
+)
+_MONTH_PATTERN = (
+    r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|"
+    r"dec(?:ember)?)"
+)
+_EN_MONTH_DAY_YEAR = re.compile(
+    rf"(?<![A-Za-z])(?P<mon>{_MONTH_PATTERN})\.?\s+(?P<d>\d{{1,2}})(?:st|nd|rd|th)?,?\s+(?P<y>(?:19|20)\d{{2}})(?!\d)",
+    re.IGNORECASE,
+)
+_EN_DAY_MONTH_YEAR = re.compile(
+    rf"(?<!\d)(?P<d>\d{{1,2}})(?:st|nd|rd|th)?[\s\-]+(?P<mon>{_MONTH_PATTERN})\.?,?[\s\-]+(?P<y>(?:19|20)\d{{2}})(?!\d)",
+    re.IGNORECASE,
+)
+_MONTHS = {
+    "jan": 1,
+    "feb": 2,
+    "mar": 3,
+    "apr": 4,
+    "may": 5,
+    "jun": 6,
+    "jul": 7,
+    "aug": 8,
+    "sep": 9,
+    "oct": 10,
+    "nov": 11,
+    "dec": 12,
+}
+_SKIP_TAGS = {"script", "style", "template", "noscript", "head", "meta", "link"}
+
+
+@dataclass(frozen=True)
+class ProfileResult:
+    day: date | None = None
+    message: str = ""
+
+
+def _text(node: Any) -> str:
+    return " ".join(" ".join(node.itertext()).split())
+
+
+def _direct_text(node: Any) -> str:
+    parts = [node.text or ""]
+    for child in node:
+        parts.append(child.tail or "")
+    return " ".join(" ".join(parts).split())
+
+
+def _clean_root(html: str) -> Any:
+    root = etree.HTML(html)
+    if root is None:
+        return None
+    for hidden in root.xpath(
+        "//*[@hidden or @aria-hidden='true' or self::template or self::script or self::style or @style]"
+    ):
+        if hidden.tag not in ("template", "script", "style"):
+            style = hidden.get("style", "")
+            if not (
+                "hidden" in hidden.attrib
+                or hidden.get("aria-hidden") == "true"
+                or re.search(
+                    r"(?:display:\s*none|visibility:\s*hidden)",
+                    style,
+                    re.IGNORECASE,
+                )
+            ):
+                continue
+        parent = hidden.getparent()
+        if parent is not None:
+            parent.remove(hidden)
+    return root
+
+
+def _node_values(node: Any) -> list[str]:
+    values: list[str] = []
+    for element in node.iter():
+        if not isinstance(element.tag, str):
+            continue
+        for name in ("datetime", "data-datetime", "data-time", "title"):
+            value = element.get(name)
+            if value and len(value) <= 160:
+                values.append(value)
+    text = _text(node)
+    if text:
+        values.append(text)
+    return values
+
+
+def _following_values(node: Any) -> list[str]:
+    values: list[str] = []
+    tag = node.tag if isinstance(node.tag, str) else ""
+    cell = node if tag in ("td", "th") else None
+    if cell is None:
+        parent = node.getparent()
+        if parent is not None and parent.tag in ("td", "th"):
+            cell = parent
+    if cell is not None:
+        row = cell.getparent()
+        if row is not None and row.tag == "tr":
+            cells = [item for item in row if item.tag in ("td", "th")]
+            if cell in cells:
+                index = cells.index(cell)
+                for item in cells[index + 1 : index + 3]:
+                    values.extend(_node_values(item))
+    dt = node if tag == "dt" else None
+    if dt is None:
+        parent = node.getparent()
+        if parent is not None and parent.tag == "dt":
+            dt = parent
+    if dt is not None:
+        sibling = dt.getnext()
+        while sibling is not None and not isinstance(sibling.tag, str):
+            sibling = sibling.getnext()
+        if sibling is not None and sibling.tag == "dd":
+            values.extend(_node_values(sibling))
+    values.extend(_node_values(node))
+    sibling = node.getnext()
+    for _ in range(2):
+        if sibling is None:
+            break
+        if isinstance(sibling.tag, str):
+            values.extend(_node_values(sibling))
+        sibling = sibling.getnext()
+    parent = node.getparent()
+    if (
+        parent is not None
+        and isinstance(parent.tag, str)
+        and parent.tag
+        not in (
+            "tr",
+            "table",
+            "tbody",
+            "thead",
+            "body",
+            "html",
+        )
+    ):
+        parent_text = _text(parent)
+        if parent_text and len(parent_text) <= 240:
+            values.append(parent_text)
+        next_parent = parent.getnext()
+        if next_parent is not None and isinstance(next_parent.tag, str):
+            values.extend(_node_values(next_parent))
+    return values
+
+
+def _valid_date(year: str, month: str, day: str, today: date) -> date | None:
+    try:
+        value = date(int(year), int(month), int(day))
+    except (ValueError, TypeError):
+        return None
+    if value.year < 1970 or value > today + timedelta(days=1):
+        return None
+    return value
+
+
+def parse_date(text: str, today: date | None = None) -> date | None:
+    """只解析明确的绝对日期，或今天/昨天这种明确相对日期。"""
+    today = today or datetime.now(UTC).astimezone().date()
+    if not isinstance(text, str) or not text.strip():
+        return None
+    cleaned = " ".join(text.translate(str.maketrans("／－．", "/-.")).split())
+    for match in _NUMERIC_DATE_RE.finditer(cleaned):
+        value = _valid_date(match["y"], match["m"], match["d"], today)
+        if value:
+            return value
+    for pattern in (_EN_MONTH_DAY_YEAR, _EN_DAY_MONTH_YEAR):
+        for match in pattern.finditer(cleaned):
+            month = _MONTHS[match["mon"].lower()[:3]]
+            value = _valid_date(match["y"], str(month), match["d"], today)
+            if value:
+                return value
+    if re.search(
+        r"(?<![A-Za-z])(?:今天|今日|today)(?![A-Za-z])", cleaned, re.IGNORECASE
+    ):
+        return today
+    if re.search(
+        r"(?<![A-Za-z])(?:昨天|昨日|yesterday)(?![A-Za-z])", cleaned, re.IGNORECASE
+    ):
+        return today - timedelta(days=1)
+    return None
+
+
+def _parse_value_text(text: str, today: date) -> date | None:
+    if not isinstance(text, str):
+        return None
+    value = text.strip().lstrip(":：-—| ").strip()
+    if not value:
+        return None
+    match = _LOGIN_LABEL_RE.match(value)
+    if match:
+        value = match.group("rest").strip().lstrip(":：-—| ").strip()
+        if not value:
+            return None
+    # 只接受值开头的明确日期，避免把容器里另一个字段的日期误认成登录日期。
+    head = value[:64]
+    if re.match(r"^(?:19|20)\d{2}\s*[-/.年]", head) or re.match(
+        rf"^(?:{_MONTH_PATTERN})\.?\s+\d{{1,2}}|^\d{{1,2}}(?:st|nd|rd|th)?[\s\-]+(?:{_MONTH_PATTERN})\.?\s",
+        head,
+        re.IGNORECASE,
+    ):
+        return parse_date(head, today)
+    if re.match(r"^(?:今天|今日|today)(?![A-Za-z])", head, re.IGNORECASE):
+        return today
+    if re.match(r"^(?:昨天|昨日|yesterday)(?![A-Za-z])", head, re.IGNORECASE):
+        return today - timedelta(days=1)
+    return None
+
+
+def _parse_login_date(root: Any, today: date) -> date | None:
+    for node in root.iter():
+        if not isinstance(node.tag, str) or node.tag in _SKIP_TAGS:
+            continue
+        direct = _direct_text(node)
+        if not direct:
+            continue
+        match = _LOGIN_LABEL_RE.match(direct)
+        if not match:
+            continue
+        remainder = match.group("rest").strip()
+        if remainder:
+            parsed = _parse_value_text(remainder, today)
+            if parsed:
+                return parsed
+            # 同一字段文本后面还有别的内容（如 Last Login IP），不能转而读取后面的单元格。
+            continue
+        for value in _following_values(node):
+            parsed = _parse_value_text(value, today)
+            if parsed:
+                return parsed
+    raw_text = _text(root)
+    for match in _LOGIN_SEARCH_RE.finditer(raw_text):
+        remainder = raw_text[match.end() : match.end() + 72]
+        parsed = _parse_value_text(remainder, today)
+        if parsed:
+            return parsed
+    return None
+
+
+def _normalized(text: str) -> str:
+    return " ".join(text.casefold().split())
+
+
+def _matches_username(value: str, expected: str) -> bool:
+    normalized_value = _normalized(value)
+    normalized_expected = _normalized(expected)
+    if not normalized_value or not normalized_expected:
+        return False
+    if normalized_value == normalized_expected:
+        return True
+    for suffix in (" (", " [", " ·", " -"):
+        if normalized_value.startswith(normalized_expected + suffix):
+            return True
+    return False
+
+
+def _identity_matches(root: Any, expected_userid: str, expected_username: str) -> bool:
+    """只有当页面给出与当前快照一致的身份证据时才接受。"""
+    found_username = ""
+    found_userid = ""
+    for node in root.iter():
+        if not isinstance(node.tag, str) or node.tag in _SKIP_TAGS:
+            continue
+        direct = _direct_text(node)
+        if not direct:
+            continue
+        username_match = _USERNAME_LABEL_RE.match(direct)
+        if username_match and not found_username:
+            remainder = username_match.group("rest").strip()
+            values = [remainder] if remainder else _following_values(node)
+            for value in values:
+                cleaned = value.strip()
+                match_value = _USERNAME_LABEL_RE.match(cleaned)
+                if match_value:
+                    cleaned = match_value.group("rest").strip()
+                if cleaned:
+                    found_username = cleaned
+                    break
+        userid_match = _USERID_LABEL_RE.match(direct)
+        if userid_match and not found_userid:
+            remainder = userid_match.group("rest").strip()
+            values = [remainder] if remainder else _following_values(node)
+            for value in values:
+                cleaned = value.strip()
+                match_value = _USERID_LABEL_RE.match(cleaned)
+                if match_value:
+                    cleaned = match_value.group("rest").strip()
+                digits = re.search(r"(?<!\d)\d{1,19}(?!\d)", cleaned)
+                if digits:
+                    found_userid = digits.group()
+                    break
+    if expected_userid and found_userid and found_userid != expected_userid:
+        return False
+    if (
+        expected_username
+        and found_username
+        and not _matches_username(found_username, expected_username)
+    ):
+        return False
+    if expected_userid and found_userid == expected_userid:
+        return True
+    if (
+        expected_username
+        and found_username
+        and _matches_username(found_username, expected_username)
+    ):
+        return True
+    headings = root.xpath(
+        "//h1 | //h2 | //h3 | //*[@itemprop='name'] | //*[contains(@class,'username') or contains(@class,'user-name')]"
+    )
+    for heading in headings:
+        text = _text(heading)
+        if expected_username and _matches_username(text, expected_username):
+            return True
+        digits = re.search(r"\d+", text)
+        if (
+            expected_userid
+            and digits
+            and re.fullmatch(r"(?:#|id\s*[:：]?\s*)?\d+", text, re.IGNORECASE)
+            and digits.group() == expected_userid
+        ):
+            return True
+    if expected_userid:
+        for href in root.xpath(
+            "//header//a/@href | //nav//a/@href | //*[contains(@class,'navbar')]//a/@href | //*[contains(@class,'user-info')]//a/@href"
+        ):
+            if re.search(
+                rf"(?:userdetails\.php|user\.php)\?(?:[^\"']*&(?:amp;)?)?id={re.escape(expected_userid)}(?:\D|$)",
+                href,
+            ):
+                return True
+    return False
+
+
+def _looks_logged_in(root: Any, expected_userid: str, expected_username: str) -> bool:
+    if root.xpath(
+        "//a[contains(@href,'logout') or contains(@onclick,'logout') or contains(@data-url,'logout')] "
+        "| //form[contains(@action,'logout')]"
+    ):
+        return True
+    if root.xpath("//input[@type='password']") and root.xpath(
+        "//form[contains(@action,'login') or contains(@action,'takelogin') or contains(@id,'login')]"
+    ):
+        return False
+    if root.xpath(
+        "//*[contains(@class,'user-info') or @id='myitem' or contains(@class,'user-panel')]//a"
+    ):
+        return True
+    return _identity_matches(root, expected_userid, expected_username)
+
+
+def parse_last_login(
+    html: str,
+    today: date | None = None,
+    expected_userid: str = "",
+    expected_username: str = "",
+) -> date | None:
+    """解析个人中心 HTML；需要登录页面和一致/可核实的身份。"""
+    if not html or not html.strip():
+        return None
+    root = _clean_root(html)
+    if root is None:
+        return None
+    if not _looks_logged_in(root, expected_userid, expected_username):
+        return None
+    if not _identity_matches(root, expected_userid, expected_username):
+        return None
+    return _parse_login_date(root, today or datetime.now(UTC).astimezone().date())
+
+
+def _candidate_urls(base: str, userid: str, username: str) -> list[str]:
+    urls: list[str] = []
+    if userid:
+        urls.append(urljoin(base, f"userdetails.php?id={quote(userid, safe='')}"))
+        urls.append(urljoin(base, f"user.php?id={quote(userid, safe='')}"))
+    if username:
+        urls.append(urljoin(base, f"users/{quote(username, safe='')}"))
+    if userid and not username:
+        urls.append(urljoin(base, f"users/{quote(userid, safe='')}"))
+    return list(dict.fromkeys(urls))
+
+
+def read_last_login(
+    site: Any,
+    userid: str = "",
+    username: str = "",
+    today: date | None = None,
+) -> ProfileResult:
+    """只读 GET 个人中心，失败不更新任何保号记录。"""
+    base = homepage(getattr(site, "url", ""))
+    if not base.startswith("https://"):
+        return ProfileResult(message=MESSAGE_NOT_SECURE)
+    cookie = str(getattr(site, "cookie", "") or "").strip()
+    if not cookie:
+        return ProfileResult(message=MESSAGE_NO_COOKIE)
+    userid = str(userid or "").strip()
+    username = str(username or "").strip()
+    candidates = _candidate_urls(base, userid, username)
+    if not candidates or (not userid and not username):
+        return ProfileResult(message=MESSAGE_NO_ACCOUNT)
+    now = today or datetime.now(UTC).astimezone().date()
+    last_message = MESSAGE_UNAVAILABLE
+    try:
+        with closing(
+            RequestUtils(
+                cookies=site.cookie,
+                ua=site.ua or settings.SITE_USER_AGENT,
+                proxies=settings.PROXY if site.proxy else None,
+                timeout=6,
+                verify=True,
+                accept_type="text/html",
+            )
+        ) as client:
+            for url in candidates:
+                response = client.get_res(url=url, allow_redirects=False)
+                if response is None or response.status_code != 200:
+                    continue
+                html = RequestUtils.get_decoded_html_content(response)
+                if not isinstance(html, str) or not html.strip():
+                    continue
+                root = _clean_root(html)
+                if root is None:
+                    continue
+                if not _looks_logged_in(root, userid, username):
+                    last_message = MESSAGE_LOGGED_OUT
+                    continue
+                if not _identity_matches(root, userid, username):
+                    last_message = MESSAGE_MISMATCH
+                    continue
+                day = _parse_login_date(root, now)
+                if day is None:
+                    last_message = MESSAGE_NO_DATE
+                    continue
+                return ProfileResult(day=day, message=MESSAGE_OK)
+    except (OSError, ValueError, TypeError, RuntimeError, etree.LxmlError):
+        return ProfileResult(message=MESSAGE_UNAVAILABLE)
+    return ProfileResult(message=last_message)

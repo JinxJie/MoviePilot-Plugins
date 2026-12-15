@@ -1,0 +1,476 @@
+<script setup lang="ts">
+import SiteIcon from './SiteIcon.vue';
+import SiteRow from './SiteRow.vue';
+import {
+  computed,
+  getCurrentInstance,
+  ref,
+  nextTick,
+  watch,
+  onBeforeUnmount,
+  onActivated,
+  onDeactivated,
+} from 'vue';
+import { useHostEnvironment } from '../hostEnv';
+import {
+  type Host,
+  type Config,
+  type Snapshot,
+  type Metric,
+  type Site,
+  settings,
+  load,
+  range,
+  daily,
+  fmt,
+  tone,
+  score,
+  sum,
+} from '../model';
+import Trend from './Trend.vue';
+import SharePanel from './SharePanel.vue';
+import SiteStatus from './SiteStatus.vue';
+import RetentionDetail from './RetentionDetail.vue';
+import Masthead from './Masthead.vue';
+import Analysis from './Analysis.vue';
+import Summary from './Summary.vue';
+import Directory from './Directory.vue';
+import ConfigPage from './Config.vue';
+import '../styles.css';
+const props = defineProps<Host>();
+const emit = defineEmits<{ close: [] }>();
+const canClose = typeof getCurrentInstance()?.vnode.props?.onClose === 'function';
+const { host } = useHostEnvironment(() => props.hostSdk);
+const root = ref<HTMLElement>();
+const config = ref(settings());
+const data = ref<Snapshot>({ today: '', sites: [] });
+const loading = ref(false),
+  saving = ref(false),
+  error = ref(''),
+  editing = ref(false);
+const active = ref('总览'),
+  detailId = ref(''),
+  selected = ref(''),
+  metric = ref<Metric>('both');
+const rankBy = ref<Metric>('up'),
+  expand = ref(false),
+  period = ref(7),
+  start = ref(''),
+  end = ref('');
+const site = computed(() => data.value.sites.find((s) => s.id === detailId.value));
+const sites = computed(() => (site.value ? [site.value] : data.value.sites));
+const today = computed(() => data.value.today);
+const earliest = computed(() => range(today.value, 365)[0]);
+const days = computed(() =>
+  period.value
+    ? range(today.value, period.value)
+    : range(today.value, 365).filter((d) => d >= start.value && d <= end.value),
+);
+const scope = computed(() => (selected.value ? [selected.value] : days.value));
+const coverage = computed(
+  () => sites.value.filter((s) => daily(s, today.value)?.up != null).length,
+);
+const last = computed(() =>
+  sites.value
+    .map((s) => s.updated)
+    .filter(Boolean)
+    .sort()
+    .at(-1),
+);
+const issues = computed(() => sites.value.filter((s) => s.alerts.length));
+const ranking = computed(() => {
+  const rows = sites.value
+    .map((s) => ({ site: s, n: score(s, scope.value, rankBy.value) }))
+    .filter((r): r is { site: Site; n: number } => r.n !== null)
+    .sort((a, b) => b.n - a.n);
+  const total = sum(rows.map((r) => Math.abs(r.n)));
+  return rows.map((r) => ({ ...r, part: total ? (Math.abs(r.n) * 100) / total : 0 }));
+});
+const insight = computed(() => {
+  const span = days.value.length;
+  if (!span || span > 182 || selected.value) return '';
+  const window = range(days.value.at(-1)!, span * 2);
+  const valid = sites.value.filter(
+    (s) =>
+      s.history.filter((p) => p.day >= window[0] && p.day <= window.at(-1)! && p.up != null)
+        .length ===
+      span * 2,
+  );
+  const before = sum(valid.map((s) => score(s, window.slice(0, span), 'up')));
+  const current = sum(valid.map((s) => score(s, days.value, 'up')));
+  if (!before || current == null) return '';
+  const change = current / before - 1;
+  return `${valid.length} 站连续有记录，上传量比前 ${span} 天${change === 0 ? '持平' : `${change > 0 ? '增加' : '减少'} ${(Math.abs(change) * 100).toFixed(1)}%`}。`;
+});
+let generation = 0;
+async function refresh(reset = false) {
+  const epoch = ++generation;
+  loading.value = true;
+  error.value = '';
+  try {
+    const result = await load(props);
+    if (epoch !== generation) return;
+    data.value = result.data;
+    config.value = result.config;
+    if (reset) {
+      period.value = config.value.days;
+      start.value = range(today.value, 30)[0];
+      end.value = today.value;
+    }
+  } catch {
+    if (epoch === generation) error.value = '读取失败，请检查管理员权限或稍后重试。';
+  } finally {
+    if (epoch === generation) loading.value = false;
+  }
+}
+function top() {
+  nextTick(() => {
+    root.value?.scrollTo?.(0, 0);
+  });
+}
+function navigate(tab: string, id = '') {
+  active.value = tab;
+  detailId.value = id;
+  selected.value = '';
+  metric.value = 'both';
+  expand.value = false;
+  editing.value = false;
+  top();
+}
+function choose(day: string) {
+  navigate('总览');
+  period.value = 365;
+  selected.value = day;
+  rankBy.value = 'up';
+}
+function open(id: string) {
+  navigate(active.value, id);
+}
+watch([period, start, end], () => {
+  if (!days.value.includes(selected.value)) selected.value = '';
+});
+watch(metric, (m) => {
+  if (!site.value && m !== 'bonus' && m !== 'both') rankBy.value = m;
+});
+async function save(next: Config) {
+  if (saving.value || loading.value) return;
+  const epoch = generation;
+  saving.value = true;
+  error.value = '';
+  try {
+    const res = await props.api.put(`plugin/${props.pluginId}`, next);
+    if (!res || typeof res !== 'object' || !('success' in res) || res.success !== true)
+      throw Error();
+    if (epoch !== generation) return;
+    editing.value = false;
+    data.value = { today: '', sites: [] };
+    config.value = next;
+    await refresh(true);
+    top();
+  } catch {
+    if (epoch === generation) error.value = '保存未成功，修改已保留，请重试。';
+  } finally {
+    saving.value = false;
+  }
+}
+function favorite(id: string) {
+  const fav = config.value.favorites;
+  return save({
+    ...config.value,
+    favorites: fav.includes(id) ? fav.filter((v) => v !== id) : [...fav, id],
+  });
+}
+watch(
+  () => props.pluginId,
+  () => {
+    data.value = { today: '', sites: [] };
+    config.value = settings();
+    navigate('总览');
+    refresh(true);
+  },
+  { immediate: true },
+);
+let paused = false;
+onDeactivated(() => {
+  generation++;
+  paused = true;
+});
+onActivated(() => {
+  if (paused) {
+    paused = false;
+    refresh();
+  }
+});
+onBeforeUnmount(() => generation++);
+const history = computed(
+  () => site.value?.history.filter((p) => scope.value.includes(p.day)).reverse() ?? [],
+);
+</script>
+<template>
+  <div
+    ref="root"
+    class="si-root si-workspace"
+    :data-theme="config.theme === 'auto' ? (host.theme ?? 'dark') : config.theme"
+    :data-host="host.isShell ? 'app' : 'web'"
+  >
+    <div class="si-main">
+      <p v-if="error" role="alert" class="si-notice">
+        {{ error }} <button v-if="!editing" @click="refresh(!today)">重试</button>
+      </p>
+      <ConfigPage
+        v-if="editing"
+        :api="api"
+        :plugin-id="pluginId"
+        :host-sdk="hostSdk"
+        :initial-config="config"
+        embedded
+        :saving="saving"
+        @save="save"
+        @close="
+          editing = false;
+          top();
+        "
+      />
+      <template v-else>
+        <Masthead
+          :key="pluginId"
+          :sites="data.sites"
+          :site="site"
+          :active="active"
+          :busy="loading || saving"
+          :ready="!!today"
+          :can-close="canClose"
+          :profile="config.privacy || config.hide_username ? null : data.profile"
+          @close="emit('close')"
+          @navigate="navigate"
+          @open="open"
+          @refresh="refresh()"
+          @settings="
+            editing = true;
+            top();
+          " />
+        <div v-if="loading && !today" class="si-card si-empty" role="status">正在读取站点快照…</div>
+        <template v-if="today">
+          <div v-if="sites.length && (site || active === '总览')" class="si-intro">
+            <div class="si-welcome">
+              {{ site ? '站点详情' : '数据总览' }}<small v-if="last">最近更新 {{ last }}</small>
+            </div>
+            <div class="si-segment">
+              <button
+                v-for="k in [7, 30, 90, 365, 0]"
+                :key="k"
+                :aria-pressed="period === k"
+                @click="
+                  period = k;
+                  selected = '';
+                "
+              >
+                {{ k === 365 ? '一年' : k ? `${k} 天` : '自定义' }}
+              </button>
+            </div>
+          </div>
+          <div v-if="!sites.length" class="si-card si-empty">
+            暂无可统计站点，请在站点管理中启用站点，并检查统计范围。
+          </div>
+          <template v-else-if="site || active === '总览'">
+            <RetentionDetail
+              v-if="site?.retention"
+              :key="site.id"
+              :api="api"
+              :plugin-id="pluginId"
+              :site="site"
+              :config="config"
+              :today="today"
+              :busy="saving || loading"
+              @refresh="refresh()"
+            />
+            <Summary
+              :sites="sites"
+              :metrics="config.metrics"
+              :today="today"
+              :day="selected"
+              @metric="metric = $event"
+            />
+            <div v-if="!selected && coverage < sites.length" class="si-muted">
+              今日上传可计算 {{ coverage }} /
+              {{ sites.length }} 站。累计值取各站最近快照，缺少相邻记录的日期不计入增量。
+            </div>
+            <div v-if="!period" class="si-row si-dates">
+              <input
+                v-model="start"
+                type="date"
+                aria-label="起始日期"
+                :min="earliest"
+                :max="end"
+              />至<input
+                v-model="end"
+                type="date"
+                aria-label="结束日期"
+                :min="start"
+                :max="today"
+              />
+            </div>
+            <div v-if="!days.length" class="si-empty">请选择最近一年内的有效起止日期</div>
+            <div v-else class="si-layout" :class="{ 'si-wide': site }">
+              <Trend
+                v-model:metric="metric"
+                v-model:selected="selected"
+                :sites="sites"
+                :days="days"
+                :detail="!!site"
+              />
+              <SharePanel v-if="!site" :sites="sites" :days="scope" compact @open="open" />
+              <section v-if="!site" class="si-card si-ranking">
+                <div class="si-row">
+                  <h2 class="si-heading">站点排行</h2>
+                  <select v-model="rankBy" aria-label="排行指标" class="si-select">
+                    <option
+                      v-for="(label, k) in {
+                        up: '上传量',
+                        bonus: '魔力值',
+                        ratio: '分享率',
+                        down: '下载占比',
+                        net: '净上传',
+                        size: '做种体积',
+                        seeding: '做种数量',
+                      }"
+                      :key="k"
+                      :value="k"
+                    >
+                      {{ label }}
+                    </option>
+                  </select>
+                </div>
+                <p class="si-muted">
+                  {{ selected || `${days[0]} 至 ${days.at(-1)}`
+                  }}{{
+                    !selected && ['size', 'seeding', 'ratio', 'bonus'].includes(rankBy)
+                      ? ' · 期末快照'
+                      : ''
+                  }}
+                  · {{ ranking.length }} 站有数据
+                </p>
+                <SiteRow
+                  v-for="(r, i) in ranking.slice(0, expand ? undefined : 5)"
+                  :key="r.site.id"
+                  :name="r.site.name"
+                  class="si-rank"
+                  @open="open(r.site.id)"
+                >
+                  <span class="si-place">{{ String(i + 1).padStart(2, '0') }}</span>
+                  <SiteIcon :site="r.site" />
+                  <span class="si-flex"
+                    ><span class="si-row"
+                      ><b>{{ r.site.name }}</b
+                      ><strong :class="rankBy === 'net' ? tone(r.n) : ''">{{
+                        fmt(r.n, rankBy, rankBy === 'net')
+                      }}</strong></span
+                    >
+                    <span v-if="!['ratio', 'net', 'bonus'].includes(rankBy)" class="si-row si-muted"
+                      ><span class="si-bar"><i :style="{ width: r.part + '%' }" /></span
+                      >{{ r.part.toFixed(1) }}%</span
+                    ></span
+                  >
+                </SiteRow>
+                <div v-if="!ranking.length" class="si-empty">暂无可比较记录</div>
+                <button v-if="ranking.length > 5" class="si-more" @click="expand = !expand">
+                  {{ expand ? '收起' : '全部站点' }}
+                </button>
+              </section>
+            </div>
+            <SiteStatus
+              v-if="!site"
+              :api="api"
+              :plugin-id="pluginId"
+              :sites="sites"
+              :today="today"
+              :privacy="config.privacy"
+              @open="open"
+              @more="navigate('站点')"
+            />
+            <section v-if="site" class="si-card">
+              <h2 class="si-heading">保种分布</h2>
+              <div v-for="row in site.scarcity" :key="row.label" class="si-line">
+                {{ row.label }}<b>{{ row.count }} 个 · {{ fmt(row.size) }}</b>
+              </div>
+              <p v-if="!site.scarcity.length" class="si-muted">没有可用的做种人数明细</p>
+            </section>
+            <section v-if="site" class="si-card">
+              <h2 class="si-heading">历史记录</h2>
+              <div class="si-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th
+                        v-for="h in ['日期', '上传', '下载', '做种变化', '积分变化', '备注']"
+                        :key="h"
+                      >
+                        {{ h }}
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="p in history" :key="p.day">
+                      <td>{{ p.day }}</td>
+                      <td>{{ fmt(p.up) }}</td>
+                      <td>{{ fmt(p.down) }}</td>
+                      <td :class="tone(p.seed_delta)">{{ fmt(p.seed_delta, 'seeding', true) }}</td>
+                      <td :class="tone(p.bonus_delta)">{{ fmt(p.bonus_delta, 'bonus', true) }}</td>
+                      <td>{{ p.issue }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <p v-if="!history.length" class="si-muted">所选日期没有记录</p>
+            </section>
+            <section v-if="insight || issues.length" class="si-card">
+              <h2 class="si-heading">数据洞察</h2>
+              <p v-if="insight">{{ insight }}</p>
+              <SiteRow
+                v-for="s in issues"
+                :key="s.id"
+                :name="s.name"
+                class="si-line"
+                :disabled="!!site"
+                @open="open(s.id)"
+              >
+                <span class="si-site-label"><SiteIcon :site="s" small />{{ s.name }}</span
+                ><span class="si-warn">{{ s.alerts.join(' · ') }}</span>
+              </SiteRow>
+            </section>
+            <div class="si-muted">
+              流量按站点记账，做种体积按站相加，可能包含重复文件。综合分享率按有效站点总上传与总下载计算。
+            </div>
+          </template>
+          <Directory
+            v-else-if="active === '站点'"
+            :sites="sites"
+            :config="config"
+            :today="today"
+            :saving="saving"
+            @open="open"
+            @favorite="favorite"
+          />
+          <template v-else
+            ><div class="si-segment">
+              <button
+                v-for="d in [7, 30, 90, 365]"
+                :key="d"
+                :aria-pressed="period === d"
+                @click="period = d"
+              >
+                {{ d === 365 ? '一年' : `${d} 天` }}
+              </button>
+            </div>
+            <Analysis
+              v-if="days.length"
+              :sites="sites"
+              :days="days"
+              :today="today"
+              @select-day="choose"
+              @open="open"
+          /></template> </template
+      ></template>
+    </div>
+  </div>
+</template>

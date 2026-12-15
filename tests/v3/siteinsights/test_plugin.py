@@ -1,0 +1,346 @@
+from datetime import UTC, date, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from app.plugins import siteinsights as plugin
+from app.plugins.siteinsights import SiteInsights, report
+from app.plugins.siteinsights import statistics as stats
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+NOW = datetime(2026, 12, 14, 13, tzinfo=UTC).replace(tzinfo=None)
+
+
+def row(day, **kwargs):
+    fields = {
+        "id": day,
+        "updated_day": f"2026-12-{day:02}",
+        "updated_time": "12:00:00",
+        "userid": "1",
+        "username": "Alice",
+        "user_level": "VIP",
+        "join_at": "2020-07-02",
+        "upload": day * 100,
+        "download": day * 10,
+        "ratio": 10,
+        "seeding": 15,
+        "seeding_size": 400,
+        "leeching": 2,
+        "bonus": 100,
+        "message_unread": 1,
+        "seeding_info": [[1, 300], [2, 100]],
+        "err_msg": None,
+    }
+    return SimpleNamespace(**{**fields, **kwargs})
+
+
+def project(rows, days=7, **config):
+    return stats.project(
+        stats.Site(id="1", name="A"), rows, stats.Preferences(**config), NOW, days
+    )
+
+
+def test_adjacent_only_and_rollback():
+    site = project(
+        [
+            row(14, upload=40, seeding=2, bonus=25),
+            row(11),
+            row(13),
+            row(12, err_msg="private"),
+        ]
+    )
+    first, gap, latest = site.history
+    assert first.up is None and gap.up is None and gap.issue == "跨日缺失"
+    assert latest.up is None and latest.down == 10
+    assert latest.seed_delta == -13 and latest.bonus_delta == -75 and latest.issue
+    assert "private" not in site.model_dump_json() and site.alerts
+
+
+def test_account_boundary_same_day_and_window():
+    site = project(
+        [
+            row(11),
+            row(12, userid="2"),
+            row(13),
+            row(14, upload=1880, updated_time="12:10:00"),
+            row(14),
+        ],
+        days=7,
+    )
+    assert [p.up for p in site.history] == [None, 580]
+    assert project([row(13), row(14)], days=1).history[0].up == 100
+    assert project([row(14, upload=None)]).history[0].upload is None
+    assert project([row(13), row(14, upload=1300)]).history[-1].up == 0
+
+
+def test_missing_and_alerts():
+    assert project([]).history == []
+    site = project(
+        [row(10), row(11, upload=1000, ratio=0.7)],
+        idle_days=1,
+        warn_unread=True,
+        ratios={"1": 0.9},
+    )
+    assert len(site.alerts) == 4
+    assert project([row(10, ratio=0)], stale_hours=0, min_ratio=0).alerts == []
+    assert project([row(14)], hide_username=True).username == ""
+    assert project([row(14, err_msg="sensitive")]).history == []
+
+
+def test_retention_level_requires_fresh_successful_snapshot():
+    fresh = project([row(14)], retention=True, privacy=True)
+    assert not fresh.level and fresh._retention_level == "VIP"
+    for rows in ([row(12)], [row(13), row(14, err_msg="failed")]):
+        site = project(rows, retention=True)
+        assert site.level == "VIP" and not site._retention_level
+
+
+def test_buckets():
+    items = [[i, 100] for i in (0, 1, 2, 3, 4, 10, 11, 50, 51)]
+    assert [
+        b.count for b in stats.scarcity(items + [[None, 42], [], [1, -1], [1.5, 10]])
+    ] == [1, 1, 2, 2, 2, 1]
+
+
+def test_private_collect_and_excluded(monkeypatch):
+    oper = Mock()
+    oper.list_active.return_value = [
+        SimpleNamespace(id=i, domain=f"secret{i}", name="private") for i in (1, 2)
+    ]
+    oper.get_userdata_by_domain.return_value = [row(14)]
+    oper.get_icon_by_domain.return_value = SimpleNamespace(base64="YWJj")
+    monkeypatch.setattr(stats, "SiteOper", lambda: oper)
+    result = stats.collect(stats.Preferences(privacy=True, excluded=["2"]))
+    assert result.sites[0].name == "站点 1"
+    assert all(
+        key not in result.model_dump_json()
+        for key in ["private", "Alice", "secret", "VIP", "2020-07-02"]
+    )
+    oper.get_userdata_by_domain.assert_called_once_with("secret1")
+    oper.get_icon_by_domain.assert_not_called()
+    assert stats.collect(stats.Preferences()).sites[0].icon.startswith("data:image/")
+    oper.get_userdata_by_domain.side_effect = RuntimeError("private error")
+    assert stats.collect(stats.Preferences()).sites[0].alerts == ["读取站点快照失败"]
+
+
+def test_reports_only_include_selected_interval():
+    data = stats.Snapshot(
+        today="2026-12-14", sites=[project([row(12), row(13), row(14, upload=1800)])]
+    )
+    day = date(2026, 12, 13)
+    result = report(data, day, day, 3)
+    assert "100.00 B" in result and "90.00 B" in result and "500.00 B" not in result
+    assert "—" in report(data, day - timedelta(days=1), day - timedelta(days=1), 3)
+
+
+def test_lifecycle_and_notifications(monkeypatch):
+    instance = SiteInsights()
+    instance.init_plugin({})
+    assert not instance.get_state() and not instance.get_service()
+    cfg = {
+        "enabled": True,
+        "daily": True,
+        "weekly": True,
+        "monthly": True,
+        "warn": True,
+    }
+    instance.init_plugin(cfg)
+    (task,) = instance.get_service()
+    instance.init_plugin(cfg)
+    send = Mock()
+    monkeypatch.setattr(instance, "post_message", send)
+    monkeypatch.setattr(
+        plugin,
+        "collect",
+        lambda *_: stats.Snapshot(today="2026-12-14", sites=[project([])]),
+    )
+    task["func"](**task["func_kwargs"])
+    send.assert_not_called()
+    (current,) = instance.get_service()
+    current["func"](**current["func_kwargs"])
+    assert send.call_count >= 2
+    send.reset_mock()
+    instance.stop_service()
+    instance.stop_service()
+    current["func"](**current["func_kwargs"])
+    send.assert_not_called()
+    assert not instance.get_service()
+    assert len(instance.get_dashboard_meta()) == 3
+    assert instance.get_dashboard("small")[0]["md"] == 3
+    assert instance.get_sidebar_nav()[0]["permission"] == "manage"
+
+
+def test_api_models_and_admin(monkeypatch):
+    inst = SiteInsights()
+    inst.init_plugin({"days": 30})
+    app = FastAPI()
+    for route in inst.get_api():
+        assert route["auth"] == "bear"
+        app.add_api_route(
+            route["path"],
+            route["endpoint"],
+            methods=route["methods"],
+            response_model=route["response_model"],
+        )
+    assert set(app.openapi()["paths"]) == {
+        "/snapshot",
+        "/preferences",
+        "/directory",
+        "/attendance",
+        "/check-cron",
+        "/confirm-login",
+        "/refresh-login",
+    }
+    client = TestClient(app)
+    from app.api.dependencies.auth import get_current_active_user
+
+    user = SimpleNamespace(is_superuser=False)
+    app.dependency_overrides[get_current_active_user] = lambda: user
+    for path in (
+        "/snapshot",
+        "/preferences",
+        "/directory",
+        "/attendance?site_id=1",
+        "/check-cron?cron=invalid",
+    ):
+        assert client.get(path).status_code == 403
+    for path, body in (
+        ("/confirm-login", {"site_id": "1", "day": "2026-12-14", "revision": "x"}),
+        ("/refresh-login", {"site_id": "1"}),
+    ):
+        assert client.post(path, json=body).status_code == 403
+    user.is_superuser = True
+    monkeypatch.setattr(
+        plugin, "collect", lambda *_: stats.Snapshot(today="2026-12-14", sites=[])
+    )
+    assert client.get(
+        "/check-cron", params={"cron": "*/15 8-20 * * mon-fri"}
+    ).json() == {"valid": True}
+    assert client.get("/check-cron", params={"cron": "0 25 * * *"}).json() == {
+        "valid": False
+    }
+    assert client.get("/snapshot?days=0").status_code == 422
+    assert client.get("/snapshot?days=7").json()["sites"] == []
+    assert client.get("/preferences").json()["days"] == 30
+    user.name = "admin"
+    user.settings = {"nickname": "Alex"}
+    user.avatar = "data:image/ico;base64,YWJj"
+    assert client.get("/snapshot").json()["profile"] == {
+        "name": "Alex",
+        "avatar": user.avatar,
+    }
+    for flag in ("privacy", "hide_username"):
+        inst.init_plugin({flag: True})
+        assert client.get("/snapshot").json()["profile"] is None
+    user.avatar = "https://example.org/external"
+    user.settings = None
+    assert stats.viewer(user, stats.Preferences()) == stats.Profile(
+        name="admin", avatar=""
+    )
+
+
+def test_homepage_and_privacy(monkeypatch):
+    assert (
+        stats.homepage("https://demo.invalid:8443/path?q=hidden#detail")
+        == "https://demo.invalid:8443/"
+    )
+    assert stats.homepage("http://[::1]:8080/") == "http://[::1]:8080/"
+    for bad in (
+        None,
+        "javascript:alert(1)",
+        "https://user:pass@example.org/",
+        "https://a:bad",
+        "//example.org",
+    ):
+        assert stats.homepage(bad) == ""
+    oper = Mock()
+    oper.list_active.return_value = [
+        SimpleNamespace(
+            id=1, name="Test", domain="a.invalid", url="https://a.invalid/?private=1"
+        )
+    ]
+    regular = next(stats.entries(oper, stats.Preferences()))[0]
+    private = next(stats.entries(oper, stats.Preferences(privacy=True)))[0]
+    assert regular.url == "https://a.invalid/"
+    assert private.url == "" and "a.invalid" not in private.model_dump_json()
+
+
+def test_signin_result_uses_today_and_site_id(monkeypatch):
+    instance = SiteInsights()
+    instance.init_plugin({})
+    today = "2026-12-14"
+
+    def snapshot(*_):
+        return stats.Snapshot(
+            today=today, sites=[stats.Site(id=str(i), name="same") for i in range(6)]
+        )
+
+    monkeypatch.setattr(plugin, "collect", snapshot)
+    read = Mock(
+        return_value={
+            "results": {
+                "0": {"success": True, "message": "今日已签到"},
+                "1": {"success": False, "logged_in": True, "message": "今日未签到"},
+                "2": {"success": False, "logged_in": True},
+                "3": {"success": True, "message": "登录成功"},
+                "4": {"success": "false"},
+                "5": {"success": False, "logged_in": False, "message": "登录失败"},
+            }
+        }
+    )
+    monkeypatch.setattr(instance, "get_data", read)
+    result = instance.snapshot(None)
+    read.assert_called_once_with(key=f"签到-{today}", plugin_id="AutoSignIn")
+    assert [s.signed_today for s in result.sites] == [
+        True,
+        False,
+        None,
+        None,
+        None,
+        None,
+    ]
+    for unavailable in [None, {"results": []}, {"do": [0, 1]}]:
+        read.return_value = unavailable
+        assert all(s.signed_today is None for s in instance.snapshot(None).sites)
+    read.side_effect = RuntimeError("read failed")
+    assert all(s.signed_today is None for s in instance.snapshot(None).sites)
+
+
+def test_access_snapshot_uses_host_statistics(monkeypatch):
+    oper = Mock()
+    oper.list_active.return_value = [
+        SimpleNamespace(id=i, domain=f"private{i}", name="Secret") for i in range(4)
+    ]
+    oper.get_userdata_by_domain.return_value = []
+
+    async def records():
+        return [
+            SimpleNamespace(domain=f"private{i}", lst_state=state, lst_mod_date=stamp)
+            for i, (state, stamp) in enumerate(
+                [
+                    (0, "2026-12-14 13:45:00"),
+                    (1, "2026-12-13 10:00:00"),
+                    (0, "invalid"),
+                    (2, "2026-12-14 10:00:00"),
+                ]
+            )
+        ]
+
+    oper.async_list_statistics = records
+    monkeypatch.setattr(stats, "SiteOper", lambda: oper)
+    instance = SiteInsights()
+    instance.init_plugin({"privacy": True})
+    app = FastAPI()
+    app.add_api_route("/snapshot", instance.snapshot, response_model=stats.Snapshot)
+    app.dependency_overrides[plugin.get_current_active_superuser] = lambda: (
+        SimpleNamespace(name="me")
+    )
+    client = TestClient(app)
+    response = client.get("/snapshot")
+    assert "private" not in response.text and "Secret" not in response.text
+    sites = response.json()["sites"]
+    assert [site["reachable"] for site in sites] == [True, False, None, None]
+    assert sites[0]["checked_at"] == "2026-12-14 13:45:00"
+    assert sites[2]["checked_at"] == ""
+    del oper.async_list_statistics
+    assert client.get("/snapshot").json()["sites"][0]["reachable"] is None

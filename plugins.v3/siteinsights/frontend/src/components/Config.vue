@@ -1,0 +1,235 @@
+<script setup lang="ts">
+import SiteIcon from './SiteIcon.vue';
+import { computed, ref, watch } from 'vue';
+import { type Host, type Config, type Tile, type Entry, settings, payload, labels } from '../model';
+import RetentionSettings from './RetentionSettings.vue';
+import { useHostEnvironment } from '../hostEnv';
+import '../styles.css';
+const props = defineProps<
+  Host & { initialConfig?: Partial<Config>; embedded?: boolean; saving?: boolean }
+>();
+const emit = defineEmits<{ save: [config: Config]; close: [] }>();
+const { host } = useHostEnvironment(() => props.hostSdk);
+const form = ref(settings(props.initialConfig));
+const cronError = ref('');
+const validating = ref(false);
+const retentionSettings = ref<InstanceType<typeof RetentionSettings>>();
+const directory = ref<Entry[]>([]),
+  error = ref(false);
+watch(
+  () => [props.pluginId, props.initialConfig] as const,
+  async ([id, cfg], _, cleanup) => {
+    let obsolete = false;
+    cleanup(() => {
+      obsolete = true;
+    });
+    form.value = settings(cfg);
+    error.value = false;
+    directory.value = [];
+    try {
+      const response = payload<{ sites: Entry[] }>(await props.api.get(`plugin/${id}/directory`));
+      if (!obsolete) directory.value = response.sites;
+    } catch {
+      if (!obsolete) error.value = true;
+    }
+  },
+  { immediate: true },
+);
+const byId = computed(() => new Map(directory.value.map((s) => [s.id, s])));
+const sorted = computed(() => {
+  const ids = byId.value;
+  return [...new Set([...form.value.order, ...ids.keys()])].filter((id) => ids.has(id));
+});
+function move<T>(items: T[], index: number) {
+  const result = [...items];
+  result.splice(index - 1, 0, ...result.splice(index, 1));
+  return result;
+}
+async function submit() {
+  if (validating.value || props.saving) return;
+  const current = form.value;
+  const cron = current.cron.trim().replace(/\s+/g, ' ');
+  cronError.value = '';
+  if (current.enabled && current.notify) {
+    validating.value = true;
+    try {
+      const path = `plugin/${props.pluginId}/check-cron?cron=${encodeURIComponent(cron)}`;
+      const check = payload<{ valid: boolean }>(await props.api.get(path));
+      if (form.value !== current || current.cron.trim().replace(/\s+/g, ' ') !== cron) return;
+      if (!check?.valid) {
+        cronError.value = '定时表达式无效，请检查分钟、小时、日、月和星期。';
+        return;
+      }
+    } catch {
+      if (form.value === current) cronError.value = '暂时无法校验定时表达式，请稍后重试。';
+      return;
+    } finally {
+      validating.value = false;
+    }
+  }
+  const retention = retentionSettings.value?.collect();
+  if (!retention) return;
+  const next = settings({ ...current, cron, ...retention });
+  for (const [key, val] of Object.entries(next.ratios))
+    if (typeof val !== 'number') delete next.ratios[key];
+  emit('save', next);
+}
+const thresholds = {
+  min_ratio: '最低分享率',
+  stale_hours: '过期时间（小时）',
+  drop_percent: '做种骤降（%）',
+  idle_days: '上传无增长（天）',
+};
+const options = {
+  enabled: '启用定时任务',
+  notify: '发送通知',
+  daily: '每日统计',
+  weekly: '每周一汇报上周',
+  monthly: '每月首日汇报上月',
+  warn: '异常提醒',
+  warn_unread: '关注未读消息',
+};
+const tiles = Object.keys(labels) as Tile[];
+</script>
+<template>
+  <div
+    :class="embedded ? 'si-form' : 'si-root si-standalone'"
+    :data-host="host.isShell ? 'app' : 'web'"
+    :data-theme="form.theme === 'auto' ? host.theme : form.theme"
+  >
+    <form class="si-main si-settings" @submit.prevent="submit">
+      <header class="si-row">
+        <h1>设置</h1>
+        <button type="button" :disabled="saving" @click="emit('close')">取消</button>
+      </header>
+      <section class="si-card">
+        <h2 class="si-heading">外观与显示</h2>
+        <label class="si-line"
+          >外观<select v-model="form.theme">
+            <option value="auto">跟随系统</option>
+            <option value="light">浅色</option>
+            <option value="dark">深色</option>
+          </select></label
+        >
+        <label class="si-line"
+          >默认周期<select v-model="form.days">
+            <option v-for="d in [7, 30, 90, 365]" :key="d" :value="d">{{ d }} 天</option>
+          </select></label
+        >
+        <label class="si-line"
+          >站点视图<select v-model="form.view">
+            <option value="cards">卡片</option>
+            <option value="list">列表</option>
+          </select></label
+        >
+        <label class="si-line"
+          >隐藏用户名<input v-model="form.hide_username" type="checkbox"
+        /></label>
+        <label class="si-line">隐私模式<input v-model="form.privacy" type="checkbox" /></label>
+        <details>
+          <summary>首页指标 · {{ form.metrics.length }} 项</summary>
+          <div
+            v-for="(k, i) in [...form.metrics, ...tiles.filter((t) => !form.metrics.includes(t))]"
+            :key="k"
+            class="si-line"
+          >
+            <label
+              ><input
+                v-model="form.metrics"
+                :disabled="form.metrics.length === 1 && form.metrics.includes(k)"
+                type="checkbox"
+                :value="k"
+              />
+              {{ labels[k] }}</label
+            ><button
+              v-if="i > 0 && i < form.metrics.length"
+              type="button"
+              @click="form.metrics = move(form.metrics, i)"
+            >
+              上移
+            </button>
+          </div>
+        </details>
+      </section>
+      <section class="si-card">
+        <h2 class="si-heading">统计范围</h2>
+        <p class="si-muted">可逐站排除、分组和调整顺序。单站分享率留空时沿用全局设置。</p>
+        <p v-if="error" role="alert">站点列表读取失败，原有范围将保留。</p>
+        <details v-for="(id, i) in sorted" :key="id">
+          <summary>
+            <SiteIcon v-if="!form.privacy && byId.has(id)" :site="byId.get(id)!" small />
+            {{ form.privacy ? `站点 ${i + 1}` : byId.get(id)?.name }} ·
+            {{ form.excluded.includes(id) ? '已排除' : '统计中' }}
+          </summary>
+          <label class="si-line"
+            >排除该站<input v-model="form.excluded" type="checkbox" :value="id" /></label
+          ><label v-if="!form.privacy" class="si-line"
+            >分组<input
+              v-model.trim="form.groups[id]"
+              type="text"
+              maxlength="24"
+              placeholder="未分组" /></label
+          ><label class="si-line"
+            >最低分享率<input
+              v-model.number="form.ratios[id]"
+              type="number"
+              step="0.01"
+              min="0"
+              placeholder="默认" /></label
+          ><button v-if="i" type="button" @click="form.order = move(sorted, i)">上移一位</button>
+        </details>
+      </section>
+      <RetentionSettings
+        ref="retentionSettings"
+        :config="form"
+        :sites="sorted.map((id) => byId.get(id)!)"
+        :failed="error"
+      />
+      <section class="si-card">
+        <h2 class="si-heading">统计报告</h2>
+        <p class="si-muted">定时任务和发送通知仅控制统计报告，不影响保号提醒。</p>
+        <label v-for="(label, k) in options" :key="k" class="si-line"
+          >{{ label }}<input v-model="form[k]" type="checkbox"
+        /></label>
+        <label class="si-line"
+          >定时表达式<input
+            v-model="form.cron"
+            type="text"
+            name="cron"
+            autocomplete="off"
+            maxlength="160"
+            placeholder="0 */12 * * *"
+            :required="form.enabled && form.notify"
+            :aria-invalid="!!cronError"
+            @input="cronError = ''"
+        /></label>
+        <p class="si-muted">分 时 日 月 星期 · 默认每 12 小时发送一次（00:00、12:00）</p>
+        <p v-if="form.weekly || form.monthly" class="si-muted">
+          周报仅在周一触发，月报仅在每月首日触发。请让表达式覆盖对应日期。
+        </p>
+        <p v-if="cronError" role="alert" class="si-neg">{{ cronError }}</p>
+        <label class="si-line"
+          >排行数量<input v-model.number="form.top_n" required type="number" min="1" max="20"
+        /></label>
+        <p class="si-muted">通知渠道跟随 MoviePilot 的「插件」消息设置。</p>
+      </section>
+      <section class="si-card">
+        <h2 class="si-heading">异常阈值</h2>
+        <p class="si-muted">设为 0 关闭对应检查</p>
+        <label v-for="(label, k) in thresholds" :key="k" class="si-line"
+          >{{ label
+          }}<input
+            v-model.number="form[k]"
+            required
+            type="number"
+            min="0"
+            :max="k === 'drop_percent' ? 100 : undefined"
+            :step="k === 'min_ratio' ? 0.01 : 1"
+        /></label>
+      </section>
+      <button type="submit" class="si-save" :disabled="saving || validating">
+        {{ validating ? '正在校验…' : saving ? '正在保存…' : '保存设置' }}
+      </button>
+    </form>
+  </div>
+</template>

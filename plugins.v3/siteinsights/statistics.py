@@ -1,0 +1,433 @@
+"""Read-only projection of MoviePilot's daily station snapshots."""
+
+import re
+from collections.abc import Iterator
+from datetime import UTC, date, datetime, timedelta
+from math import isfinite
+from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
+
+from anyio import NoEventLoopError, from_thread, run
+from app.db.oper.site import SiteOper
+from pydantic import BaseModel, Field, PrivateAttr
+from sqlalchemy.exc import SQLAlchemyError
+
+from .retention import Period, Rule, Status, Suggestion, fingerprint, suggestion
+
+
+class Preferences(BaseModel):
+    retention: bool = False
+    retention_notify: bool = False
+    retention_period: Period = 30
+    retention_community: bool = False
+    retention_time: str = Field(
+        default="09:00", pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
+    )
+    retention_days: list[Annotated[int, Field(ge=1, le=365)]] = Field(
+        default=[7, 3, 1], min_length=1
+    )
+    retention_rules: dict[str, Rule] = {}
+    enabled: bool = False
+    excluded: list[str] = []
+    privacy: bool = False
+    hide_username: bool = False
+    stale_hours: int = Field(default=24, ge=0)
+    min_ratio: float = Field(default=1, ge=0)
+    ratios: dict[str, float] = {}
+    drop_percent: int = Field(default=30, ge=0, le=100)
+    idle_days: int = Field(default=7, ge=0)
+    warn_unread: bool = False
+    daily: bool = True
+    weekly: bool = False
+    monthly: bool = False
+    cron: str = "0 */12 * * *"
+    notify: bool = True
+    top_n: int = Field(default=3, ge=1, le=20)
+    warn: bool = False
+    theme: Literal["auto", "light", "dark"] = "auto"
+    days: Literal[7, 30, 90, 365] = 7
+    view: Literal["cards", "list"] = "cards"
+    favorites: list[str] = []
+    groups: dict[str, str] = {}
+    metrics: list[str] = ["upload", "download", "ratio", "seeding"]
+    order: list[str] = []
+
+
+class CronCheck(BaseModel):
+    valid: bool
+
+
+class Point(BaseModel):
+    day: str
+    upload: float | None = None
+    download: float | None = None
+    seeding: float | None = None
+    size: float | None = None
+    ratio: float | None = None
+    bonus: float | None = None
+    leeching: float | None = None
+    unread: float | None = None
+    up: float | None = None
+    down: float | None = None
+    seed_delta: float | None = None
+    size_delta: float | None = None
+    bonus_delta: float | None = None
+    issue: str = ""
+
+
+class Bucket(BaseModel):
+    label: str
+    count: int = 0
+    size: float = 0
+
+
+class Entry(BaseModel):
+    suggestion: Suggestion | None = None
+    id: str
+    name: str
+    icon: str = ""
+    url: str = ""
+
+
+class Directory(BaseModel):
+    sites: list[Entry]
+
+
+class Site(Entry):
+    retention: Status | None = None
+    _account: str = PrivateAttr(default="")
+    _userid: str = PrivateAttr(default="")
+    _username: str = PrivateAttr(default="")
+    _retention_level: str = PrivateAttr(default="")
+    _community_levels: list[str] = PrivateAttr(default_factory=list)
+    username: str = ""
+    level: str = ""
+    joined: str = ""
+    updated: str = ""
+    reachable: bool | None = None
+    checked_at: str = ""
+    signed_today: bool | None = None
+    alerts: list[str] = []
+    scarcity: list[Bucket] = []
+    history: list[Point] = []
+
+
+class Profile(BaseModel):
+    name: str
+    avatar: str
+
+
+def viewer(user: Any, cfg: Preferences) -> Profile | None:
+    if cfg.privacy or cfg.hide_username:
+        return None
+    name = getattr(user, "name", None)
+    settings = getattr(user, "settings", None)
+    nickname = settings.get("nickname") if isinstance(settings, dict) else None
+    if isinstance(nickname, str) and nickname.strip():
+        name = nickname.strip()
+    avatar = getattr(user, "avatar", None)
+    if not (
+        isinstance(avatar, str)
+        and len(avatar) <= 1048576
+        and re.fullmatch(
+            r"data:image/(?:png|gif|webp|jpeg|ico|x-icon);base64,[A-Za-z0-9+/=]+",
+            avatar,
+        )
+    ):
+        avatar = ""
+    return Profile(name=name if isinstance(name, str) else "", avatar=avatar)
+
+
+class Snapshot(BaseModel):
+    today: str
+    sites: list[Site]
+    profile: Profile | None = None
+
+
+def number(value: Any) -> float | None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not isfinite(value)
+        or value < 0
+    ):
+        return None
+    return float(value)
+
+
+def scarcity(items: Any) -> list[Bucket]:
+    if not isinstance(items, list):
+        return []
+    buckets = [
+        Bucket(label=name)
+        for name in (
+            "0 人",
+            "孤种 · 1 人",
+            "极稀有 · 2–3 人",
+            "稀有 · 4–10 人",
+            "普通 · 11–50 人",
+            "热门 · 51 人及以上",
+        )
+    ]
+    for item in items:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            continue
+        peers, size = map(number, item)
+        if peers is None or not peers.is_integer() or size is None:
+            continue
+        bucket = buckets[sum(peers > cap for cap in (0, 1, 3, 10, 50))]
+        bucket.count += 1
+        bucket.size += size
+    return [b for b in buckets if b.count]
+
+
+def point(row: Any, previous: Point | None) -> Point:
+    p = Point(
+        day=row.updated_day,
+        upload=number(row.upload),
+        download=number(row.download),
+        ratio=number(row.ratio),
+        seeding=number(row.seeding),
+        size=number(row.seeding_size),
+        bonus=number(row.bonus),
+        leeching=number(row.leeching),
+        unread=number(row.message_unread),
+    )
+    if not previous:
+        p.issue = "首次记录"
+    elif date.fromisoformat(p.day) - date.fromisoformat(previous.day) != timedelta(
+        days=1
+    ):
+        p.issue = "跨日缺失"
+    else:
+        for field, delta in [
+            ("upload", "up"),
+            ("download", "down"),
+            ("seeding", "seed_delta"),
+            ("size", "size_delta"),
+            ("bonus", "bonus_delta"),
+        ]:
+            a, b = getattr(previous, field), getattr(p, field)
+            if a is None or b is None:
+                continue
+            if b < a and field in ("upload", "download"):
+                p.issue = "累计流量回退"
+                continue
+            setattr(p, delta, b - a)
+    return p
+
+
+def alerts(site: Site, cfg: Preferences, now: datetime, history: list[Point]) -> None:
+    p = history[-1]
+    limit = cfg.ratios.get(site.id, cfg.min_ratio)
+    if limit > 0 and p.ratio is not None and p.ratio < limit and p.download != 0:
+        site.alerts.append("分享率偏低")
+    if cfg.warn_unread and p.unread:
+        site.alerts.append(f"{int(p.unread)} 条未读消息")
+    if (
+        cfg.stale_hours
+        and (now - datetime.fromisoformat(site.updated)).total_seconds()
+        >= cfg.stale_hours * 3600
+    ):
+        site.alerts.append("数据过期")
+    if (
+        cfg.idle_days
+        and len(history) >= cfg.idle_days
+        and all(r.up == 0 for r in history[-cfg.idle_days :])
+    ):
+        site.alerts.append(f"连续 {cfg.idle_days} 天上传无增长")
+    for label, total, change in [
+        ("做种数", p.seeding, p.seed_delta),
+        ("做种体积", p.size, p.size_delta),
+    ]:
+        if (
+            cfg.drop_percent
+            and total is not None
+            and change is not None
+            and change < 0
+            and -change * 100 >= cfg.drop_percent * (total - change)
+        ):
+            site.alerts.append(f"{label}下降 {-change / (total - change):.0%}")
+
+
+def project(
+    site: Site, rows: list[Any], cfg: Preferences, now: datetime, days: int
+) -> Site:
+    # 日内多条记录只使用最后一次成功采集，不越过账号切换边界。
+    cutoff = now.date() - timedelta(days=max(days, cfg.idle_days))
+    visible = (now.date() - timedelta(days=days - 1)).isoformat()
+    prev = None
+    history: list[Point] = []
+    last = None
+    last_error = ""
+    by_date: dict[str, Any] = {}
+    for row in sorted(
+        rows, key=lambda r: (r.updated_day or "", r.updated_time or "", r.id or 0)
+    ):
+        try:
+            timestamp = datetime.fromisoformat(f"{row.updated_day} {row.updated_time}")
+        except ValueError:
+            continue
+        if timestamp.date() > now.date():
+            continue
+        if row.err_msg or not row.userid:
+            last_error = "最近采集失败"
+            continue
+        last_error = ""
+        if last and row.userid != last.userid:
+            by_date.clear()
+        last = row
+        if timestamp.date() >= cutoff:
+            by_date[row.updated_day] = row
+    if last_error:
+        site.alerts.append(last_error)
+    if not last:
+        site.alerts.append("暂无有效快照")
+        return site
+    if not by_date:
+        by_date[last.updated_day] = last
+    for row in by_date.values():
+        prev = point(row, prev)
+        history.append(prev)
+    site.history = [p for p in history if p.day >= visible] or history[-1:]
+    site.updated = f"{last.updated_day} {last.updated_time}"
+    if cfg.retention:
+        site._userid = str(last.userid)
+        site._username = str(last.username or "")
+        age = now - datetime.fromisoformat(site.updated)
+        if not last_error and timedelta(0) <= age <= timedelta(
+            hours=cfg.stale_hours or 24
+        ):
+            site._retention_level = last.user_level or ""
+    if not cfg.privacy:
+        site.username = "" if cfg.hide_username else last.username or ""
+        site.level = last.user_level or ""
+        site.joined = last.join_at or ""
+    site.scarcity = scarcity(last.seeding_info)
+    alerts(site, cfg, now, history)
+    return site
+
+
+def cached_icon(oper: SiteOper, domain: str) -> str:
+    try:
+        raw = getattr(oper.get_icon_by_domain(domain), "base64", None)
+    except (
+        SQLAlchemyError,
+        RuntimeError,
+        ValueError,
+        TypeError,
+        OverflowError,
+        AttributeError,
+    ):
+        return ""
+    if not isinstance(raw, str) or not raw or len(raw) > 1048576:
+        return ""
+    # MoviePilot 保存的站标通常为 image/ico，也兼容旧记录中的裸 Base64。
+    icon = "".join(raw.split())
+    if not icon.startswith("data:"):
+        icon = f"data:image/png;base64,{icon}"
+    if not re.fullmatch(
+        r"data:image/(?:png|gif|webp|jpeg|jpg|ico|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/]+={0,2}",
+        icon,
+        re.IGNORECASE,
+    ):
+        return ""
+    return icon.replace("data:image/ico;", "data:image/x-icon;")
+
+
+def homepage(raw: Any) -> str:
+    """只向工作台提供站点首页，不透传路径、查询参数或登录信息。"""
+    if not isinstance(raw, str) or "\\" in raw:
+        return ""
+    try:
+        url = urlsplit(raw.strip())
+        host = url.hostname
+        port = url.port
+    except ValueError:
+        return ""
+    if (
+        url.scheme not in ("http", "https")
+        or not host
+        or url.username is not None
+        or any(c.isspace() for c in host)
+    ):
+        return ""
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{url.scheme}://{host}{f':{port}' if port is not None else ''}/"
+
+
+def entries(oper: SiteOper, cfg: Preferences) -> Iterator[tuple[Entry, str]]:
+    for i, s in enumerate(sorted(oper.list_active(), key=lambda s: s.id), 1):
+        if s.domain and s.id is not None:
+            yield (
+                Entry(
+                    id=str(s.id),
+                    name=f"站点 {i}" if cfg.privacy else s.name or s.domain,
+                    url="" if cfg.privacy else homepage(getattr(s, "url", None)),
+                ),
+                s.domain,
+            )
+
+
+def access_records(oper: SiteOper) -> dict[str, tuple[bool, str]]:
+    # API 工作线程复用宿主事件循环。后台调度线程没有 AnyIO 令牌。
+    try:
+        try:
+            records = from_thread.run(oper.async_list_statistics)
+        except NoEventLoopError:
+            records = run(oper.async_list_statistics)
+    except (RuntimeError, SQLAlchemyError, AttributeError, TypeError):
+        return {}
+    result = {}
+    for record in records:
+        if (
+            not record.domain
+            or record.lst_state not in (0, 1)
+            or not record.lst_mod_date
+        ):
+            continue
+        try:
+            checked = datetime.fromisoformat(record.lst_mod_date)
+        except (ValueError, TypeError):
+            continue
+        result[record.domain] = (
+            record.lst_state == 0,
+            checked.strftime("%Y-%m-%d %H:%M:%S"),
+        )
+    return result
+
+
+def collect(cfg: Preferences, days: int = 365) -> Snapshot:
+    now = datetime.now(UTC).astimezone().replace(tzinfo=None)
+    sites = []
+    oper = SiteOper()
+    access = access_records(oper)
+    # 按站释放历史中的做种明细，避免把全站所有历史明细同时留在内存中。
+    for entry, domain in entries(oper, cfg):
+        if entry.id in cfg.excluded:
+            continue
+        site = Site(**entry.model_dump())
+        try:
+            project(site, oper.get_userdata_by_domain(domain), cfg, now, days)
+        except (
+            SQLAlchemyError,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            OverflowError,
+            AttributeError,
+        ):
+            site = Site(**entry.model_dump(), alerts=["读取站点快照失败"])
+        if site._userid:
+            site._account = fingerprint(site.id, domain.lower(), site._userid)
+        if cfg.retention and cfg.retention_community:
+            reference = suggestion(domain)
+            if reference:
+                site._community_levels = reference.levels
+        if domain in access:
+            site.reachable, site.checked_at = access[domain]
+        if not cfg.privacy:
+            site.icon = cached_icon(oper, domain)
+        sites.append(site)
+    return Snapshot(today=now.date().isoformat(), sites=sites)

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+  <title id="title">站点数仓 · SiteInsights</title>
+  <rect x="2" y="2" width="508" height="508" rx="116" fill="#FFFFFF" stroke="#E1EBE9" stroke-width="4"/>
+  <path fill="#23B69D" d="M72 345Q72 362 87 370L233 448Q256 460 279 448L425 370Q440 362 440 345V334Q440 320 427 327L279 406Q256 418 233 406L85 327Q72 320 72 334Z"/>
+  <path fill="#009781" d="M72 272Q72 289 87 297L233 375Q256 387 279 375L425 297Q440 289 440 272V261Q440 247 427 254L279 333Q256 345 233 333L85 254Q72 247 72 261Z"/>
+  <path fill="#00665C" d="M233 68Q256 56 279 68L427 147Q457 163 457 184T427 221L279 300Q256 312 233 300L85 221Q55 205 55 184T85 147Z"/>
+  <path fill="none" stroke="#FFFFFF" stroke-width="35" stroke-linecap="round" d="M194 210V184M256 210V135M318 210V160"/>
+</svg>

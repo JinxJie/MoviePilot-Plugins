@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>站点数仓 · 模拟数据预览</title>
+    <style>
+      body {
+        margin: 0;
+        background: #070915;
+      }
+      #preview {
+        max-width: 1260px;
+        margin: auto;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="preview"></div>
+    <button
+      id="reopen"
+      hidden
+      style="margin: 2rem; padding: 12px 22px; border-radius: 24px; cursor: pointer"
+      onclick="location.reload()"
+    >
+      重新打开站点数仓
+    </button>
+    <script type="module">
+      const query = new URLSearchParams(location.search);
+      const built = query.has('built');
+      const surface = query.get('surface') || 'Page';
+      if (query.has('app')) {
+        Object.assign(document.documentElement.dataset, {
+          mpShellPlatform: 'ios',
+          mpShellTheme: query.get('app') || 'dark',
+          mpShellSurface: 'dataPage',
+        });
+        document.documentElement.style.setProperty('--mp-safe-bottom', '26px');
+      }
+      const today = '2026-12-14';
+      const gb = 1024 ** 3;
+      function demoIcon(index) {
+        const colors = ['#067e9f', '#238158', '#448ee5', '#6554b1', '#e07838', '#168975'];
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 64;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = colors[index];
+        ctx.fillRect(0, 0, 64, 64);
+        ctx.fillStyle = 'white';
+        ctx.font = 'bold 37px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(['≈', '▲', '☀', '◈', '◒', '❖'][index], 32, 33);
+        return canvas.toDataURL();
+      }
+      const sites = ['海湾', '松林', '晴空', '白鲸', '岛屿', '竹影'].map((name, j) => {
+        let upload = (86 - j * 8) * gb * 1024,
+          download = (6 + j) * gb * 1024;
+        const history = Array.from({ length: 365 }, (_, i) => {
+          const day = new Date(Date.parse(today) - (364 - i) * 86400000).toISOString().slice(0, 10);
+          const up = Math.round((180 * (1 + Math.sin(i * 3.74 + j * 2.45))) / (j + 1)) * gb;
+          const down = (7 + ((i * (j + 1)) % 31)) * gb;
+          upload += up;
+          download += down;
+          return {
+            day,
+            up,
+            down,
+            upload,
+            download,
+            ratio: upload / download,
+            seeding: 720 + 80 * j + i,
+            size: (10000 + j * 110 + i * 4) * gb,
+            seed_delta: 1,
+            size_delta: 4 * gb,
+            bonus: 12540 + 32 * i,
+            bonus_delta: 32,
+            leeching: 2,
+            unread: 0,
+            issue: '',
+          };
+        });
+        return {
+          id: String(j + 1),
+          name,
+          history,
+          username: 'demo',
+          level: 'Power User',
+          joined: '2022-05-12',
+          updated: today + ' 15:23:00',
+          reachable: j === 5 ? null : j !== 2,
+          checked_at: j === 5 ? '' : today + ` 15:2${j}:00`,
+          alerts: [],
+          signed_today: [true, false, true, null, true, false][j],
+          url: ['https://example.com/', 'https://example.org/', 'https://example.net/'][j % 3],
+          icon: demoIcon(j),
+          scarcity: [
+            { label: '孤种 · 1 人', count: 10 + j, size: 200 * gb },
+            { label: '普通 · 11–50 人', count: 92 + j, size: 760 * gb },
+          ],
+        };
+      });
+      let cfg = {};
+      if (query.has('retention')) {
+        const examples = [
+          ['overdue', '已超期 2 天', -2],
+          ['today', '今日到期', 0],
+          ['soon', '剩余 3 天', 3],
+          ['pending', '待确认', null],
+          ['ok', '剩余 22 天', 22],
+          ['exempt', '免定期登录', null],
+        ];
+        cfg = { retention: true, retention_rules: {} };
+        sites.forEach((site, i) => {
+          const [state, label, remaining] = examples[i];
+          const day = (n) => new Date(Date.parse(today) + n * 86400000).toISOString().slice(0, 10);
+          cfg.retention_rules[site.id] = {
+            enabled: true,
+            days: 30,
+            periods: {},
+            exempt: state === 'exempt' ? ['Power User'] : [],
+          };
+          site.retention = {
+            state,
+            label,
+            remaining,
+            days: 30,
+            revision: state === 'exempt' ? '' : 'preview',
+            reason: '模拟数据',
+            source: remaining === null ? '' : '手动确认',
+            last: remaining === null ? '' : day(remaining - 30),
+            due: remaining === null ? '' : day(remaining),
+          };
+        });
+      }
+      const api = {
+        async get(path) {
+          const visible = sites.map((s) =>
+            cfg.privacy
+              ? {
+                  ...s,
+                  icon: '',
+                  url: '',
+                  name: `站点 ${s.id}`,
+                  username: '',
+                  level: '',
+                  joined: '',
+                }
+              : { ...s, username: cfg.hide_username ? '' : s.username },
+          );
+          if (path.includes('/attendance?')) {
+            const site_id = new URLSearchParams(path.split('?')[1]).get('site_id');
+            return {
+              site_id,
+              today,
+              signed_today: visible.find((site) => site.id === site_id)?.signed_today ?? null,
+            };
+          }
+          if (path.includes('/check-cron?')) {
+            const cron = new URLSearchParams(path.split('?')[1]).get('cron') || '';
+            return { valid: cron.trim().split(/\s+/).length === 5 };
+          }
+          if (path.endsWith('/directory')) return { sites: visible };
+          if (path.endsWith('/preferences')) return cfg;
+          return {
+            today,
+            profile: cfg.privacy || cfg.hide_username ? null : { name: 'Alex', avatar: '' },
+            sites: visible.filter((s) => !cfg.excluded?.includes(s.id)),
+          };
+        },
+        async post(path, { site_id, day }) {
+          const site = sites.find((item) => item.id === site_id);
+          if (path.endsWith('/refresh-login')) {
+            if (!site?.retention || query.has('profile-fail')) {
+              return {
+                saved: false,
+                message: '个人中心未显示明确的最近登录日期，请手动补录。',
+              };
+            }
+            day = day || new Date(Date.parse(today) - 12 * 86400000).toISOString().slice(0, 10);
+            const remaining = 30 + (Date.parse(day) - Date.parse(today)) / 86400000;
+            Object.assign(site.retention, {
+              state:
+                remaining < 0 ? 'overdue' : !remaining ? 'today' : remaining <= 7 ? 'soon' : 'ok',
+              last: day,
+              due: new Date(Date.parse(day) + 30 * 86400000).toISOString().slice(0, 10),
+              source: '站点个人中心',
+              reason: '从站点个人中心读取',
+              remaining,
+              label:
+                remaining < 0
+                  ? `已超期 ${-remaining} 天`
+                  : remaining
+                    ? `剩余 ${remaining} 天`
+                    : '今日到期',
+            });
+            return { saved: true, last_login: day, message: '已读取站点个人中心的最近登录日期。' };
+          }
+          if (!site || !day) return { saved: false, message: '请选择登录日期。' };
+          const remaining = 30 + (Date.parse(day) - Date.parse(today)) / 86400000;
+          Object.assign(site.retention, {
+            state:
+              remaining < 0 ? 'overdue' : !remaining ? 'today' : remaining <= 7 ? 'soon' : 'ok',
+            last: day,
+            due: new Date(Date.parse(day) + 30 * 86400000).toISOString().slice(0, 10),
+            source: '手动确认',
+            remaining,
+            label:
+              remaining < 0
+                ? `已超期 ${-remaining} 天`
+                : remaining
+                  ? `剩余 ${remaining} 天`
+                  : '今日到期',
+          });
+          return { saved: true, message: '已记录模拟登录' };
+        },
+        async put(_, next) {
+          cfg = next;
+          return { success: true, message: '', data: null };
+        },
+      };
+      let vue, component;
+      if (built) {
+        const asset = (name) => new URL('./assets/' + name, location.href).href;
+        vue = await import(/* @vite-ignore */ asset('__federation_shared_vue.js'));
+        const remote = await import(/* @vite-ignore */ asset('remoteEntry.js'));
+        remote.init({ vue: { [vue.version]: { get: async () => () => vue } } });
+        component = (await remote.get('./' + surface))();
+      } else {
+        vue = await import('vue');
+        component = (await import('./src/components/AppPage.vue')).default;
+      }
+      const app = vue.createApp(component, {
+        api,
+        pluginId: 'SiteInsights',
+        dashboardKey: 'large',
+        initialConfig: cfg,
+        onClose:
+          query.has('app') || surface === 'AppPage'
+            ? undefined
+            : () => {
+                app.unmount();
+                document.getElementById('reopen').hidden = false;
+              },
+      });
+      app.mount('#preview');
+    </script>
+  </body>
+</html>

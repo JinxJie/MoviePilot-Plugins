@@ -1,0 +1,274 @@
+export type Metric = 'up' | 'down' | 'net' | 'both' | 'size' | 'seeding' | 'ratio' | 'bonus';
+export const labels = {
+  upload: '累计上传',
+  download: '累计下载',
+  size: '做种体积',
+  seeding: '做种数量',
+  up: '今日上传',
+  down: '今日下载',
+  net: '今日净上传',
+  ratio: '综合分享率',
+  leeching: '下载中',
+  unread: '未读消息',
+  count: '站点数量',
+};
+export type Tile = keyof typeof labels;
+export type Point = { day: string; issue: string } & Record<
+  | 'upload'
+  | 'download'
+  | 'ratio'
+  | 'seeding'
+  | 'size'
+  | 'bonus'
+  | 'leeching'
+  | 'unread'
+  | 'up'
+  | 'down'
+  | 'seed_delta'
+  | 'size_delta'
+  | 'bonus_delta',
+  number | null
+>;
+export interface RetentionRule {
+  enabled: boolean;
+  days: number | null;
+  exempt: string[];
+  periods: Record<string, number>;
+  no_community?: boolean;
+}
+export interface Retention {
+  state: 'unconfigured' | 'disabled' | 'pending' | 'exempt' | 'ok' | 'soon' | 'today' | 'overdue';
+  days: number | null;
+  remaining: number | null;
+  last: string;
+  due: string;
+  source: string;
+  reason: string;
+  revision: string;
+  label: string;
+}
+export interface Entry {
+  id: string;
+  name: string;
+  icon?: string;
+  url?: string;
+  suggestion?: { definition: string; levels: string[] } | null;
+}
+export interface Site {
+  retention?: Retention | null;
+  id: string;
+  name: string;
+  icon: string;
+  url?: string;
+  signed_today?: boolean | null;
+  username: string;
+  level: string;
+  joined: string;
+  updated: string;
+  reachable?: boolean | null;
+  checked_at?: string;
+  alerts: string[];
+  scarcity: { label: string; count: number; size: number }[];
+  history: Point[];
+}
+export type Profile = { name: string; avatar: string };
+export type Snapshot = { today: string; sites: Site[]; profile?: Profile | null };
+export interface HostSdk {
+  readonly apiVersion: number;
+  supports(capability: string): boolean;
+  readonly environment?: {
+    getSnapshot(): { theme: 'light' | 'dark' };
+    subscribe(listener: (state: { theme: 'light' | 'dark' }) => void): () => void;
+  };
+}
+export interface Host {
+  api: {
+    get(path: string): Promise<unknown>;
+    put(path: string, data: Config): Promise<unknown>;
+    post?(
+      path: string,
+      data: { site_id: string; day: string; revision: string } | { site_id: string },
+    ): Promise<unknown>;
+  };
+  pluginId: string;
+  hostSdk?: HostSdk;
+}
+export const defaults = {
+  enabled: false,
+  retention: false,
+  retention_notify: false,
+  retention_period: 30,
+  retention_community: false,
+  retention_time: '09:00',
+  retention_days: [7, 3, 1],
+  retention_rules: {} as Record<string, RetentionRule>,
+  excluded: [] as string[],
+  privacy: false,
+  hide_username: false,
+  stale_hours: 24,
+  min_ratio: 1,
+  ratios: {} as Record<string, number>,
+  drop_percent: 30,
+  idle_days: 7,
+  warn_unread: false,
+  daily: true,
+  weekly: false,
+  monthly: false,
+  cron: '0 */12 * * *',
+  notify: true,
+  top_n: 3,
+  warn: false,
+  theme: 'auto',
+  days: 7,
+  view: 'cards',
+  favorites: [] as string[],
+  groups: {} as Record<string, string>,
+  metrics: ['upload', 'download', 'ratio', 'seeding'] as Tile[],
+  order: [] as string[],
+};
+export type Config = typeof defaults;
+export function settings(input?: Partial<Config>): Config {
+  const cfg = JSON.parse(JSON.stringify({ ...defaults, ...input })) as Config;
+  for (const [id, rule] of Object.entries(cfg.retention_rules)) {
+    cfg.retention_rules[id] = {
+      enabled: rule.enabled ?? true,
+      days: rule.days ?? null,
+      exempt: rule.exempt ?? [],
+      periods: rule.periods ?? {},
+      no_community: rule.no_community ?? false,
+    };
+  }
+  cfg.metrics = cfg.metrics.filter((k) => Object.hasOwn(labels, k));
+  if (!cfg.metrics.length) cfg.metrics = [...defaults.metrics];
+  return cfg;
+}
+export function payload<T>(raw: unknown): T {
+  if (raw && typeof raw === 'object' && 'success' in raw) {
+    if (raw.success !== true) throw Error('操作未成功');
+    return ('data' in raw ? raw.data : null) as T;
+  }
+  return raw as T;
+}
+export async function load(host: Host, days = 365) {
+  const path = `plugin/${host.pluginId}`;
+  const [res, pref] = await Promise.all([
+    host.api.get(`${path}/snapshot?days=${days}`),
+    host.api.get(`${path}/preferences`),
+  ]);
+  const data = payload<Snapshot>(res),
+    config = payload<Config>(pref);
+  if (!data?.today || !Array.isArray(data.sites) || !config || typeof config !== 'object')
+    throw Error('数据不可用');
+  if (config.privacy) {
+    data.sites = data.sites.map((s) => ({
+      ...s,
+      level: '',
+      username: '',
+      icon: '',
+      url: '',
+      retention: s.retention && { ...s.retention, reason: '', source: '' },
+    }));
+  }
+  return { data, config: settings(config) };
+}
+export function homepage(raw?: string) {
+  if (!raw) return;
+  try {
+    const url = new URL(raw);
+    if (['https:', 'http:'].includes(url.protocol) && !url.username && !url.password)
+      return `${url.origin}/`;
+  } catch {
+    return undefined;
+  }
+}
+export function range(end: string, count: number) {
+  const t = Date.parse(end);
+  if (!Number.isFinite(t)) return [];
+  return Array.from({ length: count }, (_, i) =>
+    new Date(t - (count - 1 - i) * 86400000).toISOString().slice(0, 10),
+  );
+}
+export function fmt(n: number | null, metric: Metric = 'up', signed = false) {
+  if (n == null || !Number.isFinite(n)) return '—';
+  const sign = signed && n > 0 ? '+' : '';
+  if (metric === 'ratio') return sign + n.toFixed(2);
+  if (metric === 'seeding' || metric === 'bonus')
+    return sign + n.toLocaleString('zh-CN', { maximumFractionDigits: 2 });
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB'];
+  let i = 0;
+  while (Math.abs(n) >= 1024 && i < units.length - 1) {
+    i++;
+    n /= 1024;
+  }
+  return `${sign}${Number(n.toFixed(i ? 2 : 0))} ${units[i]}`;
+}
+export function sum(values: (number | null)[]) {
+  const valid = values.filter((x): x is number => x != null && Number.isFinite(x));
+  return valid.length ? valid.reduce((a, b) => a + b, 0) : null;
+}
+export function value(p: Point | undefined, m: Metric): number | null {
+  if (!p) return null;
+  if (m === 'net') return p.up != null && p.down != null ? p.up - p.down : null;
+  return p[m === 'both' ? 'up' : m];
+}
+function aggregate(points: Point[], m: Metric) {
+  if (m !== 'ratio') return sum(points.map((p) => value(p, m)));
+  const valid = points.filter((p) => p.download != null && p.upload != null);
+  const d = sum(valid.map((p) => p.download));
+  return d ? (sum(valid.map((p) => p.upload)) ?? 0) / d : null;
+}
+export function series(sites: Site[], days: string[], m: Metric) {
+  const byDay = new Map<string, Point[]>();
+  for (const s of sites)
+    for (const p of s.history) {
+      let group = byDay.get(p.day);
+      if (!group) {
+        group = [];
+        byDay.set(p.day, group);
+      }
+      group.push(p);
+    }
+  return days.map((day) => aggregate(byDay.get(day) ?? [], m));
+}
+export function daily(site: Site, day: string) {
+  return site.history.find((p) => p.day === day);
+}
+export function score(site: Site, days: string[], m: Metric) {
+  if (!days.length) return null;
+  if (['size', 'seeding', 'ratio', 'bonus'].includes(m))
+    return value(daily(site, days[days.length - 1]), m);
+  return sum(
+    site.history
+      .filter((p) => p.day >= days[0] && p.day <= days[days.length - 1])
+      .map((p) => value(p, m)),
+  );
+}
+export function tile(sites: Site[], day: string, k: Tile, latest = false) {
+  const metric: Metric =
+    k === 'download'
+      ? 'down'
+      : k === 'upload'
+        ? 'up'
+        : ['count', 'leeching', 'unread'].includes(k)
+          ? 'seeding'
+          : (k as Metric);
+  const points = sites
+    .map((s) => (latest ? s.history.at(-1) : daily(s, day)))
+    .filter((p): p is Point => !!p);
+  const current = points.filter((p) => p.day === day);
+  const n =
+    k === 'count'
+      ? sites.length
+      : ['net', 'up', 'down'].includes(k)
+        ? aggregate(current, metric)
+        : k === 'ratio'
+          ? aggregate(points, k)
+          : sum(points.map((p) => p[k as keyof Omit<Point, 'day' | 'issue'>]));
+  const diff = (
+    { upload: 'up', download: 'down', size: 'size_delta', seeding: 'seed_delta' } as const
+  )[k as 'upload' | 'download' | 'size' | 'seeding'];
+  return { metric, n, diff: diff ? sum(current.map((p) => p[diff])) : null };
+}
+export function tone(n: number | null) {
+  return n == null || n === 0 ? '' : n > 0 ? 'si-pos' : 'si-neg';
+}
