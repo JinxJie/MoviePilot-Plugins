@@ -33,16 +33,32 @@ const sites = ['海湾', '松林', '晴空'].map((name, i) => ({
     },
   ],
 }));
-async function render(privacy = false) {
+async function render(privacy = false, profileActivity: Record<string, string> = {}, rows = sites) {
   const api = {
-    get: vi.fn(async (path: string) =>
-      path.endsWith('/preferences')
-        ? settings({ privacy })
-        : { today, sites, profile: { name: 'Alex', avatar: '' } },
-    ),
+    get: vi.fn(async (path: string) => {
+      if (path.endsWith('/preferences')) return settings({ privacy });
+      if (path.includes('/profile?')) {
+        const site_id = new URLSearchParams(path.split('?')[1]).get('site_id') ?? '';
+        return {
+          site_id,
+          today,
+          ok: true,
+          updated: false,
+          last_login: '',
+          last_at: profileActivity[site_id] ?? '',
+          parked: null,
+          checked_at: `${today} 12:00:00`,
+          message: '站点个人中心',
+        };
+      }
+      return { today, sites: rows, profile: { name: 'Alex', avatar: '' } };
+    }),
     put: vi.fn(),
   };
-  const wrapper = mount(AppPage, { props: { pluginId: 'Demo', api } });
+  const wrapper = mount(AppPage, {
+    props: { pluginId: 'Demo', api },
+    global: { stubs: { teleport: true } },
+  });
   await flushPromises();
   return wrapper;
 }
@@ -89,8 +105,100 @@ describe('站点总览', () => {
       w.unmount();
     }
   });
-  it('仅核验当前页，忽略旧页面返回', async () => {
+  it('站点状态卡片不翻页，弹窗展示全部站点并支持筛选与搜索', async () => {
     const rows = Array.from({ length: 7 }, (_, i) => ({
+      ...sites[0],
+      id: String(i + 1),
+      name: `站点${i + 1}`,
+      icon: '',
+      joined: '',
+      updated: '',
+      history: [],
+    }));
+    const get = vi.fn(async (path: string) => {
+      const site_id = new URLSearchParams(path.split('?')[1]).get('site_id') ?? '';
+      if (path.includes('/attendance?')) return { site_id, today, signed_today: true };
+      return {
+        site_id,
+        today,
+        ok: true,
+        updated: false,
+        last_login: '',
+        last_at: `${today} 09:00:00`,
+        parked: null,
+        checked_at: `${today} 12:00:00`,
+        message: '站点个人中心',
+      };
+    });
+    const w = mount(SiteStatus, {
+      props: { sites: rows, today, api: { get, put: vi.fn() }, pluginId: 'Demo' },
+    });
+    try {
+      expect(w.findAll('.status-actions button').map((b) => b.text())).not.toContain('下一页');
+      expect(w.findAll('.status-row:not(.status-head)')).toHaveLength(6);
+      await w.get('.si-row > button').trigger('click');
+      expect(w.emitted('more')).toHaveLength(1);
+    } finally {
+      w.unmount();
+    }
+    const app = await render(false, {}, rows);
+    try {
+      await app.get('.si-status .si-row > button').trigger('click');
+      const dialog = app.get('[role="dialog"]');
+      expect(dialog.text()).toContain('站点状态');
+      expect(dialog.findAll('.status-row:not(.status-head)')).toHaveLength(7);
+      expect(dialog.text()).not.toContain('下一页');
+      expect(app.get('.si-root').classes()).toContain('si-dialog-open');
+      const search = dialog.get('input[aria-label="搜索站点"]');
+      await search.setValue('站点7');
+      expect(dialog.findAll('.status-row:not(.status-head)')).toHaveLength(1);
+      expect(dialog.text()).toContain('显示 1 / 1 站');
+      await dialog.get('button[aria-label="关闭站点状态"]').trigger('click');
+      expect(app.find('[role="dialog"]').exists()).toBe(false);
+      expect(app.get('.si-root').classes()).not.toContain('si-dialog-open');
+    } finally {
+      app.unmount();
+    }
+  });
+  it('个人中心读取失败时显示原因，并保留站点最近动向兜底', async () => {
+    const rows = Array.from({ length: 2 }, (_, i) => ({
+      ...sites[0],
+      id: String(i + 1),
+      name: `站点${i + 1}`,
+      icon: '',
+      joined: '',
+      updated: '',
+      history: [],
+    }));
+    const get = vi.fn(async (path: string) => {
+      const site_id = new URLSearchParams(path.split('?')[1]).get('site_id') ?? '';
+      if (path.includes('/attendance?')) return { site_id, today, signed_today: null };
+      return {
+        site_id,
+        today,
+        ok: false,
+        updated: false,
+        last_login: '',
+        last_at: '',
+        parked: null,
+        checked_at: `${today} 12:00:00`,
+        message: site_id === '1' ? '站点登录状态已失效，请更新站点 Cookie 或手动补录。' : '',
+      };
+    });
+    const w = mount(SiteStatus, {
+      props: { sites: rows, today, api: { get, put: vi.fn() }, pluginId: 'Demo' },
+    });
+    try {
+      await flushPromises();
+      const badges = w.findAll('.status-badge');
+      expect(badges.map((el) => el.text())).toEqual(['登录失效', '读取失败']);
+      expect(badges[0].attributes('title')).toContain('登录状态已失效');
+    } finally {
+      w.unmount();
+    }
+  });
+  it('核验全部站点时强制刷新所有分页的签到与个人中心', async () => {
+    const rows = Array.from({ length: 12 }, (_, i) => ({
       ...sites[0],
       id: String(i + 1),
       icon: '',
@@ -98,25 +206,38 @@ describe('站点总览', () => {
       updated: '',
       history: [],
     }));
-    let resolve!: (result: unknown) => void;
-    const slow = new Promise<unknown>((done) => {
-      resolve = done;
+    const get = vi.fn(async (path: string) => {
+      const site_id = new URLSearchParams(path.split('?')[1]).get('site_id') ?? '';
+      if (path.includes('/attendance?')) return { site_id, today, signed_today: true };
+      if (path.includes('/profile?'))
+        return {
+          site_id,
+          today,
+          ok: true,
+          updated: false,
+          last_login: '',
+          last_at: `${today} 09:00:00`,
+          parked: null,
+          checked_at: `${today} 12:00:00`,
+          message: '站点个人中心',
+        };
+      return null;
     });
-    const get = vi.fn(async (path: string) =>
-      path.endsWith('=7') ? { site_id: '7', today, signed_today: true } : slow,
-    );
     const w = mount(SiteStatus, {
       props: { sites: rows, today, api: { get, put: vi.fn() }, pluginId: 'Demo' },
     });
     try {
-      expect(get).toHaveBeenCalledTimes(3);
-      expect(w.get('.status-sign').text()).toBe('核验中');
-      await w.findAll('.status-actions button')[2].trigger('click');
       await flushPromises();
-      resolve({ site_id: '1', today, signed_today: false });
+      expect(w.findAll('.status-row:not(.status-head)')).toHaveLength(6);
+      const all = w.findAll('.status-actions button').find((b) => b.text() === '核验全部站点')!;
+      await all.trigger('click');
       await flushPromises();
-      expect(get).toHaveBeenCalledTimes(4);
-      expect(w.get('.status-sign').text()).toBe('已签到');
+      const refresh = get.mock.calls
+        .map(([path]) => String(path))
+        .filter((path) => path.includes('refresh=true'));
+      expect(refresh.filter((path) => path.includes('/attendance?'))).toHaveLength(12);
+      expect(refresh.filter((path) => path.includes('/profile?'))).toHaveLength(12);
+      expect(new Set(refresh.map((path) => path.match(/site_id=(\d+)/)?.[1]))).toHaveLength(12);
     } finally {
       w.unmount();
     }
@@ -130,6 +251,8 @@ describe('站点总览', () => {
       expect(labels[1].classes()).toContain('si-pos');
       expect(labels[2].classes()).toContain('si-muted');
       expect(w.find('button a.si-icon').exists()).toBe(false);
+      expect(w.findAll('.si-legend .si-amount')).toHaveLength(3);
+      expect(w.get('.si-legend .si-amount').text()).toMatch(/B$/);
       const link = w.get('.si-status a.si-icon');
       expect(link.attributes()).toMatchObject({
         href: 'https://site0.invalid/',
@@ -230,16 +353,98 @@ describe('站点总览', () => {
       w.unmount();
     }
   });
-  it('以双曲线展示，切换排行并跟随选中日期，不把缺失积分排为零', async () => {
+  it('周期选项为当天、7 天、30 天、一年和自定义', async () => {
     const w = await render();
+    try {
+      const buttons = w.findAll('.si-intro .si-segment button');
+      expect(buttons.map((b) => b.text())).toEqual(['当天', '7 天', '30 天', '一年', '自定义']);
+      await buttons[0].trigger('click');
+      expect(buttons[0].attributes('aria-pressed')).toBe('true');
+      expect(w.find('[role="slider"]').exists()).toBe(true);
+    } finally {
+      w.unmount();
+    }
+  });
+  it('全部站点在独立弹窗展示，不拉长排行卡片', async () => {
+    const rows = Array.from({ length: 7 }, (_, i) => ({
+      ...sites[i % 3],
+      id: String(i + 1),
+      name: `站点${i + 1}`,
+      icon: '',
+      joined: '',
+      updated: '',
+    }));
+    const w = await render(false, {}, rows);
+    try {
+      expect(w.get('.si-ranking').findAll('.si-rank')).toHaveLength(5);
+      expect(w.find('[role="dialog"]').exists()).toBe(false);
+      await w.get('.si-ranking .si-more').trigger('click');
+      const dialog = w.get('[role="dialog"]');
+      expect(dialog.text()).toContain('全部站点排行');
+      expect(dialog.text()).toContain('上传量');
+      expect(dialog.findAll('.si-rank')).toHaveLength(7);
+      expect(w.get('.si-ranking').findAll('.si-rank')).toHaveLength(5);
+      expect(w.get('.si-root').classes()).toContain('si-dialog-open');
+      await dialog.get('button[aria-label="关闭站点排行"]').trigger('click');
+      expect(w.find('[role="dialog"]').exists()).toBe(false);
+      expect(w.get('.si-root').classes()).not.toContain('si-dialog-open');
+    } finally {
+      w.unmount();
+    }
+  });
+  it('流量占比在独立弹窗展示全部站点，不聚合其他站点', async () => {
+    const rows = Array.from({ length: 7 }, (_, i) => ({
+      ...sites[i % 3],
+      id: String(i + 1),
+      name: `站点${i + 1}`,
+      icon: '',
+      joined: '',
+      updated: '',
+      history: [
+        {
+          day: today,
+          up: (i + 1) * 10,
+          down: 1,
+          upload: (i + 1) * 100,
+          download: 10,
+          ratio: i + 1,
+          seeding: 1,
+          size: 1,
+          bonus: 0,
+        },
+      ],
+    }));
+    const w = await render(false, {}, rows);
+    try {
+      const panel = w.get('.si-panel');
+      expect(panel.findAll('.si-legend .si-analysis-row')).toHaveLength(5);
+      await panel.get('.si-more').trigger('click');
+      const dialog = w.get('[role="dialog"]');
+      expect(dialog.text()).toContain('流量占比');
+      expect(dialog.findAll('.si-legend .si-analysis-row')).toHaveLength(7);
+      expect(dialog.text()).not.toContain('其他');
+      await dialog.get('button[aria-label="关闭流量占比"]').trigger('click');
+      expect(w.find('[role="dialog"]').exists()).toBe(false);
+    } finally {
+      w.unmount();
+    }
+  });
+  it('以双曲线展示，切换排行并跟随选中日期，不把缺失积分排为零', async () => {
+    const w = await render(false, {
+      1: `${today} 09:12:00`,
+      2: '2026-12-13 21:30:00',
+    });
     try {
       expect(w.get('h1').text()).toContain('Alex');
       expect(w.findAll('.si-tile')).toHaveLength(4);
       expect(w.get('.si-tiles').text()).toContain('综合分享率');
       expect(w.findAll('.si-plot path')).toHaveLength(2);
-      expect(w.get('.si-status').text()).toContain('访问成功');
-      expect(w.get('.si-status').text()).toContain('访问失败');
-      expect(w.get('.si-status').text()).toContain('未知');
+      expect(w.get('.si-status .status-head').text()).toContain('最近动向');
+      expect(w.findAll('.si-status .status-badge').map((el) => el.text())).toEqual([
+        '今天 09:12',
+        '昨天 21:30',
+        '未读取',
+      ]);
       const metric = w.get('[aria-label="排行指标"]');
       await metric.setValue('bonus');
       expect(w.findAll('.si-rank')).toHaveLength(2);

@@ -1,7 +1,10 @@
 """仅从站内公开的规则条款提取保号依据，不保存页面或判断账号状态。"""
 
 import re
+from collections.abc import Callable
 from contextlib import closing
+from contextvars import ContextVar
+from enum import StrEnum
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
@@ -30,7 +33,49 @@ class Official(BaseModel):
     sources: list[Evidence] = []
 
 
+class _Issue(StrEnum):
+    NETWORK = "网络请求失败"
+    LOGIN = "请核对登录状态"
+    FORBIDDEN = "HTTP 403，访问被拒绝"
+    MISSING = "HTTP 404，页面不存在"
+    REDIRECT = "页面发生跳转"
+    HTTP = "响应状态异常"
+    PAGE = "页面无法解析"
+
+
 _TITLES = ("保号公告", "站规", "FAQ", "用户等级")
+_BAD_SITE = "站点缺少有效的 HTTPS 地址"
+_NO_LOGIN = "缺少站点登录信息"
+_NO_TERMS = "未识别到有效保号条款"
+_READ_ERROR = "站规核验异常"
+_READ_EXCEPTIONS = (OSError, ValueError, TypeError, RuntimeError, etree.LxmlError)
+_SAFE_REASONS = frozenset(
+    f"{title}读取失败（{issue}）" for title in ("首页", *_TITLES) for issue in _Issue
+) | {_BAD_SITE, _NO_LOGIN, _NO_TERMS, _READ_ERROR}
+_reason: ContextVar[str | None] = ContextVar("official_failure", default=None)
+
+
+def safe_failure_reason(value: object) -> str:
+    return value if isinstance(value, str) and value in _SAFE_REASONS else ""
+
+
+def read_with_reason(
+    site: Any, reader: Callable[[Any], Official | None]
+) -> tuple[Official | None, str]:
+    """仍调用原单参入口，只在本次核验期间捕获固定分类。"""
+    token = _reason.set("")
+    try:
+        result = reader(site)
+        return result, safe_failure_reason(_reason.get()) if result is None else ""
+    finally:
+        _reason.reset(token)
+
+
+def _fail(reason: str) -> None:
+    if _reason.get() is not None:
+        _reason.set(reason)
+
+
 _PATH = re.compile(
     r"/(rules?|site_rules|faq|help|wiki|levels?|ranks?|userclasses|classes|"
     r"news|announcements?|notices?)(?:\.(?:php|html?)|/\d{1,10})?/?",
@@ -83,29 +128,48 @@ def _links(root: Any, page: str, base: str) -> dict[str, tuple[int, str]]:
     return links
 
 
-def _get(client: RequestUtils, url: str) -> Any:
+def _get(client: RequestUtils, url: str) -> tuple[Any, _Issue | None]:
     from .retention_profile import _clean_root
 
     try:
         res = client.get_res(url=url, allow_redirects=False)
-        if res is None or res.status_code != 200 or getattr(res, "url", url) != url:
-            return None
+        if res is None:
+            return None, _Issue.NETWORK
+        if res.status_code == 403:
+            return None, _Issue.FORBIDDEN
+        if res.status_code == 404:
+            return None, _Issue.MISSING
+        if res.status_code == 401:
+            return None, _Issue.LOGIN
+        if 300 <= res.status_code < 400 or getattr(res, "url", url) != url:
+            target = getattr(res, "headers", {}).get("Location", "")
+            if re.search(
+                r"(?:^|/)(?:login|signin)(?:\.php)?/?$",
+                urlsplit(target).path,
+                re.IGNORECASE,
+            ):
+                return None, _Issue.LOGIN
+            return None, _Issue.REDIRECT
+        if res.status_code != 200:
+            return None, _Issue.HTTP
         mime = (
             getattr(res, "headers", {}).get("Content-Type", "text/html").split(";")[0]
         )
         if mime.strip().lower() not in ("text/html", "application/xhtml+xml"):
-            return None
+            return None, _Issue.PAGE
         html = RequestUtils.get_decoded_html_content(res)
         if not isinstance(html, str) or len(html) > 2_000_000:
-            return None
+            return None, _Issue.PAGE
         root = _clean_root(html)
-        if root is None or root.xpath('//input[@type="password"]'):
-            return None
+        if root is None:
+            return None, _Issue.PAGE
+        if root.xpath('//input[translate(@type,"PASSWORD","password")="password"]'):
+            return None, _Issue.LOGIN
         for node in root.xpath("//head|//form|//noscript|//iframe|//footer|//textarea"):
             node.getparent().remove(node)
-        return root
-    except (OSError, ValueError, TypeError, RuntimeError, etree.LxmlError):
-        return None
+        return root, None
+    except _READ_EXCEPTIONS as error:
+        return None, _Issue.NETWORK if isinstance(error, OSError) else _Issue.PAGE
 
 
 _LOGIN = r"登[录錄陆陸入]|访问本站|訪問本站"
@@ -127,6 +191,22 @@ _TRAD = str.maketrans(
     "戶帳號刪長瀏覽註冊無傳載為級從順凍結會僅須連續經過錄陸",
     "户账号删长浏览注册无传载为级从顺冻结会仅须连续经过录陆",
 )
+_LEVEL_STOP = frozenset(
+    {"规则", "限制", "条件", "标准", "要求", "用户", "账号", "等级", "会员"}
+)
+
+
+def _valid_level(value: str) -> str:
+    """排除「不受以上规则限制」这类被误识别成等级阈值的短语。"""
+    level = value.strip()
+    if (
+        not level
+        or re.search(r"[不无未免]", level)
+        or level.endswith(("以上", "以下"))
+        or level in _LEVEL_STOP
+    ):
+        return ""
+    return level
 
 
 def _facts(quote: str) -> dict[str, Any]:
@@ -153,9 +233,11 @@ def _facts(quote: str) -> dict[str, Any]:
     parked = _PARK.search(
         re.sub(rf"(?:未|不|非|没有|无)(?:进行|开启)?(?:{_PARK.pattern})", "", text)
     )
-    if _EXEMPT.search(text) and (level := _THRESHOLD.search(text)):
-        facts["parked_exempt_min_level" if parked else "exempt_min_level"] = level[1]
-        return facts
+    if _EXEMPT.search(text) and (threshold := _THRESHOLD.search(text)):
+        level = _valid_level(threshold[1])
+        if level:
+            facts["parked_exempt_min_level" if parked else "exempt_min_level"] = level
+            return facts
     days = _DAY.findall(text)
     if (
         len(days) != 1
@@ -223,12 +305,14 @@ def read_official(site: Any) -> Official | None:
     from .statistics import homepage
 
     base = homepage(getattr(site, "url", ""))
-    if (
-        not base.startswith("https://")
-        or not str(getattr(site, "cookie", "") or "").strip()
-    ):
+    if not base.startswith("https://"):
+        _fail(_BAD_SITE)
+        return None
+    if not str(getattr(site, "cookie", "") or "").strip():
+        _fail(_NO_LOGIN)
         return None
     result = Official()
+    reason = _NO_TERMS
     try:
         with closing(
             RequestUtils(
@@ -240,12 +324,13 @@ def read_official(site: Any) -> Official | None:
                 accept_type="text/html",
             )
         ) as client:
-            home = _get(client, base)
-            if home is None:
+            home, issue = _get(client, base)
+            if issue:
+                _fail(f"首页读取失败（{issue}）")
                 return None
             links = _links(home, base, base)
             faq = next((url for url, (kind, _) in links.items() if kind == 2), "")
-            help_page = _get(client, faq) if faq else None
+            help_page, help_issue = _get(client, faq) if faq else (None, None)
             if help_page is not None:
                 links.update(_links(help_page, faq, base))
             notices = [url for url in links if links[url][0] == 0]
@@ -256,18 +341,22 @@ def read_official(site: Any) -> Official | None:
                 if kind == 0 and url != latest:
                     continue
                 if url == faq:
-                    root = help_page
+                    root, issue = help_page, help_issue
                 elif budget:
                     budget -= 1
-                    root = _get(client, url)
+                    root, issue = _get(client, url)
                 else:
                     continue
-                if root is not None:
+                if issue is None:
                     _extract(root, Evidence(title=_TITLES[kind], url=url), result)
                 elif kind <= 1:
                     # 站规或公告请求失败时，不让残缺的 FAQ 豁免覆盖已核验的规则。
+                    _fail(f"{_TITLES[kind]}读取失败（{issue}）")
                     return None
-    except (OSError, ValueError, TypeError, RuntimeError, etree.LxmlError):
+                elif reason == _NO_TERMS:
+                    reason = f"{_TITLES[kind]}读取失败（{issue}）"
+    except _READ_EXCEPTIONS:
+        _fail(_READ_ERROR)
         return None
     if (
         result.normal_days
@@ -277,4 +366,5 @@ def read_official(site: Any) -> Official | None:
         or result.parked_exempt_min_level
     ):
         return result
+    _fail(reason)
     return None

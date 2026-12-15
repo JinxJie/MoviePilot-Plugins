@@ -170,6 +170,13 @@ def test_lifecycle_and_notifications(monkeypatch):
     assert instance.get_sidebar_nav()[0]["permission"] == "manage"
 
 
+def test_period_preferences_support_today_and_migrate_legacy_quarter():
+    assert stats.Preferences(days=1).days == 1
+    assert stats.Preferences(days=365).days == 365
+    assert stats.Preferences(days=90).days == 30
+    assert stats.Preferences(days="90").days == 30
+
+
 def test_api_models_and_admin(monkeypatch):
     inst = SiteInsights()
     inst.init_plugin({"days": 30})
@@ -184,6 +191,7 @@ def test_api_models_and_admin(monkeypatch):
         )
     assert set(app.openapi()["paths"]) == {
         "/snapshot",
+        "/profile",
         "/preferences",
         "/directory",
         "/attendance",
@@ -199,6 +207,7 @@ def test_api_models_and_admin(monkeypatch):
     app.dependency_overrides[get_current_active_user] = lambda: user
     for path in (
         "/snapshot",
+        "/profile",
         "/preferences",
         "/directory",
         "/attendance?site_id=1",
@@ -342,7 +351,10 @@ def test_access_snapshot_uses_host_statistics(monkeypatch):
     assert "private" not in response.text and "Secret" not in response.text
     sites = response.json()["sites"]
     assert [site["reachable"] for site in sites] == [True, False, None, None]
-    assert sites[0]["checked_at"] == "2026-12-14 13:45:00"
+    expected = datetime.fromisoformat("2026-12-14 13:45:00").astimezone(
+        stats.plugin_now().tzinfo
+    )
+    assert sites[0]["checked_at"] == expected.strftime("%Y-%m-%d %H:%M:%S")
     assert sites[2]["checked_at"] == ""
     del oper.async_list_statistics
     assert client.get("/snapshot").json()["sites"][0]["reachable"] is None

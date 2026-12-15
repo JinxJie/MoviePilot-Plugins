@@ -45,9 +45,12 @@
   font-variant-numeric: tabular-nums;
   width: 100%;
   min-width: 0;
-  container: insights / inline-size;
   border-radius: 22px;
   overflow-wrap: anywhere;
+  position: relative;
+}
+.si-root.si-dialog-open {
+  overflow: hidden;
 }
 .si-root[data-theme='dark'] {
   color-scheme: dark;
@@ -126,6 +129,9 @@
     height: 100dvh;
   }
 }
+.si-root[data-host='web'].si-dialog-open:is(.si-workspace, .si-standalone) {
+  overflow: hidden;
+}
 .si-main {
   --si-top: 26px;
   display: grid;
@@ -134,6 +140,7 @@
   max-width: 1260px;
   margin: auto;
   padding: var(--si-top) 28px 32px;
+  container: insights / inline-size;
 }
 .si-main > * {
   min-width: 0;

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onDeactivated, ref, watch } from 'vue';
+import { useForeground } from '../dayRefresh';
 import type { Config, Host, Site } from '../model';
 import { payload, homepage } from '../model';
 import { retentionLabel, retentionTone, ruleLink } from './retention';
@@ -33,7 +34,10 @@ const monitored = computed(
     retention.value?.state !== 'disabled',
 );
 const revision = computed(() => retention.value?.revision ?? '');
-const locked = computed(() => !!checking.value || saving.value || props.busy);
+const foreground = useForeground();
+const working = computed(() => !!checking.value || saving.value);
+defineExpose({ working });
+const locked = computed(() => working.value || props.busy || !foreground.value);
 const allowed = computed(
   () =>
     !!revision.value &&
@@ -49,6 +53,31 @@ const canReadProfile = computed(
     !['exempt', 'unconfigured'].includes(retention.value?.state ?? ''),
 );
 const identity = computed(() => JSON.stringify([props.pluginId, props.site.id, revision.value]));
+const lastStamp = computed(() => {
+  const value = retention.value?.last_at || retention.value?.last || '';
+  return value ? value.slice(0, 16).replace('T', ' ') : '—';
+});
+const checkedStamp = computed(() => {
+  const value = retention.value?.profile_checked_at || '';
+  return value ? value.slice(0, 16).replace('T', ' ') : '';
+});
+const progress = computed(() => {
+  const r = retention.value;
+  if (!r || !r.days || !r.last || !r.due) return null;
+  const start = Date.parse(r.last),
+    end = Date.parse(r.due),
+    today = Date.parse(props.today);
+  if (![start, end, today].every(Number.isFinite) || end <= start) return null;
+  return Math.max(0, Math.min(100, Math.round(((today - start) / (end - start)) * 100)));
+});
+const headline = computed(() => {
+  const r = retention.value;
+  if (!r) return '';
+  if (r.state === 'pending') return '尚未读取到最近登录或最近动向，可重新读取个人中心或手动补录。';
+  if (r.state === 'exempt') return '当前等级符合免登录条件，无需定期登录。';
+  if (r.due) return `最近动向 ${lastStamp.value} · 应在此前登录 ${r.due}`;
+  return '';
+});
 let generation = 0;
 function resetReads() {
   generation += 1;
@@ -84,11 +113,17 @@ async function read(kind: 'login' | 'rules', automatic = false) {
     }
   }
 }
-// 只在进入站点时自动读取，快照回读导致的 revision 或规则变化不再次触发。
+// 日期变化只排队，不重置正在读取或提交的手动操作。先消费再请求，避免回读快照时重入。
+let checkedDay = '';
+watch([() => props.pluginId, () => props.site.id], () => {
+  resetReads();
+  checkedDay = '';
+});
 watch(
-  [() => props.pluginId, () => props.site.id],
+  [() => props.pluginId, () => props.site.id, () => props.today, locked],
   () => {
-    resetReads();
+    if (locked.value || !props.today || checkedDay === props.today) return;
+    checkedDay = props.today;
     if (canReadProfile.value) void read('login');
     else if (retention.value?.verified_at?.slice(0, 10) !== props.today) void read('rules', true);
   },
@@ -108,7 +143,7 @@ watch([identity, selected], () => {
   message.value = '';
 });
 watch([() => props.site.id, () => props.pluginId, () => props.today], () => {
-  selected.value = props.today;
+  if (!saving.value) selected.value = props.today;
 });
 async function confirmLogin() {
   if (!confirming.value || !allowed.value || !props.api.post) return;
@@ -146,25 +181,49 @@ async function confirmLogin() {
 </script>
 <template>
   <section class="si-card si-retention-detail">
-    <div class="si-row">
-      <h2 class="si-heading">保号状态</h2>
-      <span v-if="retention" :class="retentionTone(retention.state)">{{
-        retentionLabel(retention, config.privacy)
-      }}</span>
-    </div>
-    <p v-if="retention?.reason && !config.privacy" class="si-muted">{{ retention.reason }}</p>
-    <p v-if="retention?.zero_warning && !config.privacy" class="si-warn">
+    <header class="ret-head">
+      <div class="ret-head-main">
+        <span class="ret-eyebrow">保号状态</span>
+        <h2 class="ret-state" :class="retention ? retentionTone(retention.state) : ''">
+          {{ retention ? retentionLabel(retention, config.privacy) : '—' }}
+        </h2>
+        <p v-if="headline && !config.privacy" class="si-muted ret-headline">{{ headline }}</p>
+      </div>
+      <div v-if="progress != null && !config.privacy" class="ret-meter">
+        <span class="ret-meter-value">{{ progress }}%</span>
+        <div
+          class="ret-meter-bar"
+          role="progressbar"
+          :aria-valuenow="progress"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          aria-label="保号周期进度"
+        >
+          <i
+            :class="retention ? retentionTone(retention.state) : ''"
+            :style="{ width: progress + '%' }"
+          />
+        </div>
+        <span class="si-muted">周期进度</span>
+      </div>
+    </header>
+    <p v-if="retention?.reason && !config.privacy" class="si-muted ret-reason">
+      {{ retention.reason }}
+    </p>
+    <p v-if="retention?.zero_warning && !config.privacy" class="si-warn ret-zero">
       新户提醒 · {{ retention.zero_warning }}
     </p>
     <div v-if="!config.privacy" class="retention-facts">
       <span
-        >上次登录<b>{{ retention?.last || '—' }}</b></span
+        >最近动向<b>{{ lastStamp }}</b></span
       >
       <span
         >应在此前登录<b>{{ retention?.due || '—' }}</b></span
       >
       <span v-if="retention?.remaining != null"
-        >剩余天数<b>{{ retention.remaining }}</b></span
+        >剩余天数<b :class="retention ? retentionTone(retention.state) : ''">{{
+          retention.remaining
+        }}</b></span
       >
       <span v-if="retention?.source"
         >登录记录来源<b>{{ retention.source }}</b></span
@@ -191,24 +250,41 @@ async function confirmLogin() {
       <span v-else>未指定本站周期</span>
       <span v-if="rule.exempt.length">已配置豁免等级</span>
     </div>
+    <div v-if="api.post && canReadProfile" class="retention-profile">
+      <div class="ret-section-head">
+        <div>
+          <h3>站点个人中心</h3>
+          <p class="si-muted">读取个人中心的「最近动向/最近登录」与封存状态，只读访问。</p>
+        </div>
+        <button type="button" :disabled="locked" @click="read('login')">
+          {{ checking === 'login' ? '正在读取个人中心…' : '重新读取个人中心' }}
+        </button>
+      </div>
+      <p v-if="profileMessage" role="status" class="si-muted ret-feedback">{{ profileMessage }}</p>
+      <p v-else-if="checkedStamp && !config.privacy" class="si-muted ret-feedback">
+        最近核验 · {{ checkedStamp }}
+      </p>
+    </div>
     <section v-if="monitored" class="retention-official">
-      <div class="si-row">
-        <h3>官方站规</h3>
+      <div class="ret-section-head">
+        <div>
+          <h3>官方站规</h3>
+          <p v-if="retention?.verified_at && !config.privacy" class="si-muted">
+            核验日期 · {{ retention.verified_at.slice(0, 10) }}
+          </p>
+        </div>
         <button v-if="api.post" type="button" :disabled="locked" @click="read('rules')">
           {{ checking === 'rules' ? '正在获取规则…' : '重新获取规则' }}
         </button>
       </div>
       <p v-if="config.privacy" class="si-muted">隐私模式下已隐藏站规和核验信息。</p>
       <template v-else>
-        <p v-if="retention?.verified_at" class="si-muted">
-          核验日期 · {{ retention.verified_at.slice(0, 10) }}
-        </p>
         <p v-if="official?.conflict && !retention?.policy_note?.includes('冲突')" class="si-warn">
           站规条款存在冲突，请核对原文。
         </p>
         <p v-if="retention?.policy_note" class="si-warn">{{ retention.policy_note }}</p>
         <template v-if="official">
-          <div class="retention-facts">
+          <div class="retention-facts ret-official-facts">
             <span
               >普通周期<b>{{
                 official.normal_days == null ? '未明确' : `${official.normal_days} 天`
@@ -248,20 +324,10 @@ async function confirmLogin() {
           {{ checking ? '正在核验站规…' : '暂无站规，可重新获取。' }}
         </p>
       </template>
-      <p v-if="rulesMessage" role="status" class="si-muted">{{ rulesMessage }}</p>
+      <p v-if="rulesMessage" role="status" class="si-muted ret-feedback">{{ rulesMessage }}</p>
     </section>
-    <div v-if="api.post && canReadProfile" class="retention-profile">
-      <h3>站点个人中心</h3>
-      <p class="si-muted">优先读取个人中心显示的最近登录日期，只读访问；无法读取时可手动补录。</p>
-      <div class="si-row">
-        <button type="button" :disabled="locked" @click="read('login')">
-          {{ checking === 'login' ? '正在读取个人中心…' : '重新读取个人中心' }}
-        </button>
-      </div>
-      <p v-if="profileMessage" role="status" class="si-muted">{{ profileMessage }}</p>
-    </div>
-    <div v-if="retention?.revision" class="retention-confirm">
-      <h3>手动补录登录日期</h3>
+    <details v-if="retention?.revision" class="retention-confirm ret-manual">
+      <summary>手动补录登录日期</summary>
       <p class="si-muted">
         个人中心无法读取时，可手动确认实际登录日期。签到成功、打开站点链接均不会重置周期。
       </p>
@@ -281,59 +347,155 @@ async function confirmLogin() {
       <button v-else type="button" :disabled="!allowed" @click="confirming = true">
         确认这一天已登录
       </button>
-    </div>
+    </details>
     <p v-if="message" role="status" class="si-muted">{{ message }}</p>
-    <a v-if="home" class="retention-home" :href="home" target="_blank" rel="noopener noreferrer"
-      >前往站点 ↗</a
-    >
-    <p v-if="retention?.state === 'pending' && !retention.revision" class="si-muted">
-      当前快照无法提交手动确认，请等待下一次数据刷新。
-    </p>
+    <div class="ret-foot">
+      <a v-if="home" class="retention-home" :href="home" target="_blank" rel="noopener noreferrer"
+        >前往站点 ↗</a
+      >
+      <p v-if="retention?.state === 'pending' && !retention.revision" class="si-muted">
+        当前快照无法提交手动确认，请等待下一次数据刷新。
+      </p>
+    </div>
   </section>
 </template>
 <style scoped>
-.si-retention-detail h3 {
-  margin: 18px 0 4px;
-  font-size: 16px;
+.si-retention-detail {
+  display: grid;
+  gap: 14px;
 }
-.retention-facts,
-.retention-rule {
+.ret-head {
   display: flex;
   flex-wrap: wrap;
-  gap: 10px;
-  margin: 14px 0;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px 20px;
 }
-.retention-facts span,
-.retention-rule span {
+.ret-head-main {
   min-width: 0;
-  padding: 8px 10px;
-  border-radius: 10px;
+}
+.ret-eyebrow {
+  display: block;
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+}
+.ret-state {
+  margin: 2px 0 0;
+  font-size: 26px;
+  line-height: 1.2;
+  font-weight: 750;
+}
+.ret-headline {
+  margin: 6px 0 0;
+}
+.ret-meter {
+  display: grid;
+  gap: 4px;
+  justify-items: end;
+  min-width: 140px;
+  font-size: 12px;
+}
+.ret-meter-value {
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1;
+}
+.ret-meter-bar {
+  width: 140px;
+  height: 7px;
+  border-radius: 999px;
   background: var(--track);
-  font-size: 13px;
+  overflow: hidden;
+}
+.ret-meter-bar i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: currentColor;
+  transition: width 0.25s;
+}
+.ret-reason,
+.ret-zero {
+  margin: 0;
+}
+.retention-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(132px, 1fr));
+  gap: 8px;
+  margin: 0;
+}
+.retention-facts span {
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 13px;
+  background: var(--track);
+  font-size: 12px;
+  color: var(--muted);
 }
 .retention-facts b {
   display: block;
+  margin-top: 2px;
   color: var(--text);
   font-size: 14px;
+  font-weight: 650;
+  overflow-wrap: anywhere;
 }
-.retention-rule,
+.ret-official-facts {
+  margin-block: 10px;
+}
+.retention-rule {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.retention-rule b {
+  color: var(--text);
+}
+.retention-rule span {
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: var(--tint);
+  color: var(--text);
+}
+.retention-profile,
 .retention-official {
-  padding-top: 12px;
+  padding-top: 14px;
   border-top: 1px solid var(--sep);
 }
-.retention-official .si-row {
+.ret-section-head {
+  display: flex;
   flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
 }
-.retention-official h3 {
+.ret-section-head h3 {
   margin: 0;
+  font-size: 15px;
 }
-.retention-official :is(button, summary, a) {
-  min-height: 42px;
-  line-height: 1.5;
+.ret-section-head p {
+  margin: 2px 0 0;
+}
+.ret-section-head button,
+.retention-official :is(button, summary, a),
+.retention-profile button {
+  min-height: 36px;
   color: var(--blue);
+  font-weight: 600;
+}
+.ret-section-head button:disabled {
+  opacity: 0.55;
+}
+.ret-feedback {
+  margin: 8px 0 0;
 }
 .retention-official summary {
-  padding-block: 10px;
+  padding-block: 8px;
 }
 .rule-source {
   padding: 10px 12px;
@@ -346,7 +508,8 @@ async function confirmLogin() {
 .rule-source a {
   display: inline-flex;
   align-items: center;
-  max-width: 100%;
+  max-height: none;
+  overflow-wrap: anywhere;
 }
 .rule-source blockquote {
   margin: 6px 0;
@@ -354,16 +517,41 @@ async function confirmLogin() {
   border-inline-start: 2px solid var(--sep);
   white-space: pre-wrap;
 }
-.retention-profile,
-.retention-confirm {
-  padding-top: 4px;
+.ret-manual {
+  padding-top: 12px;
+  border-top: 1px solid var(--sep);
 }
-.retention-profile {
-  margin-top: 12px;
+.ret-manual summary {
+  color: var(--blue);
+  font-weight: 600;
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+}
+.ret-manual p {
+  margin: 6px 0 10px;
+}
+.ret-manual label {
+  margin-bottom: 8px;
+}
+.ret-manual .si-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.ret-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
 }
 .retention-home {
-  display: inline-block;
-  margin-top: 14px;
   color: var(--blue);
+  font-weight: 600;
+}
+.ret-foot p {
+  margin: 0;
 }
 </style>

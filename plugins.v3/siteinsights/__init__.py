@@ -1,9 +1,10 @@
 """Site Insights — MoviePilot V3."""
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, timedelta
 from pathlib import Path
 from threading import Lock
+from time import monotonic
 from typing import TYPE_CHECKING, Annotated, Any
 
 from app.api.dependencies.auth import get_current_active_superuser
@@ -16,13 +17,15 @@ from fastapi import Depends, Query
 from sqlalchemy.exc import SQLAlchemyError
 
 from .attendance import Attendance, AttendanceChecks
-from .official import read_official
+from .clock import checked_on, plugin_now
+from .official import read_official, read_with_reason
 from .policy import RuleCache, assess, save_profile
 from .reports import previous
 from .reports import report as report
 from .reports import traffic as traffic
 from .retention import (
     Confirmation,
+    ProfileInfo,
     ProfileRefresh,
     ProfileRefreshRequest,
     Rule,
@@ -40,6 +43,7 @@ from .statistics import (
     Snapshot,
     cached_icon,
     collect,
+    collect_site,
     entries,
     viewer,
 )
@@ -60,7 +64,7 @@ class SiteInsights(_PluginBase):
         "汇总 PT 站点流量、做种与分享率，查看趋势、贡献排行、定期报告和保号提醒。"
     )
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/siteinsights.png?h=6264376a"
-    plugin_version = "3.0.1"
+    plugin_version = "3.0.2"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "siteinsights_"
@@ -73,8 +77,12 @@ class SiteInsights(_PluginBase):
         self._generation = getattr(self, "_generation", 0) + 1
         self._lock = Lock()
         self._retention_lock = getattr(self, "_retention_lock", Lock())
+        self._notice_lock = getattr(self, "_notice_lock", Lock())
         self._reading_rules: set[str] = set()
         self._checks = AttendanceChecks()
+        self._profile_cache: dict[
+            str, tuple[tuple[str, str, str], float, ProfileInfo]
+        ] = getattr(self, "_profile_cache", {})
         self._stopped = False
 
     def get_state(self) -> bool:
@@ -144,6 +152,7 @@ class SiteInsights(_PluginBase):
             for path, endpoint, title, model in [
                 ("snapshot", self.snapshot, "站点日快照", Snapshot),
                 ("attendance", self.attendance, "只读核验今日签到", Attendance),
+                ("profile", self.profile, "站点个人中心最近动向", ProfileInfo),
                 ("directory", self.directory, "站点统计范围", Directory),
                 ("preferences", self.preferences, "统计设置", Preferences),
                 ("check-cron", self.check_cron, "校验定时表达式", CronCheck),
@@ -170,7 +179,7 @@ class SiteInsights(_PluginBase):
                 "endpoint": self.refresh_login,
                 "methods": ["POST"],
                 "auth": "bear",
-                "summary": "读取站点个人中心最近登录日期",
+                "summary": "读取站点个人中心最近动向/最近登录",
                 "response_model": ProfileRefresh,
             },
         ]
@@ -183,7 +192,7 @@ class SiteInsights(_PluginBase):
     ) -> Attendance:
         result = Attendance(
             site_id=str(site_id),
-            today=datetime.now(UTC).astimezone().date().isoformat(),
+            today=plugin_now().date().isoformat(),
         )
         if self._stopped or result.site_id in self._cfg.excluded:
             return result
@@ -331,7 +340,8 @@ class SiteInsights(_PluginBase):
             cfg = self._cfg
             if not cfg.enabled or not cfg.notify:
                 return
-            today = datetime.now(UTC).astimezone().date()
+            now = plugin_now()
+            today = now.date()
             yesterday = today - timedelta(days=1)
             periods = []
             if cfg.daily:
@@ -345,7 +355,7 @@ class SiteInsights(_PluginBase):
             earliest = min(
                 (previous(start, end)[1] for _, start, end in periods), default=today
             )
-            data = collect(cfg, (today - earliest).days + 1)
+            data = collect(cfg, (today - earliest).days + 1, now)
             if not data.sites:
                 return
             if periods:
@@ -430,6 +440,7 @@ class SiteInsights(_PluginBase):
             pending.add(key)
         try:
             # 站点请求期间不持有快照锁，旧实例不得回写新配置。
+            reason = ""
             try:
                 host = SiteOper().get(int(site.id))
                 if (
@@ -439,7 +450,7 @@ class SiteInsights(_PluginBase):
                     or fingerprint(site.id, host.domain.lower()) != key
                 ):
                     return Saved(message="站点已变更，请刷新后重试。")
-                rules = read_official(host)
+                rules, reason = read_with_reason(host, read_official)
             except (
                 SQLAlchemyError,
                 RuntimeError,
@@ -453,11 +464,13 @@ class SiteInsights(_PluginBase):
             with self._retention_lock:
                 if self._stopped or self._cfg is not cfg:
                     return Saved(message="设置已变更，请刷新后重试。")
-                cache.update(rules, today)
+                cache.update(rules, today, reason=reason)
                 records = self._rule_records()
                 records[key] = cache.model_dump(mode="json")
                 self.save_data(key="retention-rules", value=records)
             if rules is None:
+                if reason and not cfg.privacy:
+                    return Saved(message=f"{reason}。已有记录将保留。")
                 return Saved(message="未读到有效站规，请在站点核实。已有记录将保留。")
             return Saved(
                 saved=True,
@@ -470,7 +483,7 @@ class SiteInsights(_PluginBase):
                 pending.discard(key)
 
     def _read_site_profile(
-        self, site_id: str, userid: str, username: str
+        self, site_id: str, userid: str, username: str, today: date
     ) -> ProfileResult:
         try:
             host_site = SiteOper().get(int(site_id))
@@ -485,13 +498,97 @@ class SiteInsights(_PluginBase):
             return ProfileResult(message=MESSAGE_UNAVAILABLE)
         if not host_site or not host_site.is_active or not host_site.domain:
             return ProfileResult(message=MESSAGE_UNAVAILABLE)
-        return read_last_login(host_site, userid, username)
+        return read_last_login(host_site, userid, username, today)
+
+    def profile(
+        self,
+        _: Admin,
+        site_id: Annotated[int, Query(gt=0, le=2**63 - 1)],
+        refresh: bool = False,
+    ) -> ProfileInfo:
+        """按需读取个人中心最近动向；成功结果按账号当日缓存，失败结果短暂复用。"""
+        now = plugin_now()
+        today = now.date()
+        result = ProfileInfo(site_id=str(site_id), today=today.isoformat())
+        cfg = self._cfg
+        if self._stopped or result.site_id in cfg.excluded:
+            result.message = "站点不在统计范围内。"
+            return result
+        site = collect_site(cfg, site_id, 1, now)
+        if not site or not site._account or not site._userid:
+            result.message = "缺少有效账号快照，请先更新站点数据或手动补录。"
+            return result
+        key = (today.isoformat(), site._account, site._userid)
+        cached = self._profile_cache.get(result.site_id)
+        if not refresh and cached and cached[0] == key:
+            age = monotonic() - cached[1]
+            if 0 <= age < 300:
+                return cached[2].model_copy(
+                    update={"site_id": result.site_id, "updated": False}
+                )
+        stored = self.get_data(key="retention-dates") or {}
+        record = stored.get(site._account) if isinstance(stored, dict) else None
+        record = record if isinstance(record, dict) else {}
+        if not refresh and checked_on(record.get("profile_checked_at", ""), today):
+            result.ok = bool(record.get("profile"))
+            result.last_login = str(record.get("profile") or "")
+            result.last_at = str(record.get("profile_at") or result.last_login)
+            result.parked = (
+                {"yes": True, "no": False}.get(record.get("parked", ""))
+                if record.get("parked_at") == today.isoformat()
+                else None
+            )
+            result.checked_at = str(record.get("profile_checked_at") or "")
+            result.message = (
+                "已读取站点个人中心的最近登录/最近动向日期。"
+                if result.ok
+                else "个人中心未显示明确的最近登录或最近动向日期，请手动补录。"
+            )
+            self._profile_cache[result.site_id] = (key, monotonic(), result)
+            return result
+        profile = self._read_site_profile(site.id, site._userid, site._username, today)
+        checked_at = now.isoformat(timespec="seconds")
+        result.checked_at = checked_at
+        result.message = profile.message or MESSAGE_UNAVAILABLE
+        result.ok = profile.day is not None
+        result.last_login = profile.day.isoformat() if profile.day else ""
+        result.last_at = profile.at or result.last_login
+        result.parked = profile.parked
+        if profile.day is None and profile.parked is None:
+            self._profile_cache[result.site_id] = (key, monotonic(), result)
+            return result
+        with self._retention_lock:
+            if self._stopped or cfg is not self._cfg:
+                result.ok = False
+                result.message = "设置已变更，请刷新后重试。"
+                return result
+            latest = collect_site(cfg, site_id, 1, now)
+            if not latest or not latest._account or latest._account != site._account:
+                result.ok = False
+                result.message = "账号或登录记录已变更，请刷新后重试。"
+                return result
+            dates = self._apply_retention(
+                Snapshot(today=today.isoformat(), sites=[latest]), cfg
+            )
+            record = dates.get(latest._account)
+            updated = dict(record) if isinstance(record, dict) else {}
+            save_profile(updated, profile, checked_at)
+            dates[latest._account] = updated
+            self.save_data(key="retention-dates", value=dates)
+        result.updated = True
+        self._profile_cache[result.site_id] = (
+            key,
+            monotonic(),
+            result.model_copy(update={"updated": False}),
+        )
+        return result
 
     def refresh_login(self, _: Admin, body: ProfileRefreshRequest) -> ProfileRefresh:
         cfg = self._cfg
         if self._stopped or not cfg.retention or body.site_id in cfg.excluded:
             return ProfileRefresh(message="未启用该站保号监控，请检查统计范围。")
-        data = collect(cfg, 1)
+        now = plugin_now()
+        data = collect(cfg, 1, now)
         site = next((s for s in data.sites if s.id == body.site_id), None)
         if site and site._policy_key:
             self._update_rules(site, cfg, date.fromisoformat(data.today))
@@ -502,14 +599,16 @@ class SiteInsights(_PluginBase):
         rule = cfg.retention_rules.get(site.id)
         if rule is not None and not rule.enabled:
             return ProfileRefresh(message="该站保号监控已暂停。")
-        result = self._read_site_profile(site.id, site._userid, site._username)
+        result = self._read_site_profile(
+            site.id, site._userid, site._username, date.fromisoformat(data.today)
+        )
         if result.day is None and result.parked is None:
             return ProfileRefresh(message=result.message or MESSAGE_UNAVAILABLE)
-        checked_at = datetime.now(UTC).astimezone().isoformat(timespec="seconds")
+        checked_at = now.isoformat(timespec="seconds")
         with self._retention_lock:
             if self._stopped or cfg is not self._cfg:
                 return ProfileRefresh(message="设置已变更，请刷新后重试。")
-            latest = collect(cfg, 1)
+            latest = collect(cfg, 1, now)
             current = next((s for s in latest.sites if s.id == body.site_id), None)
             if not current or not current._account or current._account != site._account:
                 return ProfileRefresh(message="账号或登录记录已变更，请刷新后重试。")
@@ -522,6 +621,9 @@ class SiteInsights(_PluginBase):
         return ProfileRefresh(
             saved=result.day is not None,
             last_login=result.day.isoformat() if result.day else "",
+            last_at=result.at or (result.day.isoformat() if result.day else ""),
+            parked=result.parked,
+            checked_at=checked_at,
             message=result.message,
         )
 
@@ -554,11 +656,88 @@ class SiteInsights(_PluginBase):
             self.save_data(key="retention-dates", value=dates)
         return Saved(saved=True, message="已记录有效登录日期。")
 
+    def _prewarm_profiles(
+        self, data: Snapshot, cfg: Preferences, generation: int, now
+    ) -> Snapshot:
+        """后台预热当天个人中心缓存：只读核验，不发送通知。"""
+        today = date.fromisoformat(data.today)
+        targets: list[tuple[str, str, str, str]] = []
+        with self._retention_lock:
+            if self._stopped or generation != self._generation or cfg is not self._cfg:
+                return data
+            dates = self._apply_retention(data, cfg)
+            for site in data.sites:
+                rule = cfg.retention_rules.get(site.id)
+                if rule is not None and not rule.enabled:
+                    continue
+                if site.retention and site.retention.state == "disabled":
+                    continue
+                if not site._account or not site._userid:
+                    continue
+                record = dates.get(site._account)
+                checked = (
+                    record.get("profile_checked_at", "")
+                    if isinstance(record, dict)
+                    else ""
+                )
+                if checked_on(checked, today):
+                    continue
+                targets.append((site.id, site._account, site._userid, site._username))
+        if not targets:
+            return data
+
+        def load(
+            target: tuple[str, str, str, str],
+        ) -> tuple[str, str, ProfileResult | None]:
+            site_id, account, userid, username = target
+            if self._stopped or generation != self._generation or cfg is not self._cfg:
+                return account, site_id, None
+            try:
+                return (
+                    account,
+                    site_id,
+                    self._read_site_profile(site_id, userid, username, today),
+                )
+            except (OSError, ValueError, TypeError, RuntimeError):
+                return account, site_id, None
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            outcomes = list(pool.map(load, targets))
+        if not any(
+            result and (result.day or result.parked is not None)
+            for _, _, result in outcomes
+        ):
+            return data
+        with self._retention_lock:
+            if self._stopped or generation != self._generation or cfg is not self._cfg:
+                return data
+            fresh = collect(cfg, 1, now)
+            dates = self._apply_retention(fresh, cfg)
+            by_id = {site.id: site for site in fresh.sites}
+            checked_at = today.isoformat() + now.isoformat(timespec="seconds")[10:]
+            changed = False
+            for account, site_id, result in outcomes:
+                if not result or (not result.day and result.parked is None):
+                    continue
+                current = by_id.get(site_id)
+                if not current or current._account != account:
+                    continue
+                record = dates.get(account)
+                updated = dict(record) if isinstance(record, dict) else {}
+                save_profile(updated, result, checked_at)
+                dates[account] = updated
+                changed = True
+            if changed:
+                self.save_data(key="retention-dates", value=dates)
+                return fresh
+        return data
+
     def _remind(self, generation: int) -> None:
         cfg = self._cfg
         if self._stopped or generation != self._generation or not cfg.retention:
             return
-        data = collect(cfg, 1)
+        now = plugin_now()
+        data = collect(cfg, 1, now)
         today = date.fromisoformat(data.today)
         with self._retention_lock:
             records = self._rule_records()
@@ -571,6 +750,7 @@ class SiteInsights(_PluginBase):
         if due:
             with ThreadPoolExecutor(max_workers=3) as pool:
                 list(pool.map(lambda s: self._update_rules(s, cfg, today), due))
+        data = self._prewarm_profiles(data, cfg, generation, now)
         if not cfg.retention_notify:
             return
         targets: list[tuple[str, str, str, str]] = []
@@ -590,7 +770,7 @@ class SiteInsights(_PluginBase):
                     if isinstance(record, dict)
                     else ""
                 )
-                if str(checked).startswith(data.today):
+                if checked_on(checked, today):
                     continue
                 targets.append((site.id, site._account, site._userid, site._username))
         if targets:
@@ -609,7 +789,7 @@ class SiteInsights(_PluginBase):
                     return (
                         account,
                         site_id,
-                        self._read_site_profile(site_id, userid, username),
+                        self._read_site_profile(site_id, userid, username, today),
                     )
                 except (OSError, ValueError, TypeError, RuntimeError):
                     return account, site_id, None
@@ -627,12 +807,10 @@ class SiteInsights(_PluginBase):
                         or cfg is not self._cfg
                     ):
                         return
-                    fresh = collect(cfg, 1)
+                    fresh = collect(cfg, 1, now)
                     dates = self._apply_retention(fresh, cfg)
                     by_id = {site.id: site for site in fresh.sites}
-                    checked_at = (
-                        datetime.now(UTC).astimezone().isoformat(timespec="seconds")
-                    )
+                    checked_at = now.isoformat(timespec="seconds")
                     changed = False
                     for account, site_id, result in outcomes:
                         if not result or (not result.day and result.parked is None):
@@ -648,12 +826,22 @@ class SiteInsights(_PluginBase):
                     if changed:
                         self.save_data(key="retention-dates", value=dates)
                         data = fresh
+        # 同一实例仅允许一个提醒批次投递，刷新快照不需要等待通知渠道。
+        if not self._notice_lock.acquire(blocking=False):
+            return
+        try:
+            self._send_notices(data, cfg, generation)
+        finally:
+            self._notice_lock.release()
+
+    def _send_notices(self, data: Snapshot, cfg: Preferences, generation: int) -> None:
         with self._retention_lock:
             if self._stopped or generation != self._generation or cfg is not self._cfg:
                 return
             self._apply_retention(data, cfg)
             saved = self.get_data(key="retention-notices") or {}
-            sent = dict(saved) if isinstance(saved, dict) else {}
+            sent = saved if isinstance(saved, dict) else {}
+            changes: dict[str, str] = {}
             lines: list[tuple[int, str]] = []
             for site in data.sites:
                 status = site.retention
@@ -664,7 +852,7 @@ class SiteInsights(_PluginBase):
                 zero_key = f"zero:{account}"
                 if status.zero_warning and sent.get(zero_key) != status.zero_warning:
                     lines.append((0, f"{site.name} · {status.zero_warning}"))
-                    sent[zero_key] = status.zero_warning
+                    changes[zero_key] = status.zero_warning
                 marker = f"{status.due}:{stage}"
                 if not stage or sent.get(account) == marker:
                     continue
@@ -675,12 +863,18 @@ class SiteInsights(_PluginBase):
                         f"{site.name} · {status.label} · {detail}",
                     )
                 )
-                sent[account] = marker
+                changes[account] = marker
             if not lines or self._stopped or generation != self._generation:
                 return
-            self.post_message(
-                mtype=MessageType.Plugin,
-                title=f"{self.plugin_name} · 保号提醒",
-                text="\n".join(line for _, line in sorted(lines)),
-            )
-            self.save_data(key="retention-notices", value=sent)
+        self.post_message(
+            mtype=MessageType.Plugin,
+            title=f"{self.plugin_name} · 保号提醒",
+            text="\n".join(line for _, line in sorted(lines)),
+        )
+        with self._retention_lock:
+            if self._stopped or generation != self._generation or cfg is not self._cfg:
+                return
+            current = self.get_data(key="retention-notices")
+            merged = dict(current) if isinstance(current, dict) else {}
+            merged.update(changes)
+            self.save_data(key="retention-notices", value=merged)

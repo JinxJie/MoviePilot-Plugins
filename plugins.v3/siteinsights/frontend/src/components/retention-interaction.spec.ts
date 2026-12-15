@@ -167,6 +167,71 @@ describe('官方站规', () => {
       }
     },
   );
+  it('跨日等手动站规请求完成再补核验，快照回读和忙碌切换不会重复触发', async () => {
+    const s = monitored();
+    s.retention!.verified_at = today;
+    let finish!: (value: unknown) => void;
+    const post = vi
+      .fn()
+      .mockReturnValueOnce(
+        new Promise((done) => {
+          finish = done;
+        }),
+      )
+      .mockResolvedValue({ saved: false, message: '私密失败信息' });
+    const w = render(s, post);
+    try {
+      await w.get('.retention-official button').trigger('click');
+      await w.setProps({
+        today: '2026-12-15',
+        config: settings({ privacy: true, retention: true }),
+      });
+      expect(post).toHaveBeenCalledTimes(1);
+      expect(w.get('.retention-official button').attributes('disabled')).toBeDefined();
+      await w.setProps({ busy: true });
+      finish({ saved: true, message: '私密手动消息' });
+      await flushPromises();
+      expect(w.emitted('refresh')).toHaveLength(1);
+      expect(post).toHaveBeenCalledTimes(1);
+      await w.setProps({ busy: false });
+      await flushPromises();
+      expect(post).toHaveBeenLastCalledWith('plugin/Clone/refresh-rules', {
+        site_id: '1',
+        automatic: true,
+      });
+      await w.setProps({ busy: true, site: { ...s } });
+      await w.setProps({ busy: false });
+      expect(post).toHaveBeenCalledTimes(2);
+      expect(w.html()).not.toMatch(/私密|example.invalid|Power User/);
+      await w.setProps({
+        today: '2026-12-16',
+        site: { ...s, retention: { ...s.retention!, verified_at: '2026-12-16' } },
+      });
+      expect(post).toHaveBeenCalledTimes(2);
+    } finally {
+      w.unmount();
+    }
+  });
+  it('个人中心跨日补读一次，修订号改变不会触发第二次', async () => {
+    const { wrapper: w, post } = detail();
+    try {
+      await flushPromises();
+      await w.setProps({ today: '2026-12-15', busy: true });
+      expect(post).toHaveBeenCalledTimes(1);
+      await w.setProps({ busy: false });
+      await flushPromises();
+      const s = site('1', 'pending');
+      s.retention!.revision = 'new';
+      await w.setProps({ site: s });
+      expect(post).toHaveBeenCalledTimes(2);
+      expect(post).toHaveBeenLastCalledWith('plugin/SiteInsightsClone/refresh-login', {
+        site_id: '1',
+      });
+      expect(w.emitted('refresh')).toHaveLength(2);
+    } finally {
+      w.unmount();
+    }
+  });
   it('无账号也可手动刷新，失败可重试，切到隐私模式不回显站规或接口消息', async () => {
     const s = monitored();
     s.retention!.state = 'pending';

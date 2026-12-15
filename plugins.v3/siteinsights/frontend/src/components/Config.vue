@@ -1,7 +1,16 @@
 <script setup lang="ts">
 import SiteIcon from './SiteIcon.vue';
 import { computed, ref, watch } from 'vue';
-import { type Host, type Config, type Tile, type Entry, settings, payload, labels } from '../model';
+import {
+  type Host,
+  type Config,
+  type Tile,
+  type Entry,
+  settings,
+  payload,
+  labels,
+  periodLabel,
+} from '../model';
 import RetentionSettings from './RetentionSettings.vue';
 import { useHostEnvironment } from '../hostEnv';
 import '../styles.css';
@@ -90,6 +99,8 @@ const options = {
   warn_unread: '关注未读消息',
 };
 const tiles = Object.keys(labels) as Tile[];
+const tabs = ['外观与显示', '统计范围', '站点保号', '统计报告', '异常阈值'] as const;
+const tab = ref<(typeof tabs)[number]>('外观与显示');
 </script>
 <template>
   <div
@@ -98,11 +109,24 @@ const tiles = Object.keys(labels) as Tile[];
     :data-theme="form.theme === 'auto' ? host.theme : form.theme"
   >
     <form class="si-main si-settings" @submit.prevent="submit">
-      <header class="si-row">
-        <h1>设置</h1>
-        <button type="button" :disabled="saving" @click="emit('close')">取消</button>
+      <header class="si-settings-head">
+        <strong>设置</strong>
+        <nav class="si-segment" aria-label="设置分页">
+          <button
+            v-for="item in tabs"
+            :key="item"
+            type="button"
+            :aria-pressed="tab === item"
+            @click="tab = item"
+          >
+            {{ item }}
+          </button>
+        </nav>
+        <button type="button" class="si-settings-close" :disabled="saving" @click="emit('close')">
+          取消
+        </button>
       </header>
-      <section class="si-card">
+      <section v-show="tab === '外观与显示'" data-settings-tab="appearance" class="si-card">
         <h2 class="si-heading">外观与显示</h2>
         <label class="si-line"
           >外观<select v-model="form.theme">
@@ -113,7 +137,7 @@ const tiles = Object.keys(labels) as Tile[];
         >
         <label class="si-line"
           >默认周期<select v-model="form.days">
-            <option v-for="d in [7, 30, 90, 365]" :key="d" :value="d">{{ d }} 天</option>
+            <option v-for="d in [1, 7, 30, 365]" :key="d" :value="d">{{ periodLabel(d) }}</option>
           </select></label
         >
         <label class="si-line"
@@ -151,7 +175,7 @@ const tiles = Object.keys(labels) as Tile[];
           </div>
         </details>
       </section>
-      <section class="si-card">
+      <section v-show="tab === '统计范围'" data-settings-tab="scope" class="si-card">
         <h2 class="si-heading">统计范围</h2>
         <p class="si-muted">可逐站排除、分组和调整顺序。单站分享率留空时沿用全局设置。</p>
         <p v-if="error" role="alert">站点列表读取失败，原有范围将保留。</p>
@@ -179,13 +203,15 @@ const tiles = Object.keys(labels) as Tile[];
           ><button v-if="i" type="button" @click="form.order = move(sorted, i)">上移一位</button>
         </details>
       </section>
-      <RetentionSettings
-        ref="retentionSettings"
-        :config="form"
-        :sites="sorted.map((id) => byId.get(id)!)"
-        :failed="error"
-      />
-      <section class="si-card">
+      <div v-show="tab === '站点保号'" data-settings-tab="retention">
+        <RetentionSettings
+          ref="retentionSettings"
+          :config="form"
+          :sites="sorted.map((id) => byId.get(id)!)"
+          :failed="error"
+        />
+      </div>
+      <section v-show="tab === '统计报告'" data-settings-tab="reports" class="si-card">
         <h2 class="si-heading">统计报告</h2>
         <p class="si-muted">定时任务和发送通知仅控制统计报告，不影响保号提醒。</p>
         <label v-for="(label, k) in options" :key="k" class="si-line"
@@ -213,7 +239,7 @@ const tiles = Object.keys(labels) as Tile[];
         /></label>
         <p class="si-muted">通知渠道跟随 MoviePilot 的「插件」消息设置。</p>
       </section>
-      <section class="si-card">
+      <section v-show="tab === '异常阈值'" data-settings-tab="thresholds" class="si-card">
         <h2 class="si-heading">异常阈值</h2>
         <p class="si-muted">设为 0 关闭对应检查</p>
         <label v-for="(label, k) in thresholds" :key="k" class="si-line"
@@ -233,3 +259,55 @@ const tiles = Object.keys(labels) as Tile[];
     </form>
   </div>
 </template>
+<style scoped>
+.si-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.si-settings-head {
+  position: sticky;
+  top: var(--si-top);
+  z-index: 6;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 12px;
+  border-radius: 18px;
+  background: var(--card);
+  border: 1px solid var(--sep);
+}
+.si-settings-head strong {
+  font-size: 18px;
+}
+.si-settings-head .si-segment {
+  max-width: none;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.si-settings-head .si-segment::-webkit-scrollbar {
+  display: none;
+}
+.si-settings-head .si-segment button {
+  flex: none;
+  white-space: nowrap;
+  padding-inline: 10px;
+  font-size: 13px;
+}
+.si-settings-close {
+  justify-self: end;
+}
+[data-settings-tab] {
+  min-width: 0;
+}
+@container insights (max-width: 770px) {
+  .si-settings-head {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .si-settings-head nav {
+    grid-row: 2;
+    grid-column: 1/-1;
+  }
+}
+</style>

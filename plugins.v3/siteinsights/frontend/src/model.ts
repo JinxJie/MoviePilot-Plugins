@@ -41,6 +41,7 @@ export interface Retention {
   days: number | null;
   remaining: number | null;
   last: string;
+  last_at?: string;
   due: string;
   source: string;
   reason: string;
@@ -49,6 +50,7 @@ export interface Retention {
   policy_source?: string;
   parked?: boolean | null;
   verified_at?: string;
+  profile_checked_at?: string;
   policy_note?: string;
   zero_warning?: string;
   official?: {
@@ -88,7 +90,12 @@ export interface Site {
   history: Point[];
 }
 export type Profile = { name: string; avatar: string };
-export type Snapshot = { today: string; sites: Site[]; profile?: Profile | null };
+export type Snapshot = {
+  today: string;
+  next_day_at?: string;
+  sites: Site[];
+  profile?: Profile | null;
+};
 export interface HostSdk {
   readonly apiVersion: number;
   supports(capability: string): boolean;
@@ -211,6 +218,32 @@ export function homepage(raw?: string) {
   } catch {
     return undefined;
   }
+}
+export type ProfileInfo = {
+  site_id: string;
+  today: string;
+  ok: boolean;
+  updated?: boolean;
+  last_login: string;
+  last_at: string;
+  parked: boolean | null;
+  checked_at: string;
+  message: string;
+};
+export function activityLabel(at: string, today: string) {
+  if (!at) return '';
+  const day = at.slice(0, 10);
+  const time = at.length >= 16 ? at.slice(11, 16) : '';
+  let prefix = day.slice(5);
+  if (day === today) prefix = '今天';
+  else if (day && today) {
+    const diff = Math.round((Date.parse(today) - Date.parse(day)) / 86400000);
+    if (diff === 1) prefix = '昨天';
+  }
+  return time ? `${prefix} ${time}` : prefix;
+}
+export function periodLabel(days: number) {
+  return days === 1 ? '当天' : days === 365 ? '一年' : `${days} 天`;
 }
 export function range(end: string, count: number) {
   const t = Date.parse(end);

@@ -51,7 +51,7 @@ function render(sites: Site[], privacy = false) {
 }
 
 describe('站点状态保号概览', () => {
-  it('按全部快照计数，临期含今日，筛选和分页不改变总数', async () => {
+  it('按全部快照计数，临期含今日，卡片不分页且筛选不改变总数', async () => {
     const { wrapper, summary, names, select, button } = render([
       site('A', 'ok'),
       site('B', 'soon', 5),
@@ -73,8 +73,11 @@ describe('站点状态保号概览', () => {
       '免登录1',
     ]);
     expect(names()).toEqual(['D', 'C', 'G', 'B', 'F', 'A']);
-    await wrapper.findAll('.status-actions button')[2].trigger('click');
-    expect(names()).toEqual(['E', 'I', 'H', 'J']);
+    const labels = wrapper.findAll('.status-actions button').map((b) => b.text());
+    expect(labels).not.toContain('上一页');
+    expect(labels).not.toContain('下一页');
+    await wrapper.get('.si-row > button').trigger('click');
+    expect(wrapper.emitted('more')).toHaveLength(1);
     await button('临期').trigger('click');
     expect(names()).toEqual(['C', 'G', 'B']);
     expect(select().element.value).toBe('near');
@@ -101,7 +104,7 @@ describe('站点状态保号概览', () => {
       site('D', 'overdue'),
     ]);
     await flushPromises();
-    expect(get).toHaveBeenCalledTimes(4);
+    expect(get).toHaveBeenCalledTimes(8);
     for (const [label, key, id] of [
       ['正常', 'ok', 'A'],
       ['免登录', 'exempt', 'B'],
@@ -120,12 +123,15 @@ describe('站点状态保号概览', () => {
     expect(button('正常').attributes('aria-pressed')).toBe('true');
     expect(button('待确认').attributes('aria-pressed')).toBe('false');
     await flushPromises();
-    expect(get).toHaveBeenCalledTimes(4);
+    expect(get).toHaveBeenCalledTimes(8);
     expect(wrapper.get('.si-icon').attributes('href')).toBe('https://private.invalid/');
     await wrapper.get('.si-detail-action').trigger('click');
     expect(wrapper.emitted('open')).toEqual([['A']]);
     await wrapper.get('.status-actions button').trigger('click');
-    expect(get).toHaveBeenLastCalledWith('plugin/SiteInsights/attendance?site_id=A&refresh=true');
+    await flushPromises();
+    expect(get).toHaveBeenCalledTimes(10);
+    expect(get).toHaveBeenCalledWith('plugin/SiteInsights/attendance?site_id=A&refresh=true');
+    expect(get).toHaveBeenLastCalledWith('plugin/SiteInsights/profile?site_id=A&refresh=true');
   });
 
   it('隐私模式只显示状态，缺少保号数据时隐藏概览并恢复全部站点', async () => {

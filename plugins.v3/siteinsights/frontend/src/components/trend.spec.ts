@@ -158,6 +158,29 @@ describe('分析页', () => {
     expect(wrapper.get('.si-key strong').text()).toBe(fmt(30));
     expect(wrapper.find('.si-chart').exists()).toBe(false);
   });
+  it('快照更新只移除失效站点，单选和清空后不补选', async () => {
+    const c = site('C');
+    const wrapper = mount(Analysis, { props: { sites: [a, b, c], days, today } });
+    const selected = () =>
+      wrapper.findAll('.si-choices input:checked').map((el) => el.attributes('value'));
+    try {
+      expect(selected()).toEqual(['A', 'B']);
+      await wrapper.get('input[value="A"]').setValue(false);
+      await wrapper.setProps({ sites: [c, b, a] });
+      expect(selected()).toEqual(['B']);
+      expect(wrapper.find('.si-chart').exists()).toBe(false);
+      await wrapper.get('input[value="B"]').setValue(false);
+      await wrapper.setProps({ sites: [a, b, c] });
+      expect(selected()).toEqual([]);
+      await wrapper.get('input[value="C"]').setValue(true);
+      await wrapper.get('input[value="A"]').setValue(true);
+      await wrapper.setProps({ sites: [a, b] });
+      expect(selected()).toEqual(['A']);
+      expect(wrapper.find('.si-chart').exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
   it('对比默认两站，最多五站，切换无数据指标不补零', async () => {
     const sites = [a, b, ...['C', 'D', 'E', 'F'].map((id) => site(id))];
     const wrapper = mount(Analysis, { props: { sites, days, today } });

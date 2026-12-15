@@ -1,4 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
+from threading import Event
 from unittest.mock import Mock
 
 import pytest
@@ -291,3 +293,60 @@ def test_reminders_are_independent_and_persistent(harness):
     data.today = "2026-12-17"
     trigger()
     assert not instance.get_service() and instance.post_message.call_count == 3
+
+
+def test_slow_notice_keeps_snapshot_available_and_merges_markers(harness):
+    instance, data, storage, _ = harness
+    for site in data.sites:
+        site._userid = ""
+    started, finish = Event(), Event()
+
+    def send(**_):
+        started.set()
+        assert finish.wait(5)
+
+    instance.post_message.side_effect = send
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        sending = pool.submit(instance._remind, instance._generation)
+        try:
+            assert started.wait(3)
+            snapshot = pool.submit(instance.snapshot, None).result(timeout=2)
+            assert snapshot.sites[0].retention.state == "pending"
+            pool.submit(instance._remind, instance._generation).result(timeout=2)
+            assert instance.post_message.call_count == 1
+            storage["retention-notices"] = {"other": "keep"}
+        finally:
+            finish.set()
+        sending.result(timeout=2)
+    assert storage["retention-notices"]["other"] == "keep"
+    assert "private1" in storage["retention-notices"]
+    instance._remind(instance._generation)
+    assert instance.post_message.call_count == 1
+
+
+@pytest.mark.parametrize("action", ["reload", "stop", "error"])
+def test_notice_stale_or_failed_dispatch_does_not_commit(harness, action):
+    instance, data, storage, cfg = harness
+    for site in data.sites:
+        site._userid = ""
+
+    def send(**_):
+        if action == "reload":
+            instance.init_plugin(cfg)
+        elif action == "stop":
+            instance.stop_service()
+        else:
+            raise RuntimeError("dispatch failed")
+
+    instance.post_message.side_effect = send
+    if action == "error":
+        with pytest.raises(RuntimeError, match="dispatch failed"):
+            instance._remind(instance._generation)
+    else:
+        instance._remind(instance._generation)
+    assert "retention-notices" not in storage
+    instance.init_plugin(cfg)
+    instance.post_message.side_effect = None
+    instance._remind(instance._generation)
+    assert instance.post_message.call_count == 2
+    assert "private1" in storage["retention-notices"]

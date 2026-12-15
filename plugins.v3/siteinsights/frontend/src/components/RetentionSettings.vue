@@ -170,7 +170,10 @@ defineExpose({ collect });
       <label class="si-line"
         >采用社区免登录等级<input v-model="community" name="retention_community" type="checkbox"
       /></label>
-      <p class="si-muted">覆盖 57 个主域名。请核对站规后勾选，已自定义的豁免等级优先。</p>
+      <p class="si-muted">覆盖 57 个主域名，仅供参考。请核对站规后勾选。</p>
+      <p class="si-muted">
+        填写本站豁免等级后，只有列表中的等级可豁免，列表会覆盖官方和社区的自动豁免规则。留空时，若已设置本站周期或命中分等级周期，仍不会自动豁免。社区建议还需全局开启且本站未禁用。
+      </p>
       <details>
         <summary>高级设置 · 提醒时间和天数</summary>
         <label class="si-line"

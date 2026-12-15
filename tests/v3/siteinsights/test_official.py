@@ -177,6 +177,70 @@ def test_missing_primary_rules_cannot_grant_faq_exemption(pages):
     assert official.read_official(SITE) is None
 
 
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        (None, "网络请求失败"),
+        (TimeoutError(BASE + "?token=private"), "网络请求失败"),
+        (SimpleNamespace(status_code=403), "HTTP 403，访问被拒绝"),
+        (SimpleNamespace(status_code=404), "HTTP 404，页面不存在"),
+        (SimpleNamespace(status_code=401), "请核对登录状态"),
+        (SimpleNamespace(status_code=302), "页面发生跳转"),
+        (
+            SimpleNamespace(status_code=302, headers={"Location": "/login.php?id=42"}),
+            "请核对登录状态",
+        ),
+        ("<input type=Password>30天未登录删除。", "请核对登录状态"),
+        (ValueError("raw error with private data"), "页面无法解析"),
+    ],
+)
+def test_primary_failure_reason_is_fixed_and_does_not_grant_faq(pages, body, expected):
+    routes, _ = pages
+    routes[""] = RULES + '<a href="faq.php">FAQ</a>'
+    routes["faq.php"] = "User及以上永久保留。"
+    routes["rules.php"] = body
+    assert official.read_with_reason(SITE, official.read_official) == (
+        None,
+        f"站规读取失败（{expected}）",
+    )
+
+
+def test_notice_failure_blocks_other_rules_and_optional_failure_does_not(pages):
+    routes, _ = pages
+    routes[""] = RULES + '<a href="news.php?id=42">保号公告</a>'
+    routes["rules.php"] = "User及以上永久保留。"
+    routes["news.php?id=42"] = SimpleNamespace(status_code=404)
+    assert official.read_with_reason(SITE, official.read_official) == (
+        None,
+        "保号公告读取失败（HTTP 404，页面不存在）",
+    )
+    routes[""] = RULES + '<a href="faq.php">FAQ</a>'
+    routes["faq.php"] = None
+    result, reason = official.read_with_reason(SITE, official.read_official)
+    assert result and result.exempt_min_level == "User" and not reason
+
+
+def test_diagnostic_scope_isolated_for_nested_reads_and_patched_reader(pages):
+    routes, _ = pages
+    routes[""] = None
+
+    def nested(site):
+        assert official.read_official(site) is None
+        routes[""] = "<p>没有规则</p>"
+        assert official.read_with_reason(site, official.read_official) == (
+            None,
+            "未识别到有效保号条款",
+        )
+
+    assert official.read_with_reason(SITE, nested) == (
+        None,
+        "首页读取失败（网络请求失败）",
+    )
+    patched = Mock(return_value=None)
+    assert official.read_with_reason(SITE, patched) == (None, "")
+    patched.assert_called_once_with(SITE)
+
+
 def test_multiple_clauses_and_chinese_threshold(pages):
     routes, _ = pages
     routes.update(
@@ -196,6 +260,23 @@ def test_mandatory_browser_and_login_interval(pages):
     routes.update({"": RULES, "rules.php": "每 30 天必须使用浏览器登录一次。"})
     result = official.read_official(SITE)
     assert result is not None and result.normal_days == 30 and result.browser_only
+
+
+def test_non_level_phrase_is_not_treated_as_exemption(pages):
+    routes, _ = pages
+    routes.update(
+        {
+            "": RULES,
+            "rules.php": (
+                "未封存账号30天不登录将被封禁，封存账号45天不登录将被封禁。"
+                "6.捐赠黄星标记的账号永久保留，不受以上规则限制。"
+            ),
+        }
+    )
+    result = official.read_official(SITE)
+    assert result is not None
+    assert (result.normal_days, result.parked_days) == (30, 45)
+    assert result.exempt_min_level == "" and not result.conflict
 
 
 def test_no_insecure_requests_or_guessed_paths(pages):

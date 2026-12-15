@@ -53,13 +53,17 @@ watch(() => props.today, latest, { flush: 'post' });
 const compareMetric = ref<Metric>('up');
 const compareOptions = metrics.filter((m) => m !== 'both' && m !== 'bonus');
 const chosen = ref<string[]>([]);
+let initialized = false;
 watch(
   () => props.sites.map((s) => s.id),
   (ids) => {
     if (!ids.includes(heatId.value)) heatId.value = '';
-    const retained = chosen.value.filter((id) => ids.includes(id));
-    chosen.value =
-      retained.length >= 2 ? retained : [...new Set([...retained, ...ids])].slice(0, 2);
+    if (!initialized && ids.length) {
+      chosen.value = [...new Set(ids)].slice(0, 2);
+      initialized = true;
+    } else {
+      chosen.value = chosen.value.filter((id) => ids.includes(id));
+    }
   },
   { immediate: true },
 );

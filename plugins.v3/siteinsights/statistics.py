@@ -9,9 +9,10 @@ from urllib.parse import urlsplit
 
 from anyio import NoEventLoopError, from_thread, run
 from app.db.oper.site import SiteOper
-from pydantic import BaseModel, Field, PrivateAttr
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
 from sqlalchemy.exc import SQLAlchemyError
 
+from .clock import plugin_now
 from .retention import Period, Rule, Status, Suggestion, fingerprint, suggestion
 
 
@@ -45,12 +46,17 @@ class Preferences(BaseModel):
     top_n: int = Field(default=3, ge=1, le=20)
     warn: bool = False
     theme: Literal["auto", "light", "dark"] = "auto"
-    days: Literal[7, 30, 90, 365] = 7
+    days: Literal[1, 7, 30, 365] = 7
     view: Literal["cards", "list"] = "cards"
     favorites: list[str] = []
     groups: dict[str, str] = {}
     metrics: list[str] = ["upload", "download", "ratio", "seeding"]
     order: list[str] = []
+
+    @field_validator("days", mode="before")
+    @classmethod
+    def _migrate_legacy_days(cls, value: Any) -> Any:
+        return 30 if value in (90, "90") else value
 
 
 class CronCheck(BaseModel):
@@ -142,6 +148,7 @@ def viewer(user: Any, cfg: Preferences) -> Profile | None:
 
 class Snapshot(BaseModel):
     today: str
+    next_day_at: str = ""
     sites: list[Site]
     profile: Profile | None = None
 
@@ -183,9 +190,9 @@ def scarcity(items: Any) -> list[Bucket]:
     return [b for b in buckets if b.count]
 
 
-def point(row: Any, previous: Point | None) -> Point:
+def point(row: Any, previous: Point | None, day: str | None = None) -> Point:
     p = Point(
-        day=row.updated_day,
+        day=day or row.updated_day,
         upload=number(row.upload),
         download=number(row.download),
         ratio=number(row.ratio),
@@ -219,18 +226,23 @@ def point(row: Any, previous: Point | None) -> Point:
     return p
 
 
-def alerts(site: Site, cfg: Preferences, now: datetime, history: list[Point]) -> None:
+def alerts(
+    site: Site,
+    cfg: Preferences,
+    now: datetime,
+    history: list[Point],
+    *,
+    age: timedelta | None = None,
+) -> None:
+    if age is None:
+        age = now - datetime.fromisoformat(site.updated)
     p = history[-1]
     limit = cfg.ratios.get(site.id, cfg.min_ratio)
     if limit > 0 and p.ratio is not None and p.ratio < limit and p.download != 0:
         site.alerts.append("分享率偏低")
     if cfg.warn_unread and p.unread:
         site.alerts.append(f"{int(p.unread)} 条未读消息")
-    if (
-        cfg.stale_hours
-        and (now - datetime.fromisoformat(site.updated)).total_seconds()
-        >= cfg.stale_hours * 3600
-    ):
+    if cfg.stale_hours and age.total_seconds() >= cfg.stale_hours * 3600:
         site.alerts.append("数据过期")
     if (
         cfg.idle_days
@@ -261,6 +273,7 @@ def project(
     prev = None
     history: list[Point] = []
     last = None
+    last_time = now
     last_error = ""
     by_date: dict[str, Any] = {}
     for row in sorted(
@@ -268,7 +281,10 @@ def project(
     ):
         try:
             timestamp = datetime.fromisoformat(f"{row.updated_day} {row.updated_time}")
-        except ValueError:
+            # SiteOper 保存进程本地时间，先换算再按调度时区归并。
+            if now.tzinfo is not None:
+                timestamp = timestamp.astimezone(now.tzinfo)
+        except (ValueError, OverflowError, OSError):
             continue
         if timestamp.date() > now.date():
             continue
@@ -279,24 +295,25 @@ def project(
         if last and row.userid != last.userid:
             by_date.clear()
         last = row
+        last_time = timestamp
         if timestamp.date() >= cutoff:
-            by_date[row.updated_day] = row
+            by_date[timestamp.date().isoformat()] = row
     if last_error:
         site.alerts.append(last_error)
     if not last:
         site.alerts.append("暂无有效快照")
         return site
     if not by_date:
-        by_date[last.updated_day] = last
-    for row in by_date.values():
-        prev = point(row, prev)
+        by_date[last_time.date().isoformat()] = last
+    for day, row in by_date.items():
+        prev = point(row, prev, day)
         history.append(prev)
     site.history = [p for p in history if p.day >= visible] or history[-1:]
-    site.updated = f"{last.updated_day} {last.updated_time}"
+    site.updated = last_time.strftime("%Y-%m-%d %H:%M:%S")
+    age = now.astimezone(UTC) - last_time.astimezone(UTC)
     if cfg.retention:
         site._userid = str(last.userid)
         site._username = str(last.username or "")
-        age = now - datetime.fromisoformat(site.updated)
         if not last_error and timedelta(0) <= age <= timedelta(
             hours=cfg.stale_hours or 24
         ):
@@ -308,7 +325,7 @@ def project(
         site.level = last.user_level or ""
         site.joined = last.join_at or ""
     site.scarcity = scarcity(last.seeding_info)
-    alerts(site, cfg, now, history)
+    alerts(site, cfg, now, history, age=age)
     return site
 
 
@@ -374,7 +391,10 @@ def entries(oper: SiteOper, cfg: Preferences) -> Iterator[tuple[Entry, str]]:
             )
 
 
-def access_records(oper: SiteOper) -> dict[str, tuple[bool, str]]:
+def access_records(
+    oper: SiteOper, now: datetime | None = None
+) -> dict[str, tuple[bool, str]]:
+    zone = (now or plugin_now()).tzinfo
     # API 工作线程复用宿主事件循环。后台调度线程没有 AnyIO 令牌。
     try:
         try:
@@ -392,8 +412,8 @@ def access_records(oper: SiteOper) -> dict[str, tuple[bool, str]]:
         ):
             continue
         try:
-            checked = datetime.fromisoformat(record.lst_mod_date)
-        except (ValueError, TypeError):
+            checked = datetime.fromisoformat(record.lst_mod_date).astimezone(zone)
+        except (ValueError, TypeError, OverflowError, OSError):
             continue
         result[record.domain] = (
             record.lst_state == 0,
@@ -402,11 +422,48 @@ def access_records(oper: SiteOper) -> dict[str, tuple[bool, str]]:
     return result
 
 
-def collect(cfg: Preferences, days: int = 365) -> Snapshot:
-    now = datetime.now(UTC).astimezone().replace(tzinfo=None)
+def collect_site(
+    cfg: Preferences, site_id: int, days: int = 1, now: datetime | None = None
+) -> Site | None:
+    """只构建单个站点的快照，供个人中心按需核验使用，避免读取全部站点数据。"""
+    now = now or plugin_now()
+    oper = SiteOper()
+    active = sorted(oper.list_active(), key=lambda s: s.id)
+    target = next((s for s in active if s.id == site_id), None)
+    if target is None or not target.domain or target.id is None:
+        return None
+    index = next((i for i, s in enumerate(active, 1) if s.id == site_id), 1)
+    entry = Entry(
+        id=str(target.id),
+        name=f"站点 {index}" if cfg.privacy else target.name or target.domain,
+        url="" if cfg.privacy else homepage(getattr(target, "url", None)),
+    )
+    site = Site(**entry.model_dump())
+    try:
+        project(site, oper.get_userdata_by_domain(target.domain), cfg, now, days)
+    except (
+        SQLAlchemyError,
+        RuntimeError,
+        ValueError,
+        TypeError,
+        OverflowError,
+        AttributeError,
+    ):
+        return Site(**entry.model_dump(), alerts=["读取站点快照失败"])
+    if cfg.retention:
+        site._policy_key = fingerprint(site.id, target.domain.lower())
+    if site._userid:
+        site._account = fingerprint(site.id, target.domain.lower(), site._userid)
+    if not cfg.privacy:
+        site.icon = cached_icon(oper, target.domain)
+    return site
+
+
+def collect(cfg: Preferences, days: int = 365, now: datetime | None = None) -> Snapshot:
+    now = now or plugin_now()
     sites = []
     oper = SiteOper()
-    access = access_records(oper)
+    access = access_records(oper, now)
     # 按站释放历史中的做种明细，避免把全站所有历史明细同时留在内存中。
     for entry, domain in entries(oper, cfg):
         if entry.id in cfg.excluded:
@@ -436,4 +493,9 @@ def collect(cfg: Preferences, days: int = 365) -> Snapshot:
         if not cfg.privacy:
             site.icon = cached_icon(oper, domain)
         sites.append(site)
-    return Snapshot(today=now.date().isoformat(), sites=sites)
+    midnight = (now + timedelta(days=1)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    return Snapshot(
+        today=now.date().isoformat(), next_day_at=midnight.isoformat(), sites=sites
+    )

@@ -182,11 +182,9 @@ def test_digest_once_with_fallback_and_private_names(monkeypatch):
             "monthly": True,
         }
     )
-    clock = Mock()
-    clock.now.return_value.astimezone.return_value = datetime.fromisoformat(
-        "2024-04-01T23:30:00+08:00"
-    )
-    monkeypatch.setattr(plugin, "datetime", clock)
+    # 上海周一、月首的凌晨，UTC 仍是三月的周日。
+    now = datetime.fromisoformat("2024-04-01T00:30:00+08:00")
+    monkeypatch.setattr(plugin, "plugin_now", lambda: now)
     data = Snapshot(
         today="2024-04-01",
         sites=[Site(id=str(i), name=f"站点 {i}") for i in range(1, 4)],
@@ -215,7 +213,7 @@ def test_digest_once_with_fallback_and_private_names(monkeypatch):
     monkeypatch.setattr(instance, "post_message", send)
     (job,) = instance.get_service()
     job["func"](**job["func_kwargs"])
-    assert collect.call_args.args[1] == 61
+    assert collect.call_args.args[1:] == (61, now)
     assert check.call_count == 3
     read.assert_called_once_with(key="签到-2024-04-01", plugin_id="AutoSignIn")
     assert send.call_count == 3

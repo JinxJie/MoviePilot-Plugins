@@ -1,14 +1,34 @@
 <script setup lang="ts">
 import SiteIcon from './SiteIcon.vue';
 import SiteRow from './SiteRow.vue';
-import { computed, onActivated, onDeactivated, ref, watch } from 'vue';
-import { type Host, type Site, type Retention, fmt, payload } from '../model';
+import { computed, ref, watch } from 'vue';
+import { useForeground } from '../dayRefresh';
+import {
+  type Host,
+  type Site,
+  type Retention,
+  type ProfileInfo,
+  activityLabel,
+  fmt,
+  payload,
+} from '../model';
 import { needsLogin, urgentFirst, stateLabels, retentionLabel, retentionTone } from './retention';
-const props = defineProps<
-  Pick<Host, 'api' | 'pluginId'> & { sites: Site[]; today: string; privacy?: boolean }
->();
-const emit = defineEmits<{ open: [id: string]; more: [] }>();
-const page = ref(0);
+const props = withDefaults(
+  defineProps<
+    Pick<Host, 'api' | 'pluginId'> & {
+      sites: Site[];
+      today: string;
+      privacy?: boolean;
+      busy?: boolean;
+      mode?: 'card' | 'dialog';
+      paused?: boolean;
+    }
+  >(),
+  { mode: 'card', paused: false },
+);
+const emit = defineEmits<{ open: [id: string]; more: []; refresh: [] }>();
+const dialog = computed(() => props.mode === 'dialog');
+const query = ref('');
 type Filter = Retention['state'] | 'all' | 'urgent' | 'near';
 const filter = ref<Filter>('all');
 function toggleFilter(key: Filter) {
@@ -34,8 +54,17 @@ const summary = [
   { key: 'exempt', label: '免登录' },
 ] as const;
 const filtered = computed(() => {
-  if (!counts.value.size) return props.sites;
-  return props.sites
+  let list = props.sites;
+  if (dialog.value && query.value) {
+    const keyword = query.value.toLowerCase();
+    list = list.filter(
+      (site) =>
+        site.name.toLowerCase().includes(keyword) ||
+        (!props.privacy && site.username.toLowerCase().includes(keyword)),
+    );
+  }
+  if (!counts.value.size) return list;
+  return list
     .filter((site) => {
       const state = site.retention?.state;
       if (filter.value === 'near') return state === 'today' || state === 'soon';
@@ -44,30 +73,32 @@ const filtered = computed(() => {
     })
     .sort(urgentFirst);
 });
-const visible = computed(() => filtered.value.slice(page.value * 6, page.value * 6 + 6));
-const active = ref(true);
+const visible = computed(() => (dialog.value ? filtered.value : filtered.value.slice(0, 6)));
+const foreground = useForeground();
+const active = computed(() => foreground.value && !props.busy && !props.paused);
 const recheck = ref(0);
+const recheckAll = ref(false);
+const targets = computed(() => (recheckAll.value ? props.sites : visible.value));
+function recheckShown() {
+  recheckAll.value = false;
+  recheck.value += 1;
+}
+function recheckAllSites() {
+  recheckAll.value = true;
+  recheck.value += 1;
+}
 const checking = ref(false);
 const direct = ref<Record<string, boolean | null>>({});
 type Attendance = { site_id: string; today: string; signed_today: boolean | null };
-onDeactivated(() => (active.value = false));
-onActivated(() => (active.value = true));
-watch([() => props.sites, filter], () => (page.value = 0));
 watch(counts, (states) => {
   if (!states.size) filter.value = 'all';
 });
-// 同一快照里切换保号筛选时，复用已发出的签到核验，包括仍在等待的请求。
+// 同一快照里切换筛选时复用请求；全站核验按队列并发读取。
 const attendance = new Map<string, Promise<unknown>>();
 watch(
-  [visible, () => props.pluginId, () => props.today, active, recheck, () => props.sites],
+  [targets, () => props.pluginId, () => props.today, active, recheck, () => props.sites],
   async ([sites, id, today, enabled, serial, snapshot], old, cleanup) => {
-    if (
-      !counts.value.size ||
-      !enabled ||
-      id !== old[1] ||
-      today !== old[2] ||
-      snapshot !== old[5]
-    ) {
+    if (id !== old?.[1] || today !== old?.[2] || snapshot !== old?.[5]) {
       attendance.clear();
     }
     let stale = false;
@@ -75,11 +106,11 @@ watch(
     direct.value = {};
     checking.value = !!enabled && sites.length > 0;
     if (!checking.value) return;
-    const force = serial > 0 && serial !== old[4];
+    const force = serial > 0 && serial !== old?.[4];
     const queue = [...sites];
-    async function worker() {
-      while (!stale && queue.length) {
-        const site = queue.shift()!;
+    async function worker(list: Site[]) {
+      while (!stale && active.value && list.length) {
+        const site = list.shift()!;
         try {
           let request = attendance.get(site.id);
           if (force || !request) {
@@ -103,23 +134,102 @@ watch(
         }
       }
     }
-    await Promise.all([worker(), worker(), worker()]);
+    await Promise.all([worker(queue), worker(queue), worker(queue), worker(queue)]);
     if (!stale) checking.value = false;
   },
   { immediate: true },
 );
+const profiles = ref<Record<string, ProfileInfo | null>>({});
+const checkingProfile = ref(false);
+const profileChecks = new Map<string, Promise<unknown>>();
+watch(
+  [targets, () => props.pluginId, () => props.today, active, recheck, () => props.sites],
+  async ([sites, id, today, enabled, serial, snapshot], old, cleanup) => {
+    if (id !== old?.[1] || today !== old?.[2] || snapshot !== old?.[5]) {
+      profileChecks.clear();
+    }
+    let stale = false;
+    cleanup(() => (stale = true));
+    profiles.value = {};
+    checkingProfile.value = !!enabled && sites.length > 0;
+    if (!checkingProfile.value) return;
+    const force = serial > 0 && serial !== old?.[4];
+    let updated = false;
+    const queue = [...sites];
+    async function worker(list: Site[]) {
+      while (!stale && active.value && list.length) {
+        const site = list.shift()!;
+        try {
+          let request = profileChecks.get(site.id);
+          if (force || !request) {
+            const path = `plugin/${id}/profile?site_id=${encodeURIComponent(site.id)}${force ? '&refresh=true' : ''}`;
+            request = props.api.get(path);
+            profileChecks.set(site.id, request);
+          }
+          const result = payload<ProfileInfo>(await request);
+          if (
+            !stale &&
+            result?.site_id === site.id &&
+            result.today === today &&
+            typeof result.ok === 'boolean'
+          ) {
+            profiles.value[site.id] = result;
+            if (result.updated) updated = true;
+          }
+        } catch {
+          // 单站读取失败时保留快照里的最近动向。
+        } finally {
+          if (!stale) profiles.value[site.id] ??= null;
+        }
+      }
+    }
+    await Promise.all([worker(queue), worker(queue), worker(queue), worker(queue)]);
+    if (!stale) {
+      checkingProfile.value = false;
+      if (updated) emit('refresh');
+    }
+  },
+  { immediate: true },
+);
+function profileReason(message?: string) {
+  if (!message) return '读取失败';
+  if (/失效/.test(message)) return '登录失效';
+  if (/cookie/i.test(message)) return '未配置';
+  if (/https/i.test(message)) return '需 HTTPS';
+  if (/缺少/.test(message)) return '无账号';
+  if (/未显示/.test(message)) return '无日期';
+  if (/无法核实/.test(message)) return '账号不符';
+  return '读取失败';
+}
 const rows = computed(() =>
   visible.value.map((site) => {
     const p = site.history.at(-1);
-    const time = site.checked_at || '';
-    const known = !!time && site.reachable != null;
-    const recent = time.startsWith(props.today);
-    const status = !known ? '未知' : site.reachable ? '访问成功' : '访问失败';
-    const tone = !known || !recent ? 'si-muted' : site.reachable ? 'si-pos' : 'si-neg';
     const pending = checking.value && direct.value[site.id] === undefined;
+    const profile = profiles.value[site.id];
+    const pendingProfile = checkingProfile.value && profile === undefined;
+    const activity = profile
+      ? profile.last_at || profile.last_login
+      : (site.retention?.last_at ?? site.retention?.last ?? '');
+    const activityTitle = profile
+      ? activity || profile.message
+      : site.retention?.last_at || site.retention?.last || '';
+    const label = activityLabel(activity, props.today);
+    const failed = !!profile && !profile.ok;
+    const activityText =
+      label ||
+      (pendingProfile
+        ? '核验中'
+        : failed
+          ? profileReason(profile.message)
+          : profile
+            ? '未读取'
+            : '—');
+    const activityTone =
+      label && activity.slice(0, 10) === props.today ? 'si-pos' : failed ? 'si-warn' : 'si-muted';
     return {
       site,
       pending,
+      profile,
       signed: pending ? null : (direct.value[site.id] ?? site.signed_today),
       source: pending
         ? '核验中'
@@ -129,23 +239,22 @@ const rows = computed(() =>
             ? 'AutoSignIn 当日记录'
             : '无可靠记录',
       p,
-      status,
-      tone,
-      time: !known ? '' : recent ? time.slice(11, 16) : time.slice(0, 10),
+      activityText,
+      activityTitle,
+      activityTone,
     };
   }),
 );
 </script>
 <template>
-  <section class="si-card si-status">
-    <div class="si-row">
+  <section :class="dialog ? 'si-status si-status-dialog' : 'si-card si-status'">
+    <div v-if="!dialog" class="si-row">
       <h2 class="si-heading">站点状态</h2>
-      <button @click="emit('more')">全部 {{ sites.length }} 站 ↗</button>
+      <button type="button" @click="emit('more')">全部 {{ sites.length }} 站</button>
     </div>
-    <p class="si-muted">
-      今日签到以站点为准，无法确认时参考 AutoSignIn 当日记录。<template v-if="counts.size"
-        >签到不算登录，临期含今日到期。</template
-      >
+    <p v-if="!dialog" class="si-muted">
+      最近动向读取自站点个人中心的「最近动向/最近登录」。今日签到以站点为准，无法确认时参考
+      AutoSignIn 当日记录。<template v-if="counts.size">签到不算登录，临期含今日到期。</template>
     </p>
     <div v-if="counts.size" class="si-row retention-filter">
       <button type="button" :aria-pressed="filter === 'urgent'" @click="toggleFilter('urgent')">
@@ -175,53 +284,74 @@ const rows = computed(() =>
       </select>
     </div>
     <div class="si-row status-actions">
-      <button :disabled="checking || !visible.length" @click="recheck++">
+      <input
+        v-if="dialog"
+        v-model.trim="query"
+        type="search"
+        class="status-search"
+        placeholder="搜索站点"
+        aria-label="搜索站点"
+      />
+      <button type="button" :disabled="checking || !visible.length" @click="recheckShown">
         {{ checking ? '核验中…' : '重新核验' }}
       </button>
-      <template v-if="filtered.length > 6">
-        <button :disabled="page === 0" @click="page--">上一页</button>
-        <span>{{ page + 1 }} / {{ Math.ceil(filtered.length / 6) }}</span>
-        <button :disabled="(page + 1) * 6 >= filtered.length" @click="page++">下一页</button>
-      </template>
+      <button type="button" :disabled="checking || !props.sites.length" @click="recheckAllSites">
+        {{ recheckAll && checking ? '全站核验中…' : '核验全部站点' }}
+      </button>
+      <span v-if="dialog" class="si-muted status-count"
+        >显示 {{ visible.length }} / {{ filtered.length }} 站</span
+      >
     </div>
     <p v-if="!visible.length" class="si-muted">没有符合条件的站点</p>
-    <div v-else class="status-row status-head" aria-hidden="true">
-      <span>站点名称</span><span>最近访问</span><span>今日签到</span
-      ><span>{{ counts.size ? (privacy ? '保号' : '等级 / 保号') : '账号等级' }}</span
-      ><span>累计上传</span><span>累计下载</span><span>分享率</span>
+    <div v-else class="status-list" :class="{ 'status-list-scroll': dialog }">
+      <div class="status-row status-head" aria-hidden="true">
+        <span>站点名称</span><span>最近动向</span><span>今日签到</span
+        ><span>{{ counts.size ? (privacy ? '保号' : '等级 / 保号') : '账号等级' }}</span
+        ><span>累计上传</span><span>累计下载</span><span>分享率</span>
+      </div>
+      <SiteRow
+        v-for="{
+          site,
+          p,
+          activityText,
+          activityTitle,
+          activityTone,
+          signed,
+          source,
+          pending,
+        } in rows"
+        :key="site.id"
+        :name="site.name"
+        class="status-row"
+        @open="emit('open', site.id)"
+      >
+        <span class="status-site"
+          ><SiteIcon :site="privacy ? { name: site.name } : site" /><b>{{ site.name }}</b></span
+        >
+        <span class="status-badge" :class="activityTone" :title="activityTitle"
+          ><span>{{ activityText }}</span></span
+        >
+        <span
+          class="status-sign"
+          :title="source"
+          :class="signed == null ? 'si-muted' : signed ? 'si-pos' : 'si-neg'"
+        >
+          {{ pending ? '核验中' : signed == null ? '未确认' : signed ? '已签到' : '未签到' }}
+        </span>
+        <span class="status-level">
+          {{ privacy ? '' : site.level || '—' }}
+          <b
+            v-if="site.retention"
+            :class="retentionTone(site.retention.state)"
+            :title="privacy ? undefined : site.retention.policy_note || site.retention.reason"
+            >{{ retentionLabel(site.retention, privacy) }}</b
+          >
+        </span>
+        <span><small>上传</small>{{ fmt(p?.upload ?? null) }}</span
+        ><span><small>下载</small>{{ fmt(p?.download ?? null) }}</span
+        ><span><small>分享率</small>{{ fmt(p?.ratio ?? null, 'ratio') }}</span>
+      </SiteRow>
     </div>
-    <SiteRow
-      v-for="{ site, p, status, tone, time, signed, source, pending } in rows"
-      :key="site.id"
-      :name="site.name"
-      class="status-row"
-      @open="emit('open', site.id)"
-    >
-      <span class="status-site"
-        ><SiteIcon :site="privacy ? { name: site.name } : site" /><b>{{ site.name }}</b></span
-      >
-      <span class="status-badge" :class="tone" :title="site.checked_at"
-        ><span
-          >{{ status }}<time v-if="time">{{ time }}</time></span
-        ></span
-      >
-      <span
-        class="status-sign"
-        :title="source"
-        :class="signed == null ? 'si-muted' : signed ? 'si-pos' : 'si-neg'"
-      >
-        {{ pending ? '核验中' : signed == null ? '未确认' : signed ? '已签到' : '未签到' }}
-      </span>
-      <span class="status-level">
-        {{ privacy ? '' : site.level || '—' }}
-        <b v-if="site.retention" :class="retentionTone(site.retention.state)">{{
-          retentionLabel(site.retention, privacy)
-        }}</b>
-      </span>
-      <span><small>上传</small>{{ fmt(p?.upload ?? null) }}</span
-      ><span><small>下载</small>{{ fmt(p?.download ?? null) }}</span
-      ><span><small>分享率</small>{{ fmt(p?.ratio ?? null, 'ratio') }}</span>
-    </SiteRow>
   </section>
 </template>
 <style scoped>
@@ -282,6 +412,37 @@ const rows = computed(() =>
 }
 .status-actions button:disabled {
   opacity: 0.55;
+}
+.status-search {
+  width: min(210px, 100%);
+}
+.status-count {
+  margin-left: auto;
+  font-size: 12px;
+}
+.si-status-dialog {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  gap: 8px;
+  min-height: 0;
+  min-width: 0;
+}
+.status-list {
+  min-width: 0;
+}
+.status-list-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-width: thin;
+  padding-right: 4px;
+}
+.si-status-dialog .status-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--card);
 }
 .status-row {
   display: grid;

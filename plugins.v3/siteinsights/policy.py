@@ -1,10 +1,11 @@
 """按站点缓存官方规则，按账号和当天的有效快照判断保号条件。"""
 
 from datetime import date, timedelta
+from typing import Self
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ValidationError, field_validator
 
-from .official import Official
+from .official import Official, safe_failure_reason
 from .retention import Rule, Status, evaluate, normalized
 from .retention_profile import ProfileResult
 from .statistics import Preferences, Site
@@ -15,18 +16,25 @@ class RuleCache(BaseModel):
     verified: date | None = None
     rules: Official | None = None
     failed: bool = False
+    failure_reason: str = ""
     changed: bool = False
 
+    @field_validator("failure_reason", mode="before")
     @classmethod
-    def load(cls, value: object) -> "RuleCache":
+    def _validate_reason(cls, value: object) -> str:
+        return safe_failure_reason(value)
+
+    @classmethod
+    def load(cls, value: object) -> Self:
         try:
             return cls.model_validate(value)
         except ValidationError:
             return cls()
 
-    def update(self, result: Official | None, today: date) -> None:
+    def update(self, result: Official | None, today: date, reason: str = "") -> None:
         self.attempted = today
         self.failed = result is None
+        self.failure_reason = safe_failure_reason(reason) if self.failed else ""
         if result is not None:
             if self.rules is not None and self.rules != result:
                 self.changed = True
@@ -38,6 +46,7 @@ def save_profile(record: dict[str, str], result: ProfileResult, checked: str) ->
     record.pop("signin", None)
     if result.day is not None:
         record["profile"] = result.day.isoformat()
+        record["profile_at"] = result.at or result.day.isoformat()
         record["profile_checked_at"] = checked
     # 封存与登录是两个独立事实，不能从登录日期推断封存状态。
     record.pop("parked", None)
@@ -88,11 +97,11 @@ def assess(
     official = cache.rules
     notes: list[str] = []
     if cache.failed:
-        notes.append(
-            "站规读取失败，已保留上次核验结果。"
-            if official
-            else "未读到有效站规，请核对站点规则。"
-        )
+        reason = "" if cfg.privacy else safe_failure_reason(cache.failure_reason)
+        if official:
+            notes.append(f"{reason or '站规读取失败'}，已保留上次核验结果。")
+        else:
+            notes.append(f"{reason or '未读到有效站规'}，请核对站点规则。")
     if cache.changed:
         notes.append("站规有变更，请核对原文。")
     days = cfg.retention_period
@@ -160,6 +169,7 @@ def assess(
     status.policy_source = source
     status.policy_note = "".join(notes)
     status.verified_at = cache.verified.isoformat() if cache.verified else ""
+    status.profile_checked_at = record.get("profile_checked_at", "")
     if not cfg.privacy:
         status.official = official
         status.parked = parked

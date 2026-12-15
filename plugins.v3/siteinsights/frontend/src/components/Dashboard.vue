@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import SiteIcon from './SiteIcon.vue';
-import { computed, ref, watch, onBeforeUnmount, onActivated, onDeactivated } from 'vue';
+import { computed, ref, watch, onBeforeUnmount, onDeactivated } from 'vue';
+import { useDayRefresh } from '../dayRefresh';
 import {
   load,
   type Host,
@@ -33,8 +34,10 @@ const down = computed(() =>
   sum(state.value.sites.map((s) => daily(s, state.value.today)?.down ?? null)),
 );
 let epoch = 0;
+const loading = ref(false);
 async function fetchData() {
   const request = ++epoch;
+  loading.value = true;
   try {
     const result = await load(props, 7);
     if (request === epoch) {
@@ -44,26 +47,25 @@ async function fetchData() {
     }
   } catch {
     if (request === epoch) error.value = true;
+  } finally {
+    if (request === epoch) loading.value = false;
   }
 }
+const requestRefresh = useDayRefresh(state, () => loading.value, fetchData);
 watch(
   () => [props.pluginId, props.refreshKey],
   () => {
+    epoch++;
+    loading.value = false;
     state.value = { today: '', sites: [] };
-    fetchData();
+    requestRefresh();
   },
   { immediate: true },
 );
-let paused = false;
 onDeactivated(() => {
-  paused = true;
   epoch++;
-});
-onActivated(() => {
-  if (paused) {
-    paused = false;
-    fetchData();
-  }
+  if (loading.value) requestRefresh();
+  loading.value = false;
 });
 onBeforeUnmount(() => epoch++);
 </script>
@@ -75,7 +77,7 @@ onBeforeUnmount(() => epoch++);
     <div class="si-card">
       <div class="si-row">
         <h2 class="si-heading">站点数仓</h2>
-        <button @click="fetchData">刷新</button>
+        <button :disabled="loading" @click="requestRefresh">刷新</button>
       </div>
       <p v-if="error">读取失败，请稍后重试</p>
       <p v-else-if="!state.today">读取中…</p>

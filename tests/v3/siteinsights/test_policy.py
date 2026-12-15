@@ -1,9 +1,10 @@
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 from app.plugins import siteinsights as plugin
+from app.plugins.siteinsights.clock import plugin_now
 from app.plugins.siteinsights.official import Evidence, Official
 from app.plugins.siteinsights.policy import RuleCache, assess
 from app.plugins.siteinsights.retention import RuleRefreshRequest, fingerprint
@@ -97,6 +98,75 @@ def test_conservative_precedence_freshness_and_privacy():
     assert status().days == 12 and "变更" in status().policy_note
 
 
+def test_failed_check_preserves_old_rules_and_hides_diagnostic_in_privacy():
+    previous = TODAY - timedelta(days=1)
+    old = rules()
+    cache = RuleCache.load({"rules": old.model_dump(), "verified": previous})
+    assert cache.failure_reason == ""
+    reason = "保号公告读取失败（HTTP 403，访问被拒绝）"
+    cache.update(None, TODAY, reason=reason)
+    cache = RuleCache.load(cache.model_dump(mode="json"))
+    assert cache.failed and cache.failure_reason == reason
+    assert (
+        cache.rules == old and cache.verified == previous and cache.attempted == TODAY
+    )
+    site = station("Nexus Master")
+    site._community_levels = ["Nexus Master"]
+
+    def status(**cfg):
+        return assess(
+            site, TODAY, Preferences(retention_community=True, **cfg), {}, cache
+        )
+
+    assert status().state != "exempt" and status().days == 30
+    assert reason in status().policy_note and "已保留" in status().policy_note
+    private = status(privacy=True)
+    assert "读取失败" in private.policy_note and "403" not in private.model_dump_json()
+    assert status(retention_rules={"1": {"exempt": ["Nexus Master"]}}).state == "exempt"
+    cache.update(old, TODAY)
+    assert not cache.failed and not cache.failure_reason and cache.verified == TODAY
+    assert status().state == "exempt" and reason not in status().policy_note
+
+
+@pytest.mark.parametrize(
+    "value", [None, ["private"], "站规读取失败（https://private.invalid/）"]
+)
+def test_untrusted_reason_cannot_drop_rules_or_leak(value):
+    cache = RuleCache.load(
+        {"rules": rules().model_dump(), "failed": True, "failure_reason": value}
+    )
+    assert cache.rules == rules() and not cache.failure_reason
+    cache.update(None, TODAY, reason=value)
+    assert (
+        cache.failed
+        and not cache.failure_reason
+        and "private" not in cache.model_dump_json()
+    )
+
+
+@pytest.mark.parametrize("source", ["官方", "社区", "首次失败回退社区"])
+def test_unmatched_custom_exemption_blocks_fallback_without_custom_period(source):
+    cache = RuleCache()
+    if source == "官方":
+        cache.update(Official(exempt_min_level="User"), TODAY)
+    elif source == "首次失败回退社区":
+        cache.update(None, TODAY, reason="未识别到有效保号条款")
+
+    def status(exempt):
+        cfg = Preferences(
+            retention_community=True, retention_rules={"1": {"exempt": exempt}}
+        )
+        return assess(station(), TODAY, cfg, {}, cache)
+
+    automatic = status([])
+    assert automatic.state == "exempt"
+    assert automatic.policy_source == (
+        "站点官方规则" if source == "官方" else "社区等级建议"
+    )
+    assert status(["VIP"]).state != "exempt"
+    assert status(["User"]).policy_source == "自定义豁免"
+
+
 @pytest.fixture
 def runtime(monkeypatch):
     instance = plugin.SiteInsights()
@@ -153,7 +223,7 @@ def test_default_collection_without_notifications_and_manual_refresh(runtime):
 def test_account_isolated_parking_and_zero_notice(runtime):
     instance, data, _, _ = runtime
     instance.init_plugin({"retention": True, "retention_notify": True})
-    today = datetime.now(UTC).astimezone().date()
+    today = plugin_now().date()
     data.today = today.isoformat()
     site = data.sites[0]
     site._retention_level = "Extreme User"

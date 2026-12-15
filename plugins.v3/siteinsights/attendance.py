@@ -44,12 +44,25 @@ def parse_homepage(text: str) -> bool | None:
             continue
         parent = hidden.getparent()
         if parent is not None:
+            # 移除图标/隐藏元素时保留其后的文本。
+            tail = hidden.tail
+            if tail:
+                previous = hidden.getprevious()
+                if previous is not None:
+                    previous.tail = (previous.tail or "") + tail
+                else:
+                    parent.text = (parent.text or "") + tail
             parent.remove(hidden)
     signals: set[bool] = set()
-    translations = str.maketrans("簽還經點擊", "签还经点击")
+    positive = False
+    negative = False
+    action_negative = False
+    translations = str.maketrans("簽還經點擊補領", "签还经点击补领")
     for node in root.xpath(
         "//a | //button | //input[@type='button' or @type='submit'] | //div[not(*)] | "
-        "//shark-icon-button | //span | //b | //strong | //*[@id='sign_in' or @id='signed']"
+        "//shark-icon-button | //span | //b | //strong | //p | //font | //em | //small | "
+        "//label | //li | "
+        "//*[@id='sign_in' or @id='signed' or @id='showup' or @id='attendance-wrap']"
     ):
         label = (
             "".join(node.itertext()).strip()
@@ -59,18 +72,40 @@ def parse_homepage(text: str) -> bool | None:
             or ""
         )
         label = re.sub(r"\s+", "", label).translate(translations)
-        if re.fullmatch(
-            r"(?:今日|今天)?(?:已(?:经)?(?:签到|打卡)|签到成功|打卡成功)[!！。]?", label
-        ) or re.match(r"(?:今日|今天)?(?:已签到[，,]?)?签到已得\d", label):
+        label = label.strip("[]【】()（）")
+        if not label or len(label) > 60:
+            continue
+        if re.search(
+            r"(?:已(?:经)?(?:签到|打卡)|签到成功|打卡成功|签到已得|签到已领|签到得)",
+            label,
+        ):
+            positive = True
             signals.add(True)
         elif (
             re.fullmatch(r"(?:今日|今天)?(?:尚|还)?未(?:签到|打卡)[!！。]?", label)
             or node.tag in ("a", "button", "input", "shark-icon-button")
             and re.fullmatch(
-                r"(?:点击|立即|我要|每日|今日|去)?(?:签到|打卡)[!！]?", label
+                r"(?:点击|立即|我要|今日|去|马上)?(?:签到|打卡)[!！]?", label
             )
         ):
+            negative = True
             signals.add(False)
+            # 明确的签到按钮与已签到状态冲突时保持未知；普通导航链接不覆盖已签到状态。
+            if node.tag in ("button", "input", "shark-icon-button") or node.get(
+                "id"
+            ) in ("showup", "sign_in"):
+                action_negative = True
+    if not positive:
+        whole = re.sub(r"\s+", "", "".join(root.itertext())).translate(translations)
+        if re.search(r"签到已得\d+", whole):
+            positive = True
+            signals.add(True)
+    if positive and action_negative:
+        return None
+    if positive:
+        return True
+    if negative:
+        return False
     return signals.pop() if len(signals) == 1 else None
 
 

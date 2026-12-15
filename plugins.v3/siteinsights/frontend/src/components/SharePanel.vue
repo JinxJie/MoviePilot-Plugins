@@ -5,14 +5,27 @@ import { computed, ref } from 'vue';
 import { type Site, fmt, series, sum } from '../model';
 import { colors, isFlow, labels, summarize } from './trend';
 
-const props = defineProps<{ sites: Site[]; days: string[]; compact?: boolean }>();
-const emit = defineEmits<{ open: [id: string] }>();
+const props = defineProps<{
+  sites: Site[];
+  days: string[];
+  compact?: boolean;
+  full?: boolean;
+  embedded?: boolean;
+}>();
+const emit = defineEmits<{ open: [id: string]; more: [] }>();
 const flows = ['up', 'down'] as const;
 const shares = [...flows, 'size', 'seeding'] as const;
 const shareMetric = ref<(typeof shares)[number]>('up');
+function colorAt(index: number) {
+  if (props.full && index >= colors.length) {
+    return `hsl(${(index * 137.508 + 24) % 360} 62% 56%)`;
+  }
+  return colors[index] ?? 'var(--muted)';
+}
 const share = computed(() => {
-  const metric = props.compact && !isFlow(shareMetric.value) ? 'up' : shareMetric.value;
-  const limit = props.compact ? 4 : 5;
+  const metric =
+    (props.compact || props.embedded) && !isFlow(shareMetric.value) ? 'up' : shareMetric.value;
+  const limit = props.compact ? 4 : props.full ? Number.POSITIVE_INFINITY : 5;
   const days = isFlow(metric) ? props.days : props.days.slice(-1);
   const entries = props.sites.map((site) => ({
     site,
@@ -22,36 +35,45 @@ const share = computed(() => {
     .filter((entry) => entry.total !== null && entry.total > 0)
     .sort((a, b) => Number(b.total) - Number(a.total));
   const total = sum(entries.map((entry) => entry.total));
-  const groups = positive.slice(0, limit).map((entry) => ({
+  const shown = positive.slice(0, limit);
+  const groups = shown.map((entry, index) => ({
     id: entry.site.id,
     icon: entry.site.icon,
     url: entry.site.url,
     name: entry.site.name,
     amount: Number(entry.total),
+    color: colorAt(index),
   }));
-  if (positive.length > limit)
+  if (!props.full && positive.length > limit)
     groups.push({
       id: '',
       icon: '',
       url: '',
       name: `其他 ${positive.length - limit} 站`,
       amount: positive.slice(limit).reduce((acc, e) => acc + Number(e.total), 0),
+      color: colorAt(groups.length),
     });
   let offset = 0;
-  const slices = groups.map((item, i) => {
+  const slices = groups.map((item) => {
     const percent = total ? (item.amount / total) * 100 : 0;
-    const slice = { ...item, percent, offset, color: colors[i] ?? 'var(--muted)' };
+    const slice = { ...item, percent, offset };
     offset += percent;
     return slice;
   });
-  return { metric, total, slices, incomplete: entries.filter((e) => e.count < days.length).length };
+  return {
+    metric,
+    total,
+    slices,
+    positiveCount: positive.length,
+    incomplete: entries.filter((e) => e.count < days.length).length,
+  };
 });
 </script>
 
 <template>
-  <section class="si-card si-panel" :class="{ 'si-compact': compact }">
-    <div class="si-head">
-      <h3 class="si-heading">{{ compact ? '流量占比' : '站点占比' }}</h3>
+  <section class="si-card si-panel" :class="{ 'si-compact': compact, 'si-embedded': embedded }">
+    <div v-if="!embedded" class="si-head">
+      <h3 class="si-heading">{{ compact ? '流量占比' : full ? '全部站点占比' : '站点占比' }}</h3>
       <div v-if="compact" class="si-switch" role="group" aria-label="占比指标">
         <button
           v-for="m in flows"
@@ -68,6 +90,19 @@ const share = computed(() => {
           {{ isFlow(m) ? '累计' : '期末' }}{{ labels[m] }}
         </option>
       </select>
+    </div>
+    <div v-else class="si-head si-embedded-head">
+      <div class="si-switch" role="group" aria-label="占比指标">
+        <button
+          v-for="m in flows"
+          :key="m"
+          type="button"
+          :aria-pressed="share.metric === m"
+          @click="shareMetric = m"
+        >
+          {{ labels[m] }}
+        </button>
+      </div>
     </div>
     <div class="si-allocation">
       <div class="si-donut">
@@ -107,7 +142,7 @@ const share = computed(() => {
             class="si-name"
             :title="compact ? slice.name : undefined"
             >{{ slice.name }}</span
-          ><b v-if="!compact">{{ fmt(slice.amount, share.metric) }}</b
+          ><b class="si-amount">{{ fmt(slice.amount, share.metric) }}</b
           ><span class="si-percent"
             >{{ slice.percent < 0.1 ? '<0.1' : slice.percent.toFixed(1) }}%</span
           >
@@ -120,6 +155,14 @@ const share = computed(() => {
     <p v-if="share.incomplete" class="si-hint">
       {{ share.incomplete }} 个站点数据不完整，仅统计已有记录。
     </p>
+    <button
+      v-if="compact && props.sites.length > 4"
+      type="button"
+      class="si-more"
+      @click="emit('more')"
+    >
+      全部站点
+    </button>
   </section>
 </template>
 
@@ -213,6 +256,12 @@ const share = computed(() => {
   flex: 1;
   min-width: 0;
 }
+.si-amount {
+  flex: none;
+  font-size: 13px;
+  font-weight: 550;
+  white-space: nowrap;
+}
 .si-percent {
   min-width: 52px;
   text-align: right;
@@ -229,6 +278,9 @@ const share = computed(() => {
   .si-analysis-row {
     font-size: 13px;
     gap: 7px;
+  }
+  .si-embedded .si-donut {
+    position: static;
   }
 }
 
@@ -290,6 +342,11 @@ const share = computed(() => {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.si-compact .si-amount {
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 500;
+}
 .si-compact .si-percent {
   min-width: 0;
   color: var(--text);
@@ -298,5 +355,27 @@ const share = computed(() => {
 }
 .si-compact .si-hint {
   margin: 0;
+}
+.si-compact .si-more {
+  margin-top: 8px;
+  font-size: 13px;
+}
+.si-embedded {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+}
+.si-embedded-head {
+  justify-content: flex-start;
+}
+.si-embedded .si-allocation {
+  align-items: start;
+  margin-top: 10px;
+}
+.si-embedded .si-donut {
+  position: sticky;
+  top: 0;
 }
 </style>

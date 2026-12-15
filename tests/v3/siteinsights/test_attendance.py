@@ -23,6 +23,22 @@ LOGIN = '<a href="logout.php">退出</a>'
         ('<input type="button" value="打卡">', False),
         ("<button>今日未签到</button>", False),
         ('<a href="attendance.php">签到记录</a>', None),
+        ('<a href="bakatest.php">每日签到</a>', None),
+        ('<a href="attendance.php">[签到得憨豆]</a>', True),
+        (
+            (
+                '<a href="attendance.php">[签到已得240, 补签卡: 9]</a>'
+                '<a class="nav" href="/attendance.php">签到</a>'
+            ),
+            True,
+        ),
+        (
+            (
+                '<table><tr><td><a href="use.php">使用</a>: 1,331,742.0&nbsp;(签到已得100) '
+                '<a href="invite.php">邀请</a></td></tr></table>'
+            ),
+            True,
+        ),
         ('<input type="password"><b>已签到</b>', None),
         ("<span hidden>已签到</span><button>签到</button>", False),
         ("<span>已签到</span><button>签到</button>", None),

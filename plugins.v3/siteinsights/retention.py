@@ -67,6 +67,21 @@ class RuleRefreshRequest(ProfileRefreshRequest):
 class ProfileRefresh(BaseModel):
     saved: bool = False
     last_login: str = ""
+    last_at: str = ""
+    parked: bool | None = None
+    checked_at: str = ""
+    message: str = ""
+
+
+class ProfileInfo(BaseModel):
+    site_id: str
+    today: str
+    ok: bool = False
+    updated: bool = False
+    last_login: str = ""
+    last_at: str = ""
+    parked: bool | None = None
+    checked_at: str = ""
     message: str = ""
 
 
@@ -84,6 +99,7 @@ class Status(BaseModel):
     days: int | None = None
     remaining: int | None = None
     last: str = ""
+    last_at: str = ""
     due: str = ""
     source: str = ""
     reason: str = ""
@@ -92,6 +108,7 @@ class Status(BaseModel):
     policy_source: str = ""
     parked: bool | None = None
     verified_at: str = ""
+    profile_checked_at: str = ""
     policy_note: str = ""
     zero_warning: str = ""
     official: Official | None = None
@@ -172,6 +189,11 @@ def evaluate(
     due = last + timedelta(days=days)
     left = (due - today).days
     status.last, status.due, status.remaining = last.isoformat(), due.isoformat(), left
+    status.last_at = (
+        record.get("profile_at", "") or last.isoformat()
+        if status.source == "站点个人中心"
+        else last.isoformat()
+    )
     if left < 0:
         status.state, status.label = "overdue", f"已超期 {-left} 天"
     elif not left:

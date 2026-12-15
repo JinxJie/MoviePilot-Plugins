@@ -8,9 +8,9 @@ import {
   nextTick,
   watch,
   onBeforeUnmount,
-  onActivated,
   onDeactivated,
 } from 'vue';
+import { useDayRefresh } from '../dayRefresh';
 import { useHostEnvironment } from '../hostEnv';
 import {
   type Host,
@@ -26,6 +26,7 @@ import {
   tone,
   score,
   sum,
+  periodLabel,
 } from '../model';
 import Trend from './Trend.vue';
 import SharePanel from './SharePanel.vue';
@@ -36,6 +37,9 @@ import Analysis from './Analysis.vue';
 import Summary from './Summary.vue';
 import Directory from './Directory.vue';
 import ConfigPage from './Config.vue';
+import RankingDialog from './RankingDialog.vue';
+import ShareDialog from './ShareDialog.vue';
+import StatusDialog from './StatusDialog.vue';
 import '../styles.css';
 const props = defineProps<Host>();
 const emit = defineEmits<{ close: [] }>();
@@ -53,7 +57,9 @@ const active = ref('总览'),
   selected = ref(''),
   metric = ref<Metric>('both');
 const rankBy = ref<Metric>('up'),
-  expand = ref(false),
+  rankDialog = ref(false),
+  shareDialog = ref(false),
+  statusDialog = ref(false),
   period = ref(7),
   start = ref(''),
   end = ref('');
@@ -85,6 +91,22 @@ const ranking = computed(() => {
     .sort((a, b) => b.n - a.n);
   const total = sum(rows.map((r) => Math.abs(r.n)));
   return rows.map((r) => ({ ...r, part: total ? (Math.abs(r.n) * 100) / total : 0 }));
+});
+const rankLabels = {
+  up: '上传量',
+  bonus: '魔力值',
+  ratio: '分享率',
+  down: '下载占比',
+  net: '净上传',
+  size: '做种体积',
+  seeding: '做种数量',
+} as const;
+const rankLabel = computed(() => rankLabels[rankBy.value as keyof typeof rankLabels] ?? '上传量');
+const rankRange = computed(() => {
+  const base = selected.value || `${days.value[0]} 至 ${days.value.at(-1)}`;
+  return !selected.value && ['size', 'seeding', 'ratio', 'bonus'].includes(rankBy.value)
+    ? `${base} · 期末快照`
+    : base;
 });
 const insight = computed(() => {
   const span = days.value.length;
@@ -133,7 +155,9 @@ function navigate(tab: string, id = '') {
   detailId.value = id;
   selected.value = '';
   metric.value = 'both';
-  expand.value = false;
+  rankDialog.value = false;
+  shareDialog.value = false;
+  statusDialog.value = false;
   editing.value = false;
   top();
 }
@@ -165,7 +189,7 @@ async function save(next: Config) {
     editing.value = false;
     data.value = { today: '', sites: [] };
     config.value = next;
-    await refresh(true);
+    requestRefresh();
     top();
   } catch {
     if (epoch === generation) error.value = '保存未成功，修改已保留，请重试。';
@@ -180,28 +204,41 @@ function favorite(id: string) {
     favorites: fav.includes(id) ? fav.filter((v) => v !== id) : [...fav, id],
   });
 }
+const detail = ref<InstanceType<typeof RetentionDetail>>();
+const dialogOpen = computed(() => rankDialog.value || shareDialog.value || statusDialog.value);
+watch(dialogOpen, (open) => root.value?.classList.toggle('si-dialog-open', open));
+const requestRefresh = useDayRefresh(
+  data,
+  () => loading.value || saving.value || editing.value || !!detail.value?.working,
+  () => refresh(!today.value),
+);
 watch(
   () => props.pluginId,
   () => {
+    generation++;
+    loading.value = false;
     data.value = { today: '', sites: [] };
     config.value = settings();
     navigate('总览');
-    refresh(true);
+    requestRefresh();
   },
   { immediate: true },
 );
-let paused = false;
 onDeactivated(() => {
   generation++;
-  paused = true;
+  rankDialog.value = false;
+  shareDialog.value = false;
+  statusDialog.value = false;
+  if (loading.value || saving.value || detail.value?.working) requestRefresh();
+  loading.value = false;
 });
-onActivated(() => {
-  if (paused) {
-    paused = false;
-    refresh();
-  }
+onBeforeUnmount(() => {
+  generation++;
+  rankDialog.value = false;
+  shareDialog.value = false;
+  statusDialog.value = false;
+  root.value?.classList.remove('si-dialog-open');
 });
-onBeforeUnmount(() => generation++);
 const history = computed(
   () => site.value?.history.filter((p) => scope.value.includes(p.day)).reverse() ?? [],
 );
@@ -215,7 +252,7 @@ const history = computed(
   >
     <div class="si-main">
       <p v-if="error" role="alert" class="si-notice">
-        {{ error }} <button v-if="!editing" @click="refresh(!today)">重试</button>
+        {{ error }} <button v-if="!editing" @click="requestRefresh">重试</button>
       </p>
       <ConfigPage
         v-if="editing"
@@ -244,7 +281,7 @@ const history = computed(
           @close="emit('close')"
           @navigate="navigate"
           @open="open"
-          @refresh="refresh()"
+          @refresh="requestRefresh"
           @settings="
             editing = true;
             top();
@@ -257,7 +294,7 @@ const history = computed(
             </div>
             <div class="si-segment">
               <button
-                v-for="k in [7, 30, 90, 365, 0]"
+                v-for="k in [1, 7, 30, 365, 0]"
                 :key="k"
                 :aria-pressed="period === k"
                 @click="
@@ -265,7 +302,7 @@ const history = computed(
                   selected = '';
                 "
               >
-                {{ k === 365 ? '一年' : k ? `${k} 天` : '自定义' }}
+                {{ k ? periodLabel(k) : '自定义' }}
               </button>
             </div>
           </div>
@@ -275,6 +312,7 @@ const history = computed(
           <template v-else-if="site || active === '总览'">
             <RetentionDetail
               v-if="site?.retention"
+              ref="detail"
               :key="site.id"
               :api="api"
               :plugin-id="pluginId"
@@ -282,7 +320,7 @@ const history = computed(
               :config="config"
               :today="today"
               :busy="saving || loading"
-              @refresh="refresh()"
+              @refresh="requestRefresh"
             />
             <Summary
               :sites="sites"
@@ -319,39 +357,26 @@ const history = computed(
                 :days="days"
                 :detail="!!site"
               />
-              <SharePanel v-if="!site" :sites="sites" :days="scope" compact @open="open" />
+              <SharePanel
+                v-if="!site"
+                :sites="sites"
+                :days="scope"
+                compact
+                @open="open"
+                @more="shareDialog = true"
+              />
               <section v-if="!site" class="si-card si-ranking">
                 <div class="si-row">
                   <h2 class="si-heading">站点排行</h2>
                   <select v-model="rankBy" aria-label="排行指标" class="si-select">
-                    <option
-                      v-for="(label, k) in {
-                        up: '上传量',
-                        bonus: '魔力值',
-                        ratio: '分享率',
-                        down: '下载占比',
-                        net: '净上传',
-                        size: '做种体积',
-                        seeding: '做种数量',
-                      }"
-                      :key="k"
-                      :value="k"
-                    >
+                    <option v-for="(label, k) in rankLabels" :key="k" :value="k">
                       {{ label }}
                     </option>
                   </select>
                 </div>
-                <p class="si-muted">
-                  {{ selected || `${days[0]} 至 ${days.at(-1)}`
-                  }}{{
-                    !selected && ['size', 'seeding', 'ratio', 'bonus'].includes(rankBy)
-                      ? ' · 期末快照'
-                      : ''
-                  }}
-                  · {{ ranking.length }} 站有数据
-                </p>
+                <p class="si-muted">{{ rankRange }} · {{ ranking.length }} 站有数据</p>
                 <SiteRow
-                  v-for="(r, i) in ranking.slice(0, expand ? undefined : 5)"
+                  v-for="(r, i) in ranking.slice(0, 5)"
                   :key="r.site.id"
                   :name="r.site.name"
                   class="si-rank"
@@ -373,8 +398,8 @@ const history = computed(
                   >
                 </SiteRow>
                 <div v-if="!ranking.length" class="si-empty">暂无可比较记录</div>
-                <button v-if="ranking.length > 5" class="si-more" @click="expand = !expand">
-                  {{ expand ? '收起' : '全部站点' }}
+                <button v-if="ranking.length > 5" class="si-more" @click="rankDialog = true">
+                  全部站点
                 </button>
               </section>
             </div>
@@ -384,9 +409,12 @@ const history = computed(
               :plugin-id="pluginId"
               :sites="sites"
               :today="today"
+              :busy="loading || saving"
+              :paused="statusDialog"
               :privacy="config.privacy"
               @open="open"
-              @more="navigate('站点')"
+              @more="statusDialog = true"
+              @refresh="requestRefresh"
             />
             <section v-if="site" class="si-card">
               <h2 class="si-heading">保种分布</h2>
@@ -454,12 +482,12 @@ const history = computed(
           <template v-else
             ><div class="si-segment">
               <button
-                v-for="d in [7, 30, 90, 365]"
+                v-for="d in [1, 7, 30, 365]"
                 :key="d"
                 :aria-pressed="period === d"
                 @click="period = d"
               >
-                {{ d === 365 ? '一年' : `${d} 天` }}
+                {{ periodLabel(d) }}
               </button>
             </div>
             <Analysis
@@ -472,5 +500,33 @@ const history = computed(
           /></template> </template
       ></template>
     </div>
+    <RankingDialog
+      v-if="rankDialog && !site"
+      :ranking="ranking"
+      :metric="rankBy"
+      :metric-label="rankLabel"
+      :range="rankRange"
+      @open="open"
+      @close="rankDialog = false"
+    />
+    <ShareDialog
+      v-if="shareDialog && !site"
+      :sites="sites"
+      :days="scope"
+      @open="open"
+      @close="shareDialog = false"
+    />
+    <StatusDialog
+      v-if="statusDialog && !site"
+      :api="api"
+      :plugin-id="pluginId"
+      :sites="sites"
+      :today="today"
+      :busy="loading || saving"
+      :privacy="config.privacy"
+      @open="open"
+      @refresh="requestRefresh"
+      @close="statusDialog = false"
+    />
   </div>
 </template>
