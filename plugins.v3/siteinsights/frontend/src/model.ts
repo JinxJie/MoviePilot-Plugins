@@ -46,6 +46,22 @@ export interface Retention {
   reason: string;
   revision: string;
   label: string;
+  policy_source?: string;
+  parked?: boolean | null;
+  verified_at?: string;
+  policy_note?: string;
+  zero_warning?: string;
+  official?: {
+    normal_days: number | null;
+    parked_days: number | null;
+    exempt_min_level: string;
+    parked_exempt_min_level: string;
+    zero_days: number | null;
+    action: string;
+    browser_only: boolean;
+    conflict: boolean;
+    sources: { title: string; url: string; quotes: string[] }[];
+  } | null;
 }
 export interface Entry {
   id: string;
@@ -87,7 +103,9 @@ export interface Host {
     put(path: string, data: Config): Promise<unknown>;
     post?(
       path: string,
-      data: { site_id: string; day: string; revision: string } | { site_id: string },
+      data:
+        | { site_id: string; day: string; revision: string }
+        | { site_id: string; automatic?: boolean },
     ): Promise<unknown>;
   };
   pluginId: string;
@@ -166,7 +184,20 @@ export async function load(host: Host, days = 365) {
       username: '',
       icon: '',
       url: '',
-      retention: s.retention && { ...s.retention, reason: '', source: '' },
+      joined: '',
+      retention: s.retention && {
+        ...s.retention,
+        label: '',
+        reason: '',
+        source: '',
+        last: '',
+        due: '',
+        policy_source: '',
+        parked: null,
+        policy_note: '',
+        zero_warning: '',
+        official: null,
+      },
     }));
   }
   return { data, config: settings(config) };

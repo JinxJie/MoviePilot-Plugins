@@ -17,6 +17,15 @@ export function retentionTone(state: Retention['state']) {
   return state === 'ok' ? 'si-pos' : 'si-muted';
 }
 
+export function ruleLink(raw: string) {
+  try {
+    const url = new URL(raw);
+    if (url.protocol === 'https:' && !url.username && !url.password) return url.href;
+  } catch {
+    return undefined;
+  }
+}
+
 export function retentionLabel(r: Retention, privacy?: boolean) {
   return privacy || !r.label ? stateLabels[r.state] : r.label;
 }

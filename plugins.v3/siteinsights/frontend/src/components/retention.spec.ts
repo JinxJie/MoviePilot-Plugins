@@ -176,7 +176,7 @@ describe('保号详情', () => {
         day: '2026-12-13',
         revision: 'r2',
       });
-      expect(wrapper.emitted('refresh')).toHaveLength(1);
+      expect(wrapper.emitted('refresh')).toHaveLength(2);
     } finally {
       wrapper.unmount();
     }
@@ -256,7 +256,8 @@ describe('保号详情', () => {
       expect(date.element.value).toBe(today);
       expect(wrapper.find('a').exists()).toBe(false);
       expect(wrapper.text()).not.toMatch(/旧实例|确认并刷新/);
-      expect(wrapper.emitted('refresh')).toBeUndefined();
+      // 两次进入站点各回读一次，迟到的手动提交不能触发第三次刷新。
+      expect(wrapper.emitted('refresh')).toHaveLength(2);
     } finally {
       wrapper.unmount();
     }

@@ -141,7 +141,10 @@ const rows = computed(() =>
           <b :class="retentionTone(s.retention.state)"
             >保号 · {{ retentionLabel(s.retention, config.privacy) }}</b
           >
-          <span v-if="s.retention.due">到期 {{ s.retention.due }}</span>
+          <span v-if="!config.privacy && s.retention.due">到期 {{ s.retention.due }}</span>
+        </span>
+        <span v-if="!config.privacy && s.retention?.zero_warning" class="si-warn">
+          新户提醒 · {{ s.retention.zero_warning }}
         </span>
         <span v-if="view === 'cards'" class="si-grid"
           ><span

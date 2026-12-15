@@ -1,0 +1,230 @@
+from types import SimpleNamespace
+from unittest.mock import Mock, call
+
+import pytest
+from app.plugins.siteinsights import official
+
+BASE = "https://one.invalid/"
+SITE = SimpleNamespace(
+    url=BASE + "index.php?secret=test", cookie="test=fake", ua="agent", proxy=False
+)
+RULES = '<a href="rules.php">站规</a>'
+
+
+@pytest.fixture
+def pages(monkeypatch):
+    routes = {}
+    http = Mock()
+    monkeypatch.setattr(official, "RequestUtils", http)
+    http.get_decoded_html_content.side_effect = lambda response: response.text
+
+    def fetch(url, allow_redirects):
+        assert not allow_redirects
+        assert url.startswith(BASE)
+        value = routes[url.removeprefix(BASE)]
+        if isinstance(value, Exception):
+            raise value
+        if isinstance(value, str):
+            return SimpleNamespace(url=url, status_code=200, text=value)
+        return value
+
+    http.return_value.get_res.side_effect = fetch
+    return routes, http
+
+
+def test_panda_rules_and_faq_keep_both_thresholds(pages):
+    routes, http = pages
+    routes[""] = '<a href="faq.php#rules">常见问题</a> 跟随【20260316】公告更新'
+    routes["faq.php"] = """
+        关于非活跃用户清理规则，参考<a href="rules.php">规则</a>
+        <table><tr><td>可以查看普通日志，Insane User及以上用户封存账号后不会被删除。</td></tr></table>
+    """
+    routes["rules.php"] = """
+        <h3>账号保留规则</h3>
+        物理性删除的账号，已自数据库删除，所以无法恢复，也不可能恢复。长期未登录账号将被封禁。登录是指使用浏览器登录网站页面通过账号登录网站访问。现阶段对第三方工具的使用本站不推荐但也未禁止，因使用第三方工具导致登录失败而致使账号被封禁，本站不承担责任，请各位管理好自己的账号。<br>
+        注册后7天内无任何流量的用户，即上传下载量均为0的用户，将被封禁。这里的上传量和下载量是指参与分享率计算的部分，并非其中的【实际上传量】和【实际下载量】<br>
+        Nexus Master及以上等级的账号为永久保留。<br>
+        Extreme User及以上等级的账号在封存账号将永久保留。<br>
+        封存的账号如连续200天未登录将被系统封禁。封存功能在用户的【控制面板】内的【个人设定】中。<br>
+        未封存的账号如连续60天未登录将被系统封禁。<br>
+        站点不再接受因长期未登录而封禁的解封申诉请求
+    """
+    result = official.read_official(SITE)
+    assert result is not None
+    assert (result.normal_days, result.parked_days, result.zero_days) == (60, 200, 7)
+    assert result.action == "封禁" and result.browser_only and result.conflict
+    assert result.exempt_min_level == "Nexus Master"
+    assert result.parked_exempt_min_level == "Extreme User"
+    assert result.levels == []
+    rules, faq = result.sources
+    assert rules.url == BASE + "rules.php" and faq.url == BASE + "faq.php"
+    assert "Extreme User及以上等级的账号在封存账号将永久保留。" in rules.quotes
+    assert faq.quotes == [
+        "可以查看普通日志，Insane User及以上用户封存账号后不会被删除。"
+    ]
+    assert "申诉" not in result.model_dump_json()
+    http.assert_called_once_with(
+        cookies=SITE.cookie,
+        ua="agent",
+        proxies=None,
+        timeout=6,
+        verify=True,
+        accept_type="text/html",
+    )
+    http.return_value.close.assert_called_once()
+
+
+def test_latest_retention_notice_priority_and_shorter_conflicting_limits(pages):
+    routes, _ = pages
+    routes[""] = (
+        RULES
+        + """
+        <a href="news.php?id=2">【20250301】账号清理</a>
+        <a href="news.php?id=5">【20260316】保号公告</a>
+        <a href="news.php?id=9">【20260601】活动公告</a>
+        <a href="levels.php">等级</a>
+        <a href="faq.php">FAQ</a>
+    """
+    )
+    routes["news.php?id=5"] = (
+        "<p>连续90天未登陆将删除账号。</p>封存后180天未登录删除。<br>Power User及以上永久保留。"
+    )
+    routes["rules.php"] = (
+        "未封存账号60天未登录封禁。封存后超过200天未登录将被封禁。Elite User及以上永久保留。"
+    )
+    routes["faq.php"] = "普通账号80天未登录将被封禁。"
+    routes["levels.php"] = "用户等级（由低到高）：User → Power User → Elite User"
+    result = official.read_official(SITE)
+    assert result is not None and result.conflict
+    assert (result.normal_days, result.parked_days) == (60, 180)
+    assert result.exempt_min_level == "Power User" and result.action == "删除"
+    assert result.levels == ["User", "Power User", "Elite User"]
+    assert [item.title for item in result.sources] == [
+        "保号公告",
+        "站规",
+        "FAQ",
+        "用户等级",
+    ]
+
+
+def test_safe_routes_only_no_profile_or_credentials(pages):
+    routes, http = pages
+    unsafe = [
+        "//evil.invalid/faq.php",
+        "https://one.invalid@evil.invalid/faq.php",
+        "http://one.invalid/faq.php",
+        "https://one.invalid:8443/faq.php",
+        "https://[bad/",
+        "javascript:alert(1)",
+        "logout.php",
+        "userdetails.php?id=42",
+        "rules.php?action=delete",
+        "rules.php?passkey=fake",
+        "rules.php?id=2&token=abc",
+        "faq.php?%61ction=send",
+        "/settings/rules.php",
+        "news.php?id=42",
+    ]
+    routes[""] = (
+        RULES
+        + "".join(f'<a href="{url}">规则</a>' for url in unsafe)
+        + '<a href="faq.php" onclick="go()">帮助</a>'
+    )
+    routes["rules.php"] = """
+        <header>alice uid 42</header><script>1天未登录删除。</script>
+        <span hidden>2天未登录删除。</span><p>alice@example.invalid 3天未登录删除。</p>
+        <p>cookie=test 4天未登录删除。</p><p>超过<b>50</b>天未登录将被禁用。</p>
+        <a href="help.php">帮助</a>
+    """
+    result = official.read_official(SITE)
+    assert result is not None and result.normal_days == 50 and not result.conflict
+    assert result.sources == [
+        official.Evidence(
+            title="站规", url=BASE + "rules.php", quotes=["超过50天未登录将被禁用。"]
+        )
+    ]
+    assert http.return_value.get_res.call_args_list == [
+        call(url=BASE + path, allow_redirects=False) for path in ("", "rules.php")
+    ]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        None,
+        TimeoutError(),
+        SimpleNamespace(status_code=302),
+        SimpleNamespace(status_code=200, url="https://else.invalid/"),
+        SimpleNamespace(status_code=200, headers={"Content-Type": "application/json"}),
+        "<input type=password>30天未登录删除。",
+        "<p>用户等级由低到高：User、Power User</p>",
+        "注册30天后升级。下载种子7天未做种将被封禁。未登录90天不会被封禁。",
+        "<p>登录成功。</p>",
+        "9999天未登录将封禁账号。",
+    ],
+)
+def test_unavailable_or_no_rule(pages, body):
+    routes, _ = pages
+    routes.update({"": RULES, "rules.php": body})
+    assert official.read_official(SITE) is None
+
+
+def test_missing_primary_rules_cannot_grant_faq_exemption(pages):
+    routes, _ = pages
+    routes[""] = RULES + '<a href="faq.php">常见问题</a>'
+    routes["faq.php"] = "User及以上永久保留。"
+    routes["rules.php"] = None
+    assert official.read_official(SITE) is None
+
+
+def test_multiple_clauses_and_chinese_threshold(pages):
+    routes, _ = pages
+    routes.update(
+        {
+            "": RULES,
+            "rules.php": "普通账号30天未登录删除，封存账号90天未登录删除。高级会员及以上免登录。",
+        }
+    )
+    result = official.read_official(SITE)
+    assert result is not None and not result.conflict
+    assert (result.normal_days, result.parked_days) == (30, 90)
+    assert result.exempt_min_level == "高级会员"
+
+
+def test_mandatory_browser_and_login_interval(pages):
+    routes, _ = pages
+    routes.update({"": RULES, "rules.php": "每 30 天必须使用浏览器登录一次。"})
+    result = official.read_official(SITE)
+    assert result is not None and result.normal_days == 30 and result.browser_only
+
+
+def test_no_insecure_requests_or_guessed_paths(pages):
+    routes, http = pages
+    for url, cookie in [
+        ("http://one.invalid", "fake"),
+        ("https://user@one.invalid", "fake"),
+        (BASE, " "),
+    ]:
+        assert official.read_official(SimpleNamespace(url=url, cookie=cookie)) is None
+    http.assert_not_called()
+    routes[""] = "<p>保号公告，参考 FAQ 和规则。</p>"
+    assert official.read_official(SITE) is None
+    http.return_value.get_res.assert_called_once_with(url=BASE, allow_redirects=False)
+
+
+def test_request_budget_and_no_level_inference(pages):
+    routes, http = pages
+    routes[""] = '<a href="faq.php">帮助</a>' + "".join(
+        f'<a href="rules.php?id={i}">站规</a>' for i in range(10)
+    )
+    routes["faq.php"] = "<table><tr><td>VIP</td></tr><tr><td>User</td></tr></table>"
+    for i in range(10):
+        routes[f"rules.php?id={i}"] = (
+            "普通帳號連續 45 日未登入將被刪除。VIP及以上免登录。"
+        )
+    result = official.read_official(SITE)
+    assert result is not None and result.normal_days == 45 and result.action == "删除"
+    assert (
+        not result.levels and not result.conflict and result.exempt_min_level == "VIP"
+    )
+    assert http.return_value.get_res.call_count <= 6

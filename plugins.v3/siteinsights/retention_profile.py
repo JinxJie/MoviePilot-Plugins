@@ -1,4 +1,4 @@
-"""只读读取站点个人中心明确标注的最近登录日期。"""
+"""只读读取站点个人中心明确标注的最近登录日期与账号封存状态。"""
 
 import re
 from contextlib import closing
@@ -46,6 +46,23 @@ _USERID_LABEL_RE = re.compile(
     r"\s*[:：\-—|]?\s*(?P<rest>.*)$",
     re.IGNORECASE,
 )
+_PARKED_LABEL = (
+    r"(?:(?:[账帳帐][号號户戶])?(?:是否封存|封存(?:状态|狀態)?)"
+    r"|(?:account )?(?:parked|parking status|parked status))"
+)
+_PARKED_LABEL_RE = re.compile(rf"{_PARKED_LABEL}\s*[:：]?", re.IGNORECASE)
+_PARKED_INLINE_RE = re.compile(rf"{_PARKED_LABEL}\s*[:：]\s*(.+)", re.IGNORECASE)
+_PARKED_TRUE = {"是", "已封存", "封存中", "封存", "yes", "true", "1", "parked"}
+_PARKED_FALSE = {
+    "否",
+    "未封存",
+    "未被封存",
+    "no",
+    "false",
+    "0",
+    "not parked",
+    "unparked",
+}
 _NUMERIC_DATE_RE = re.compile(
     r"(?<!\d)(?P<y>(?:19|20)\d{2})\s*[-/.年]\s*(?P<m>\d{1,2})\s*[-/.月]\s*(?P<d>\d{1,2})(?:\s*日)?(?!\d)"
 )
@@ -83,6 +100,7 @@ _SKIP_TAGS = {"script", "style", "template", "noscript", "head", "meta", "link"}
 class ProfileResult:
     day: date | None = None
     message: str = ""
+    parked: bool | None = None
 
 
 def _text(node: Any) -> str:
@@ -291,6 +309,66 @@ def _normalized(text: str) -> str:
     return " ".join(text.casefold().split())
 
 
+def _parked_values(root: Any) -> set[bool]:
+    """只认完整字段和紧邻的值，不沿用日期解析的跨字段、属性及全文回退。"""
+    states: set[bool] = set()
+    identities: dict[str, set[str]] = {"uid": set(), "name": set()}
+    for node in root.xpath(
+        "//td | //th | //dt | //li | //div | //p | //span | //strong | //b | //label"
+    ):
+        # 原日期逻辑取第一个身份字段。封存状态不能归给混有多个账号的页面。
+        direct = _direct_text(node)
+        for key, pattern in (("uid", _USERID_LABEL_RE), ("name", _USERNAME_LABEL_RE)):
+            match = pattern.match(direct)
+            if not match:
+                continue
+            identity = match["rest"].strip()
+            if not identity and node.getnext() is not None:
+                identity = _text(node.getnext())
+            if identity:
+                identities[key].add(_normalized(identity))
+                if len(identities[key]) > 1:
+                    return set()
+        text = _normalized(_text(node))
+        if not text or len(text) > 64:
+            continue
+        inline = _PARKED_INLINE_RE.fullmatch(text)
+        if not inline and not _PARKED_LABEL_RE.fullmatch(text):
+            continue
+        if node.xpath(
+            "ancestor-or-self::a | ancestor::button | ancestor::noscript | ancestor::nav"
+            " | .//a | .//button | .//select | .//input | .//noscript"
+        ):
+            continue
+        if inline:
+            value = inline[1]
+        else:
+            sibling = node.getnext()
+            if sibling is None or (node.tail or "").strip():
+                continue
+            if node.tag in ("th", "td"):
+                if sibling.tag != "td":
+                    continue
+            elif node.tag == "dt":
+                if sibling.tag != "dd":
+                    continue
+            elif node.tag not in (
+                "span",
+                "strong",
+                "b",
+                "label",
+            ) or sibling.tag not in ("span", "strong", "b", "em"):
+                continue
+            if sibling.xpath(".//a | .//button | .//select | .//input | .//noscript"):
+                continue
+            value = _normalized(_text(sibling))
+        if value in _PARKED_TRUE:
+            states.add(True)
+        elif value in _PARKED_FALSE:
+            states.add(False)
+    return states
+
+
 def _matches_username(value: str, expected: str) -> bool:
     normalized_value = _normalized(value)
     normalized_expected = _normalized(expected)
@@ -450,6 +528,8 @@ def read_last_login(
         return ProfileResult(message=MESSAGE_NO_ACCOUNT)
     now = today or datetime.now(UTC).astimezone().date()
     last_message = MESSAGE_UNAVAILABLE
+    states: set[bool] = set()
+    day = None
     try:
         with closing(
             RequestUtils(
@@ -477,11 +557,14 @@ def read_last_login(
                 if not _identity_matches(root, userid, username):
                     last_message = MESSAGE_MISMATCH
                     continue
+                states.update(_parked_values(root))
                 day = _parse_login_date(root, now)
                 if day is None:
                     last_message = MESSAGE_NO_DATE
                     continue
-                return ProfileResult(day=day, message=MESSAGE_OK)
+                last_message = MESSAGE_OK
+                break
     except (OSError, ValueError, TypeError, RuntimeError, etree.LxmlError):
         return ProfileResult(message=MESSAGE_UNAVAILABLE)
-    return ProfileResult(message=last_message)
+    parked = next(iter(states)) if len(states) == 1 else None
+    return ProfileResult(day=day, message=last_message, parked=parked)

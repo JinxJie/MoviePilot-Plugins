@@ -176,6 +176,77 @@ def test_read_only_profile_requests_and_fallback(monkeypatch):
     assert FakeHTTP.kwargs["accept_type"] == "text/html"
 
 
+def read_pages(monkeypatch, *pages):
+    monkeypatch.setattr(profile, "RequestUtils", FakeHTTP)
+    monkeypatch.setattr(
+        FakeHTTP, "responses", [FakeResponse(200, html) for html in pages]
+    )
+    monkeypatch.setattr(FakeHTTP, "calls", [])
+    return profile.read_last_login(site(), "42", "alice", TODAY)
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("<tr><th>封存状态</th><td><b>已封存</b></td></tr>", True),
+        ("<tr><td>账号封存：</td><td>未封存</td></tr>", False),
+        ("<dl><dt>是否封存</dt><dd>否</dd></dl>", False),
+        ("<div>帳號封存狀態：是</div>", True),
+        ("<div><span>Parked</span><span>YES</span></div>", True),
+        ("<li>Account parked: <strong>No</strong></li>", False),
+        ("<p>Parking status: Not parked</p>", False),
+        ("<p>Parked: true</p><p>封存状态：已封存</p>", True),
+        ("<p>Parked: yes</p><p>是否封存：否</p>", None),
+        ("<tr><th>Parked</th><td></td><td>Yes</td></tr>", None),
+        ("<tr><th>账号状态</th><td>正常</td></tr>", None),
+        ("<tr><th>UID</th><td>99</td></tr><p>Parked: yes</p>", None),
+        ("<p>Username: bob</p><p>是否封存：是</p>", None),
+        ("<p>已封存</p><p>Not parked</p>", None),
+        ("<p>说明：账号封存：是</p><p>Parked: yes means inactive</p>", None),
+        ('<a href="park.php"><span>Parked: yes</span></a>', None),
+        ('<tr><th>封存状态</th><td><a href="park.php">封存</a></td></tr>', None),
+        ("<p hidden>Parked: yes</p><script>是否封存：是</script>", None),
+        ('<p title="Parked: yes">设置封存</p>', None),
+        ("", None),
+    ],
+)
+def test_parked_requires_explicit_profile_field(monkeypatch, body, expected):
+    html = page(body + "<tr><th>Last Login</th><td>Today</td></tr>")
+    result = read_pages(monkeypatch, html)
+    assert result.parked is expected
+    assert result.day == TODAY and result.message == profile.MESSAGE_OK
+    assert FakeHTTP.calls == [("https://one.invalid/userdetails.php?id=42", False)]
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        page("<p>Parked: Yes</p>", who="bob"),
+        page("<p>Parked: Yes</p>", uid="99"),
+        '<a href="logout.php">Logout</a><p>Parked: Yes</p>',
+        '<form action="login.php"><input type="password"></form><h1>alice</h1><p>Parked: Yes</p>',
+    ],
+)
+def test_unverified_parked_is_never_carried_to_next_page(monkeypatch, html):
+    result = read_pages(monkeypatch, html, page("<p>Last Login: Today</p>"))
+    assert result == profile.ProfileResult(TODAY, profile.MESSAGE_OK)
+    assert result.parked is None
+
+
+def test_parked_without_date_and_conflicting_fallback(monkeypatch):
+    first = page("<p>账号封存：未封存</p>")
+    result = read_pages(monkeypatch, first)
+    assert result.day is None and result.message == profile.MESSAGE_NO_DATE
+    assert result.parked is False
+    assert len(FakeHTTP.calls) == 3
+    result = read_pages(monkeypatch, first, page("<p>Last Login: Today</p>"))
+    assert result.day == TODAY and result.parked is False
+    other = page("<p>Parked: Yes</p><p>Last Login: Today</p>")
+    result = read_pages(monkeypatch, first, other)
+    assert result.day == TODAY and result.parked is None
+    assert len(FakeHTTP.calls) == 2
+
+
 def test_profile_failures_report_safe_messages(monkeypatch):
     assert (
         profile.read_last_login(site(""), "42", "alice", TODAY).message

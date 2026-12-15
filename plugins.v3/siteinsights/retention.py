@@ -9,6 +9,8 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
+from .official import Official
+
 Period = Annotated[int, Field(ge=1, le=3650)]
 
 
@@ -58,6 +60,10 @@ class ProfileRefreshRequest(BaseModel):
     site_id: str = Field(pattern=r"^[1-9]\d{0,18}$")
 
 
+class RuleRefreshRequest(ProfileRefreshRequest):
+    automatic: bool = False
+
+
 class ProfileRefresh(BaseModel):
     saved: bool = False
     last_login: str = ""
@@ -83,6 +89,12 @@ class Status(BaseModel):
     reason: str = ""
     revision: str = ""
     label: str = "待配置"
+    policy_source: str = ""
+    parked: bool | None = None
+    verified_at: str = ""
+    policy_note: str = ""
+    zero_warning: str = ""
+    official: Official | None = None
 
     def stage(self, thresholds: list[int]) -> str:
         if self.state in ("pending", "today", "overdue"):

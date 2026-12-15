@@ -98,6 +98,8 @@ class Site(Entry):
     _account: str = PrivateAttr(default="")
     _userid: str = PrivateAttr(default="")
     _username: str = PrivateAttr(default="")
+    _policy_key: str = PrivateAttr(default="")
+    _zero_since: str = PrivateAttr(default="")
     _retention_level: str = PrivateAttr(default="")
     _community_levels: list[str] = PrivateAttr(default_factory=list)
     username: str = ""
@@ -299,6 +301,8 @@ def project(
             hours=cfg.stale_hours or 24
         ):
             site._retention_level = last.user_level or ""
+            if number(last.upload) == 0 and number(last.download) == 0:
+                site._zero_since = str(last.join_at or "")[:10]
     if not cfg.privacy:
         site.username = "" if cfg.hide_username else last.username or ""
         site.level = last.user_level or ""
@@ -419,6 +423,8 @@ def collect(cfg: Preferences, days: int = 365) -> Snapshot:
             AttributeError,
         ):
             site = Site(**entry.model_dump(), alerts=["读取站点快照失败"])
+        if cfg.retention:
+            site._policy_key = fingerprint(site.id, domain.lower())
         if site._userid:
             site._account = fingerprint(site.id, domain.lower(), site._userid)
         if cfg.retention and cfg.retention_community:

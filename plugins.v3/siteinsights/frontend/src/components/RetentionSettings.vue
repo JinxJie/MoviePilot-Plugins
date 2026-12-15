@@ -146,7 +146,7 @@ defineExpose({ collect });
       >启用保号<input v-model="enabled" name="retention" type="checkbox"
     /></label>
     <p class="si-muted">
-      自动监控统计范围内的站点。仅按手动确认的实际登录日期计算，签到成功不算登录。
+      开启后自动监控统计范围内的站点，并从站点帮助或规则页采集保号规则。登录日期以个人中心记录或手动补录为准，签到成功不算登录。
     </p>
     <fieldset v-show="enabled" :disabled="!enabled">
       <label class="si-line"
@@ -157,7 +157,10 @@ defineExpose({ collect });
           min="1"
           max="3650"
       /></label>
-      <p class="si-muted">默认 30 天仅供提醒，请根据站规调整。</p>
+      <p class="si-muted">
+        分等级周期和单站自定义规则优先，其次采用官方站规。未获取到适用规则时，按已启用的社区建议判断豁免，周期跟随全局设置。默认
+        30 天仅供提醒。
+      </p>
       <label class="si-line"
         >发送保号提醒<input v-model="notify" name="retention_notify" type="checkbox"
       /></label>
@@ -192,7 +195,9 @@ defineExpose({ collect });
       </details>
       <details>
         <summary>自定义站点规则</summary>
-        <p class="si-muted">只需调整例外站点。分等级周期优先于本站周期，留空跟随全局。</p>
+        <p class="si-muted">
+          只需调整例外站点。分等级周期优先于本站周期，留空则依次参考站规和全局周期。
+        </p>
         <p v-if="config.privacy" class="si-muted">隐私模式下隐藏等级及社区建议，原有规则会保留。</p>
         <p v-if="failed" class="si-warn">站点列表读取失败，已有保号规则将保留。</p>
         <details v-for="{ site, name, rule } in rows" :key="site.id">
@@ -205,7 +210,7 @@ defineExpose({ collect });
                   ? '已暂停'
                   : rule.days
                     ? `${rule.days} 天`
-                    : '跟随全局'
+                    : '按站规或全局周期'
             }}
             <small v-if="!config.privacy && site.suggestion?.levels.length"> · 有社区建议</small>
           </summary>
@@ -219,7 +224,7 @@ defineExpose({ collect });
               name="rule_days"
               min="1"
               max="3650"
-              placeholder="跟随全局"
+              placeholder="按站规或全局周期"
           /></label>
           <template v-if="!config.privacy">
             <div v-if="site.suggestion" class="suggestion">
@@ -277,7 +282,8 @@ defineExpose({ collect });
                 <button type="button" @click="rule.periods.splice(i, 1)">移除</button>
               </div>
               <p class="si-muted">
-                周期为 1 至 3650 天。等级名称请按站点填写，未单独设置的等级使用本站或全局周期。
+                周期为 1 至 3650
+                天。等级名称请按站点填写，未单独设置的等级依次参考本站周期、站规和全局周期。
               </p>
             </details>
           </template>

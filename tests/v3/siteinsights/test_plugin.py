@@ -190,6 +190,7 @@ def test_api_models_and_admin(monkeypatch):
         "/check-cron",
         "/confirm-login",
         "/refresh-login",
+        "/refresh-rules",
     }
     client = TestClient(app)
     from app.api.dependencies.auth import get_current_active_user
@@ -207,6 +208,7 @@ def test_api_models_and_admin(monkeypatch):
     for path, body in (
         ("/confirm-login", {"site_id": "1", "day": "2026-12-14", "revision": "x"}),
         ("/refresh-login", {"site_id": "1"}),
+        ("/refresh-rules", {"site_id": "1"}),
     ):
         assert client.post(path, json=body).status_code == 403
     user.is_superuser = True

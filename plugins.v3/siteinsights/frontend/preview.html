@@ -110,6 +110,23 @@
           ['ok', '剩余 22 天', 22],
           ['exempt', '免定期登录', null],
         ];
+        const rules = {
+          normal_days: 45,
+          parked_days: 90,
+          exempt_min_level: 'Power User',
+          parked_exempt_min_level: 'Elite User',
+          zero_days: 7,
+          action: '禁用账号',
+          browser_only: true,
+          conflict: false,
+          sources: [
+            {
+              title: '帮助中心 · 账号保留',
+              url: 'https://example.org/rules',
+              quotes: ['普通账号须在 45 天内使用浏览器登录一次。', '封存账号登录周期为 90 天。'],
+            },
+          ],
+        };
         cfg = { retention: true, retention_rules: {} };
         sites.forEach((site, i) => {
           const [state, label, remaining] = examples[i];
@@ -127,6 +144,11 @@
             days: 30,
             revision: state === 'exempt' ? '' : 'preview',
             reason: '模拟数据',
+            official: rules,
+            verified_at: today,
+            policy_source: '单站自定义周期',
+            parked: null,
+            zero_warning: state === 'exempt' ? '新户仍需在 7 天内产生流量。' : '',
             source: remaining === null ? '' : '手动确认',
             last: remaining === null ? '' : day(remaining - 30),
             due: remaining === null ? '' : day(remaining),
@@ -170,6 +192,10 @@
         },
         async post(path, { site_id, day }) {
           const site = sites.find((item) => item.id === site_id);
+          if (path.endsWith('/refresh-rules') && site?.retention) {
+            site.retention.verified_at = today;
+            return { saved: true, message: '已更新模拟站规。' };
+          }
           if (path.endsWith('/refresh-login')) {
             if (!site?.retention || query.has('profile-fail')) {
               return {
