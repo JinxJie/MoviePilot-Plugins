@@ -13,7 +13,12 @@ export const labels = {
   count: '站点数量',
 };
 export type Tile = keyof typeof labels;
-export type Point = { day: string; issue: string } & Record<
+export type Point = {
+  day: string;
+  issue: string;
+  up_approx?: boolean;
+  down_approx?: boolean;
+} & Record<
   | 'upload'
   | 'download'
   | 'ratio'
@@ -266,9 +271,35 @@ export function fmt(n: number | null, metric: Metric = 'up', signed = false) {
   }
   return `${sign}${Number(n.toFixed(i ? 2 : 0))} ${units[i]}`;
 }
+export function approx(n: number | null, flagged?: boolean) {
+  if (n == null) return '—';
+  if (!flagged) return fmt(n);
+  return n === 0 ? '≈ 读数未变' : `≈ ${fmt(n)}`;
+}
 export function sum(values: (number | null)[]) {
   const valid = values.filter((x): x is number => x != null && Number.isFinite(x));
   return valid.length ? valid.reduce((a, b) => a + b, 0) : null;
+}
+export function flowDay(day: string | undefined, today: string) {
+  if (!day) return '';
+  return day === today ? '今日' : day.slice(5);
+}
+export function latestFlow(sites: Site[], today: string) {
+  const points = sites.map((s) => s.history.at(-1)).filter((p): p is Point => !!p);
+  const days = [...new Set(points.map((p) => p.day))].sort();
+  const label = !days.length
+    ? '今日'
+    : days.length > 1
+      ? '各站最近更新日'
+      : days[0] === today
+        ? '今日'
+        : days[0];
+  return {
+    label,
+    up: sum(points.map((p) => p.up)),
+    down: sum(points.map((p) => p.down)),
+    net: sum(points.map((p) => (p.up != null && p.down != null ? p.up - p.down : null))),
+  };
 }
 export function value(p: Point | undefined, m: Metric): number | null {
   if (!p) return null;
@@ -327,7 +358,11 @@ export function tile(sites: Site[], day: string, k: Tile, latest = false) {
         ? aggregate(current, metric)
         : k === 'ratio'
           ? aggregate(points, k)
-          : sum(points.map((p) => p[k as keyof Omit<Point, 'day' | 'issue'>]));
+          : sum(
+              points.map(
+                (p) => p[k as keyof Omit<Point, 'day' | 'issue' | 'up_approx' | 'down_approx'>],
+              ),
+            );
   const diff = (
     { upload: 'up', download: 'down', size: 'size_delta', seeding: 'seed_delta' } as const
   )[k as 'upload' | 'download' | 'size' | 'seeding'];

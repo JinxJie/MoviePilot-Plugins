@@ -4,7 +4,9 @@ import AppPage from './AppPage.vue';
 import Page from './Page.vue';
 import SiteStatus from './SiteStatus.vue';
 import SiteIcon from './SiteIcon.vue';
-import { settings } from '../model';
+import Directory from './Directory.vue';
+import Dashboard from './Dashboard.vue';
+import { latestFlow, flowDay, settings } from '../model';
 
 const today = '2026-12-14';
 const sites = ['海湾', '松林', '晴空'].map((name, i) => ({
@@ -320,6 +322,48 @@ describe('站点总览', () => {
       w.unmount();
     }
   });
+  it('PB 舍入的增量在历史记录标注约等并说明误差', async () => {
+    const point = {
+      upload: 100,
+      download: 10,
+      bonus: 5,
+      ratio: 2,
+      seeding: 1,
+      size: 10,
+      leeching: 1,
+      unread: 0,
+      seed_delta: null,
+      size_delta: null,
+      bonus_delta: null,
+      issue: '',
+    };
+    const rows = [
+      {
+        ...sites[0],
+        history: [
+          {
+            ...point,
+            day: '2026-12-13',
+            up: 2 ** 40,
+            down: 0,
+            up_approx: true,
+            down_approx: false,
+          },
+          { ...point, day: today, up: 0, down: 1, up_approx: true, down_approx: false },
+        ],
+      },
+    ];
+    const w = await render(false, {}, rows);
+    try {
+      await w.get('.si-status .si-detail-action').trigger('click');
+      const table = w.findAll('table').find((t) => t.text().includes('做种变化'));
+      expect(table?.text()).toContain('≈ 读数未变');
+      expect(table?.text()).toContain('≈ 1 TiB');
+      expect(w.text()).toContain('0.001 PiB');
+    } finally {
+      w.unmount();
+    }
+  });
   it('仅为有效站点首页提供链接，保留无图标占位', async () => {
     const w = mount(SiteIcon, {
       props: { site: { name: '海湾', url: 'https://site.invalid:8443/path?private=x' } },
@@ -527,6 +571,85 @@ describe('站点总览', () => {
       expect(w.findAll('.si-cell')).toHaveLength(365);
     } finally {
       w.unmount();
+    }
+  });
+  it('各站最新快照按最近更新日汇总流量并标注日期', async () => {
+    const point = {
+      upload: 100,
+      download: 10,
+      bonus: 5,
+      ratio: 2,
+      seeding: 1,
+      size: 10,
+      leeching: 1,
+      unread: 0,
+      seed_delta: null,
+      size_delta: null,
+      bonus_delta: null,
+      issue: '',
+    };
+    const rows = [
+      {
+        ...sites[0],
+        id: '1',
+        icon: '',
+        joined: '',
+        updated: '',
+        history: [
+          { ...point, day: '2026-12-13', up: 20, down: 10 },
+          { ...point, day: today, up: 10, down: 4 },
+        ],
+      },
+      {
+        ...sites[1],
+        id: '2',
+        icon: '',
+        joined: '',
+        updated: '',
+        history: [{ ...point, day: '2026-12-13', up: 5, down: 1 }],
+      },
+      { ...sites[2], id: '3', icon: '', joined: '', updated: '', history: [] },
+    ];
+    expect(latestFlow(rows, today)).toEqual({
+      label: '各站最近更新日',
+      up: 15,
+      down: 5,
+      net: 10,
+    });
+    expect(latestFlow([rows[0]], today)).toMatchObject({ label: '今日', up: 10, net: 6 });
+    expect(latestFlow([rows[1]], today)).toMatchObject({ label: '2026-12-13', up: 5 });
+    expect(flowDay('2026-12-13', today)).toBe('12-13');
+    expect(flowDay(today, today)).toBe('今日');
+    expect(flowDay(undefined, today)).toBe('');
+    const directory = mount(Directory, {
+      props: { sites: rows, config: settings(), today, saving: false },
+    });
+    try {
+      const cards = directory.findAll('article');
+      expect(cards[0].text()).toContain('今日 ↑ 10 B');
+      expect(cards[1].text()).toContain('12-13 ↑ 5 B');
+      expect(cards[2].text()).toContain('暂无增量');
+    } finally {
+      directory.unmount();
+    }
+    const api = {
+      get: vi.fn(async (path: string) => {
+        if (path.endsWith('/preferences')) return settings();
+        return { today, sites: rows, profile: null };
+      }),
+      put: vi.fn(),
+    };
+    const widget = mount(Dashboard, {
+      props: { pluginId: 'Demo', api, dashboardKey: 'small' },
+      global: { stubs: { teleport: true } },
+    });
+    try {
+      await flushPromises();
+      expect(widget.text()).toContain('各站最近更新日 · 净上传 +10 B');
+      expect(widget.text()).toContain('↑ 15 B');
+      expect(widget.text()).toContain('↓ 5 B');
+    } finally {
+      widget.unmount();
     }
   });
 });

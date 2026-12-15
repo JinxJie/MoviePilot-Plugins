@@ -3,7 +3,7 @@
 import re
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
-from math import isfinite
+from math import isfinite, ulp
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
@@ -14,6 +14,12 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from .clock import plugin_now
 from .retention import Period, Rule, Status, Suggestion, fingerprint, suggestion
+
+# 与官方站点数据统计 v1.9.7 保持一致：基准最多向前回溯 7 天。
+BASELINE_DAYS = 7
+# 部分站点页面只显示三位小数的 PB 流量，最小步长 0.001 PiB（约 1.02 TiB）。
+PB_STEP = 1024**5 / 1000
+PB_MIN = 1000 * 1024**4
 
 
 class Preferences(BaseModel):
@@ -75,6 +81,8 @@ class Point(BaseModel):
     unread: float | None = None
     up: float | None = None
     down: float | None = None
+    up_approx: bool = False
+    down_approx: bool = False
     seed_delta: float | None = None
     size_delta: float | None = None
     bonus_delta: float | None = None
@@ -190,6 +198,18 @@ def scarcity(items: Any) -> list[Bucket]:
     return [b for b in buckets if b.count]
 
 
+def approximate(previous: float, current: float) -> bool:
+    """两期有效读数均位于 0.001 PiB 格点且未回退，疑似 PB 三位小数量化。"""
+    if previous <= 0 or current < previous:
+        return False
+    return all(
+        isfinite(value)
+        and value >= PB_MIN
+        and abs(value - round(value / PB_STEP) * PB_STEP) <= max(1.0, 2 * ulp(value))
+        for value in (previous, current)
+    )
+
+
 def point(row: Any, previous: Point | None, day: str | None = None) -> Point:
     p = Point(
         day=day or row.updated_day,
@@ -204,25 +224,36 @@ def point(row: Any, previous: Point | None, day: str | None = None) -> Point:
     )
     if not previous:
         p.issue = "首次记录"
-    elif date.fromisoformat(p.day) - date.fromisoformat(previous.day) != timedelta(
-        days=1
-    ):
+        return p
+    gap = (date.fromisoformat(p.day) - date.fromisoformat(previous.day)).days
+    if gap > BASELINE_DAYS:
         p.issue = "跨日缺失"
-    else:
-        for field, delta in [
-            ("upload", "up"),
-            ("download", "down"),
-            ("seeding", "seed_delta"),
-            ("size", "size_delta"),
-            ("bonus", "bonus_delta"),
-        ]:
-            a, b = getattr(previous, field), getattr(p, field)
-            if a is None or b is None:
-                continue
-            if b < a and field in ("upload", "download"):
-                p.issue = "累计流量回退"
-                continue
+        return p
+    if gap != 1:
+        p.issue = "跨日缺失"
+    for field, delta in [
+        ("upload", "up"),
+        ("download", "down"),
+        ("seeding", "seed_delta"),
+        ("size", "size_delta"),
+        ("bonus", "bonus_delta"),
+    ]:
+        a, b = getattr(previous, field), getattr(p, field)
+        if a is None or b is None:
+            continue
+        if field not in ("upload", "download"):
             setattr(p, delta, b - a)
+            continue
+        # 上传与下载独立计算：基线为零时只跳过该方向，避免把首次累计值当作增量。
+        if a <= 0:
+            continue
+        if b < a:
+            p.issue = p.issue or "累计流量回退"
+            setattr(p, delta, 0.0)
+            continue
+        setattr(p, delta, b - a)
+        if approximate(a, b):
+            setattr(p, f"{delta}_approx", True)
     return p
 
 

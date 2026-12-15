@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import SiteIcon from './SiteIcon.vue';
 import { computed, ref } from 'vue';
-import { type Site, type Config, daily, fmt } from '../model';
+import { type Site, type Config, approx, flowDay, fmt } from '../model';
 import { needsLogin, retentionLabel, retentionTone, urgentFirst } from './retention';
 const props = defineProps<{ sites: Site[]; config: Config; today: string; saving: boolean }>();
 const emit = defineEmits<{ open: [id: string]; favorite: [id: string] }>();
@@ -17,11 +17,10 @@ const rows = computed(() =>
   props.sites
     .map((s) => {
       const p = s.history.at(-1),
-        d = daily(s, props.today),
         favorite = props.config.favorites.includes(s.id);
       const stats = {
-        今日上传: d?.up,
-        今日下载: d?.down,
+        上传增量: p?.up,
+        下载增量: p?.down,
         累计上传: p?.upload,
         累计下载: p?.download,
         分享率: p?.ratio,
@@ -45,7 +44,6 @@ const rows = computed(() =>
       return {
         s,
         p,
-        d,
         favorite,
         match: filter.value === '全部' || filters[filter.value as keyof typeof filters],
         rank: rank == null || !Number.isFinite(rank) ? -Infinity : rank,
@@ -97,8 +95,8 @@ const rows = computed(() =>
         v-for="k in [
           '默认',
           ...(config.retention ? ['保号紧急优先'] : []),
-          '今日上传',
-          '今日下载',
+          '上传增量',
+          '下载增量',
           '累计上传',
           '累计下载',
           '分享率',
@@ -116,7 +114,7 @@ const rows = computed(() =>
   </div>
   <div v-if="!rows.length" class="si-empty">未找到符合条件的站点</div>
   <div :class="view === 'cards' ? 'si-sites' : 'si-list'">
-    <article v-for="{ s, p, d, favorite } in rows" :key="s.id" class="si-card">
+    <article v-for="{ s, p, favorite } in rows" :key="s.id" class="si-card">
       <div class="si-row">
         <SiteIcon :site="s" />
         <button class="si-flex si-name" @click="emit('open', s.id)">
@@ -163,8 +161,10 @@ const rows = computed(() =>
             >{{ label }}<b>{{ v }}</b></span
           ></span
         ><span class="si-row"
-          ><b>今日 ↑ {{ fmt(d?.up ?? null) }}</b
-          ><b>↓ {{ fmt(d?.down ?? null) }}</b></span
+          ><template v-if="p && (p.up != null || p.down != null)"
+            ><b>{{ flowDay(p.day, today) }} ↑ {{ approx(p.up ?? null, p.up_approx) }}</b
+            ><b>↓ {{ approx(p.down ?? null, p.down_approx) }}</b></template
+          ><b v-else>暂无增量</b></span
         ><span class="si-row si-muted"
           ><span :class="s.alerts.length ? 'si-warn' : 'si-pos'">{{
             s.alerts.join(' · ') || '数据正常'

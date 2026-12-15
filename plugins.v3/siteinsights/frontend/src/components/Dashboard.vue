@@ -11,8 +11,7 @@ import {
   series,
   fmt,
   tone,
-  daily,
-  sum,
+  latestFlow,
 } from '../model';
 import { useHostEnvironment } from '../hostEnv';
 import '../styles.css';
@@ -22,16 +21,13 @@ const state = ref<Snapshot>({ today: '', sites: [] }),
   config = ref(settings()),
   error = ref(false);
 const points = computed(() => series(state.value.sites, range(state.value.today, 7), 'up'));
+const flow = computed(() => latestFlow(state.value.sites, state.value.today));
 const rank = computed(() =>
   state.value.sites
-    .map((s) => ({ site: s, n: daily(s, state.value.today)?.up ?? null }))
+    .map((s) => ({ site: s, n: s.history.at(-1)?.up ?? null }))
     .filter((r) => r.n != null)
     .sort((a, b) => b.n! - a.n!)
     .slice(0, 3),
-);
-const net = computed(() => series(state.value.sites, [state.value.today], 'net')[0]);
-const down = computed(() =>
-  sum(state.value.sites.map((s) => daily(s, state.value.today)?.down ?? null)),
 );
 let epoch = 0;
 const loading = ref(false);
@@ -88,10 +84,10 @@ onBeforeUnmount(() => epoch++);
           {{ state.sites.filter((s) => s.alerts.length).length }} 站需关注
         </p>
         <div class="si-row">
-          <strong>↑ {{ fmt(points.at(-1) ?? null) }}</strong
-          ><strong>↓ {{ fmt(down) }}</strong>
+          <strong>↑ {{ fmt(flow.up) }}</strong
+          ><strong>↓ {{ fmt(flow.down) }}</strong>
         </div>
-        <p :class="tone(net)">今日净上传 {{ fmt(net, 'net', true) }}</p>
+        <p :class="tone(flow.net)">{{ flow.label }} · 净上传 {{ fmt(flow.net, 'net', true) }}</p>
         <div v-if="dashboardKey !== 'small'" class="si-spark">
           <span
             v-for="(n, i) in points"

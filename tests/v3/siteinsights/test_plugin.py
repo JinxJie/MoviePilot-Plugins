@@ -40,7 +40,7 @@ def project(rows, days=7, **config):
     )
 
 
-def test_adjacent_only_and_rollback():
+def test_lookback_rollback_and_baseline():
     site = project(
         [
             row(14, upload=40, seeding=2, bonus=25),
@@ -50,10 +50,48 @@ def test_adjacent_only_and_rollback():
         ]
     )
     first, gap, latest = site.history
-    assert first.up is None and gap.up is None and gap.issue == "跨日缺失"
-    assert latest.up is None and latest.down == 10
-    assert latest.seed_delta == -13 and latest.bonus_delta == -75 and latest.issue
+    assert first.up is None and first.issue == "首次记录"
+    assert gap.up == 200 and gap.down == 20 and gap.issue == "跨日缺失"
+    assert latest.up == 0 and latest.down == 10 and latest.issue == "累计流量回退"
+    assert latest.seed_delta == -13 and latest.bonus_delta == -75
     assert "private" not in site.model_dump_json() and site.alerts
+
+
+def test_baseline_zero_skips_only_that_direction():
+    site = project(
+        [
+            row(12, upload=1000, download=0),
+            row(13, upload=1300, download=50),
+            row(14, upload=1500, download=90),
+        ]
+    )
+    assert [p.up for p in site.history] == [None, 300, 200]
+    assert [p.down for p in site.history] == [None, None, 40]
+
+
+def test_baseline_lookback_window():
+    site = project([row(7), row(14)], days=7)
+    assert site.history[-1].issue == "跨日缺失"
+    assert site.history[-1].up == 700 and site.history[-1].down == 70
+    site = project([row(5), row(14)], days=14)
+    assert site.history[-1].issue == "跨日缺失"
+    assert site.history[-1].up is None and site.history[-1].down is None
+
+
+def test_pb_rounding_marks_approximate_increment():
+    step = stats.PB_STEP
+    base = 1200 * step
+    site = project(
+        [
+            row(13, upload=base, download=base),
+            row(14, upload=base + step, download=base),
+        ]
+    )
+    latest = site.history[-1]
+    assert latest.up == base + step - base and latest.up_approx is True
+    assert latest.down == 0 and latest.down_approx is True
+    normal = project([row(13), row(14)]).history[-1]
+    assert normal.up_approx is False and normal.down_approx is False
 
 
 def test_account_boundary_same_day_and_window():

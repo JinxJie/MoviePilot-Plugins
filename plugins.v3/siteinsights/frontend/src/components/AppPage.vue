@@ -22,6 +22,7 @@ import {
   load,
   range,
   daily,
+  approx,
   fmt,
   tone,
   score,
@@ -242,6 +243,7 @@ onBeforeUnmount(() => {
 const history = computed(
   () => site.value?.history.filter((p) => scope.value.includes(p.day)).reverse() ?? [],
 );
+const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_approx));
 </script>
 <template>
   <div
@@ -331,7 +333,8 @@ const history = computed(
             />
             <div v-if="!selected && coverage < sites.length" class="si-muted">
               今日上传可计算 {{ coverage }} /
-              {{ sites.length }} 站。累计值取各站最近快照，缺少相邻记录的日期不计入增量。
+              {{ sites.length }} 站。累计值取各站最近快照；上传、下载分别与 7
+              天内最近一份有效快照比较，基线为零或缺失的方向不计入增量。
             </div>
             <div v-if="!period" class="si-row si-dates">
               <input
@@ -440,8 +443,8 @@ const history = computed(
                   <tbody>
                     <tr v-for="p in history" :key="p.day">
                       <td>{{ p.day }}</td>
-                      <td>{{ fmt(p.up) }}</td>
-                      <td>{{ fmt(p.down) }}</td>
+                      <td>{{ approx(p.up, p.up_approx) }}</td>
+                      <td>{{ approx(p.down, p.down_approx) }}</td>
                       <td :class="tone(p.seed_delta)">{{ fmt(p.seed_delta, 'seeding', true) }}</td>
                       <td :class="tone(p.bonus_delta)">{{ fmt(p.bonus_delta, 'bonus', true) }}</td>
                       <td>{{ p.issue }}</td>
@@ -449,6 +452,10 @@ const history = computed(
                   </tbody>
                 </table>
               </div>
+              <p v-if="rounded" class="si-muted">
+                ≈ 表示两期 PB 读数疑似按 0.001 PiB 舍入，差值误差可达约 1.02
+                TiB；读数未变不代表没有流量。
+              </p>
               <p v-if="!history.length" class="si-muted">所选日期没有记录</p>
             </section>
             <section v-if="insight || issues.length" class="si-card">
