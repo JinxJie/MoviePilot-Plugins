@@ -272,7 +272,10 @@ def test_reminders_are_independent_and_persistent(harness):
 
     trigger()
     assert instance.post_message.call_count == 1
-    assert instance.post_message.call_args.kwargs["text"].count("待确认") == 2
+    assert instance.post_message.call_args.kwargs["title"] == "🛡️ 保号提醒 12-14"
+    text = instance.post_message.call_args.kwargs["text"]
+    assert text.count("待确认") == 2 and "❓ 站点 1 待确认" in text
+    assert "请确认最近登录日期" in text
     trigger()
     instance.init_plugin(cfg)
     trigger()

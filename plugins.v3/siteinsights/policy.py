@@ -71,17 +71,20 @@ def _qualifies(level: str, minimum: str, levels: list[str]) -> bool:
     )
 
 
-def _zero_warning(site: Site, days: int | None, today: date) -> str:
+def _zero_warning(site: Site, days: int | None, today: date) -> tuple[str, str]:
     if not days or not site._zero_since:
-        return ""
+        return "", ""
     try:
         joined = date.fromisoformat(site._zero_since)
     except ValueError:
-        return ""
+        return "", ""
     if not 0 <= (today - joined).days <= days:
-        return ""
+        return "", ""
     due = joined + timedelta(days=days)
-    return f"新用户上传、下载均为零，请在 {due} 前核实站点计入分享率的流量。"
+    return (
+        f"新用户上传、下载均为零，请在 {due} 前核实站点计入分享率的流量。",
+        due.isoformat(),
+    )
 
 
 def assess(
@@ -174,5 +177,7 @@ def assess(
         status.official = official
         status.parked = parked
     if official:
-        status.zero_warning = _zero_warning(site, official.zero_days, today)
+        status.zero_warning, status.zero_due = _zero_warning(
+            site, official.zero_days, today
+        )
     return status

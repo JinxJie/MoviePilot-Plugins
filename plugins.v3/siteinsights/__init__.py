@@ -20,7 +20,7 @@ from .attendance import Attendance, AttendanceChecks
 from .clock import checked_on, plugin_now
 from .official import read_official, read_with_reason
 from .policy import RuleCache, assess, save_profile
-from .reports import previous
+from .reports import alert_lines, previous, report_title, retention_notice, zero_notice
 from .reports import report as report
 from .reports import traffic as traffic
 from .retention import (
@@ -361,20 +361,23 @@ class SiteInsights(_PluginBase):
             if periods:
                 self._report_signins(data, generation)
             messages = [
-                (label, report(data, start, end, cfg.top_n))
+                (report_title(label, start, end), report(data, start, end, cfg.top_n))
                 for label, start, end in periods
             ]
-            warnings = [
-                f"{s.name} · {'、'.join(s.alerts)}" for s in data.sites if s.alerts
-            ]
-            if cfg.warn and warnings:
-                messages.append(("异常提醒", "\n".join(warnings)))
-            for kind, body in messages:
+            warn_sites = [s for s in data.sites if s.alerts]
+            if cfg.warn and warn_sites:
+                messages.append(
+                    (
+                        f"⚠️ 站点异常 · {len(warn_sites)} 站",
+                        "\n".join(alert_lines(warn_sites)),
+                    )
+                )
+            for title, body in messages:
                 if generation != self._generation or not self.get_state():
                     return
                 self.post_message(
                     mtype=MessageType.Plugin,
-                    title=f"PT 站点{kind}",
+                    title=title,
                     text=body,
                 )
         finally:
@@ -842,7 +845,7 @@ class SiteInsights(_PluginBase):
             saved = self.get_data(key="retention-notices") or {}
             sent = saved if isinstance(saved, dict) else {}
             changes: dict[str, str] = {}
-            lines: list[tuple[int, str]] = []
+            entries: list[tuple[int, list[str]]] = []
             for site in data.sites:
                 status = site.retention
                 if not status:
@@ -851,25 +854,29 @@ class SiteInsights(_PluginBase):
                 account = site._account or f"unknown-{site.id}"
                 zero_key = f"zero:{account}"
                 if status.zero_warning and sent.get(zero_key) != status.zero_warning:
-                    lines.append((0, f"{site.name} · {status.zero_warning}"))
+                    entries.append((0, zero_notice(site.name, status.zero_due)))
                     changes[zero_key] = status.zero_warning
                 marker = f"{status.due}:{stage}"
                 if not stage or sent.get(account) == marker:
                     continue
-                detail = f"期限 {status.due}" if status.due else status.reason
-                lines.append(
+                entries.append(
                     (
                         status.remaining if status.remaining is not None else 9999,
-                        f"{site.name} · {status.label} · {detail}",
+                        retention_notice(site.name, status),
                     )
                 )
                 changes[account] = marker
-            if not lines or self._stopped or generation != self._generation:
+            if not entries or self._stopped or generation != self._generation:
                 return
+        body = "\n".join(
+            line
+            for _, group in sorted(entries, key=lambda item: item[0])
+            for line in group
+        )
         self.post_message(
             mtype=MessageType.Plugin,
-            title=f"{self.plugin_name} · 保号提醒",
-            text="\n".join(line for _, line in sorted(lines)),
+            title=f"🛡️ 保号提醒 {data.today[5:]}",
+            text=body,
         )
         with self._retention_lock:
             if self._stopped or generation != self._generation or cfg is not self._cfg:

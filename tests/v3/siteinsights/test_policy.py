@@ -234,7 +234,8 @@ def test_account_isolated_parking_and_zero_notice(runtime):
     run(instance)
     run(instance)
     instance.post_message.assert_called_once()
-    assert "新用户" in instance.post_message.call_args.kwargs["text"]
+    assert "新户流量 0" in instance.post_message.call_args.kwargs["text"]
+    assert "12-22 前核实分享率流量" in instance.post_message.call_args.kwargs["text"]
     site._account = "changed"
     status = instance.snapshot(None).sites[0].retention
     assert status.parked is None and status.days == 60 and not status.last

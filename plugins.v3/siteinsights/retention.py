@@ -111,6 +111,7 @@ class Status(BaseModel):
     profile_checked_at: str = ""
     policy_note: str = ""
     zero_warning: str = ""
+    zero_due: str = ""
     official: Official | None = None
 
     def stage(self, thresholds: list[int]) -> str:

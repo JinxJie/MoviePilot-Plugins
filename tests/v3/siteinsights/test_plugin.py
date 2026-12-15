@@ -167,7 +167,7 @@ def test_reports_only_include_selected_interval():
     )
     day = date(2026, 12, 13)
     result = report(data, day, day, 3)
-    assert "100.00 B" in result and "90.00 B" in result and "500.00 B" not in result
+    assert "100.00B" in result and "90.00B" in result and "500.00B" not in result
     assert "—" in report(data, day - timedelta(days=1), day - timedelta(days=1), 3)
 
 

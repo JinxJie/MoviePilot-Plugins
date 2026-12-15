@@ -1,9 +1,25 @@
 """定时报告的周期汇总与推送日状态。"""
 
+import unicodedata
 from collections.abc import Callable, Iterable
 from datetime import date, timedelta
+from typing import Any
 
-from .statistics import Point, Snapshot
+from .statistics import Point, Site, Snapshot
+
+# 手机通知单行最多 14 个全角字符，约 28 个半角列。
+LINE_WIDTH = 28
+SEVERE_ALERTS = ("分享率", "上传无增长", "下降", "失败", "无有效快照")
+STAGE_ICONS = {"overdue": "🔴", "today": "🟠", "soon": "🟡", "pending": "❓"}
+
+
+def cell_width(text: str) -> int:
+    """估算通知显示宽度：ASCII 计 1 列，中文与 emoji 计 2 列，变体选择符不占宽。"""
+    return sum(
+        1 if ord(ch) < 128 else 2
+        for ch in text
+        if unicodedata.category(ch) not in ("Mn", "Me", "Cf")
+    )
 
 
 def traffic(n: float | None) -> str:
@@ -14,6 +30,47 @@ def traffic(n: float | None) -> str:
             return f"{n:.2f} {unit}"
         n /= 1024
     raise AssertionError
+
+
+def compact(n: float | None) -> str:
+    """通知用紧凑流量：数字与单位之间不留空格。"""
+    return traffic(n).replace(" ", "")
+
+
+def pack(parts: list[str], sep: str = "|") -> list[str]:
+    """把片段拼成不超宽的行，超出时拆行。"""
+    lines: list[str] = []
+    current = ""
+    for part in parts:
+        candidate = f"{current}{sep}{part}" if current else part
+        if current and cell_width(candidate) > LINE_WIDTH:
+            lines.append(current)
+            current = part
+        else:
+            current = candidate
+    if current:
+        lines.append(current)
+    return lines
+
+
+def wrap(
+    prefix: str, items: list[str], sep: str = "、", indent: str = "   "
+) -> list[str]:
+    """按宽度拼接名称列表，续行缩进。"""
+    lines: list[str] = []
+    current = prefix
+    fresh = True
+    for item in items:
+        candidate = f"{current}{'' if fresh else sep}{item}"
+        if not fresh and cell_width(candidate) > LINE_WIDTH:
+            lines.append(current)
+            current = f"{indent}{item}"
+        else:
+            current = candidate
+        fresh = False
+    if current != prefix:
+        lines.append(current)
+    return lines
 
 
 def previous(start: date, end: date) -> tuple[str, date, date]:
@@ -38,6 +95,63 @@ def signed(n: float | None, fmt: Callable[[float | None], str] = points) -> str:
     return ("+" if n is not None and n > 0 else "") + fmt(n)
 
 
+def report_title(label: str, start: date, end: date) -> str:
+    span = f"{start:%m-%d}" if start == end else f"{start:%m-%d}~{end:%m-%d}"
+    return f"📊 站点{label} {span}"
+
+
+def alert_lines(sites: Iterable[Site]) -> list[str]:
+    lines: list[str] = []
+    for site in sites:
+        if not site.alerts:
+            continue
+        severe = any(k in alert for alert in site.alerts for k in SEVERE_ALERTS)
+        icon = "🔴" if severe else "🟡"
+        head = f"{icon} {site.name} · {site.alerts[0]}"
+        if cell_width(head) > LINE_WIDTH:
+            lines.append(f"{icon} {site.name}")
+            lines.extend(f"   {alert}" for alert in site.alerts)
+            continue
+        lines.append(head)
+        lines.extend(f"   {alert}" for alert in site.alerts[1:])
+    return lines
+
+
+def _short_reason(reason: str) -> str:
+    if "更新站点数据" in reason:
+        return "请先更新站点数据"
+    if "最近一次有效登录" in reason:
+        return "请确认最近登录日期"
+    if "登录周期" in reason:
+        return "请设置登录周期"
+    return reason
+
+
+def retention_notice(name: str, status: Any) -> list[str]:
+    """生成单个站点的保号提醒行。"""
+    icon = STAGE_ICONS.get(status.state, "🟡")
+    if status.state == "pending":
+        lines = [f"{icon} {name} 待确认"]
+        reason = _short_reason(status.reason)
+        if reason:
+            lines.append(f"   {reason}")
+        return lines
+    due = f"（{status.due[5:]}）" if status.due else ""
+    line = f"{icon} {name} {status.label}{due}"
+    if cell_width(line) <= LINE_WIDTH:
+        return [line]
+    return [f"{icon} {name}", f"   {status.label}{due}"]
+
+
+def zero_notice(name: str, due: str) -> list[str]:
+    """生成新户零流量提醒行。"""
+    head = f"🌱 {name} 新户流量 0"
+    detail = f"   {due[5:]} 前核实分享率流量" if due else "   新户上传、下载均为零"
+    if cell_width(head) <= LINE_WIDTH:
+        return [head, detail]
+    return [f"🌱 {name}", "   新户流量 0", detail]
+
+
 def status_lines(data: Snapshot) -> list[str]:
     sites = data.sites
     signed_count = sum(s.signed_today is True for s in sites)
@@ -48,17 +162,20 @@ def status_lines(data: Snapshot) -> list[str]:
     failed = [s.name for s in checked if not s.reachable]
     ok = len(checked) - len(failed)
     rate = f"{ok / len(checked):.1%}" if checked else "—"
-    lines = [
-        f"今日状态 · {data.today}",
-        f"今日签到 {signed_count}/{len(sites)} 站 · 未确认 {len(sites) - signed_count - len(missing)} 站",
-    ]
+    unconfirmed = len(sites) - signed_count - len(missing)
+    head = f"✅ 签到 {signed_count}/{len(sites)}"
+    if unconfirmed:
+        head += f"|未确认 {unconfirmed}"
+    lines = [head]
     if missing:
-        lines.append("未签到 · " + "、".join(missing))
-    lines.append(
-        f"在线率 {rate}（{ok}/{len(checked)}）· 未知 {len(sites) - len(checked)} 站"
-    )
+        lines.extend(wrap("⚠️ 未签到 ", missing))
+    unknown = len(sites) - len(checked)
+    online = f"🌐 在线 {rate}"
+    if unknown:
+        online += f"|未知 {unknown}"
+    lines.append(online)
     if failed:
-        lines.append("访问失败 · " + "、".join(failed))
+        lines.extend(wrap("🚫 访问失败 ", failed))
     return lines
 
 
@@ -79,7 +196,7 @@ def report(data: Snapshot, start: date, end: date, limit: int) -> str:
     current: list[Point] = []
     latest: list[Point] = []
     baseline: list[Point] = []
-    uploads: list[tuple[float, str]] = []
+    traffic_sites: list[tuple[str, float | None, float | None]] = []
     bonuses: list[tuple[float, str]] = []
     comparisons: dict[str, list[tuple[float, float]]] = {
         k: [] for k in ("up", "down", "net", "bonus_delta")
@@ -103,10 +220,13 @@ def report(data: Snapshot, start: date, end: date, limit: int) -> str:
             and rows[-1].day == end.isoformat()
         ):
             baseline.append(prev[-1])
-        for key, ranking in [("up", uploads), ("bonus_delta", bonuses)]:
-            amount = total(getattr(p, key) for p in rows)
-            if amount is not None:
-                ranking.append((amount, site.name))
+        up = total(p.up for p in rows)
+        down = total(p.down for p in rows)
+        if (up or 0) > 0 or (down or 0) > 0:
+            traffic_sites.append((site.name, up, down))
+        amount = total(p.bonus_delta for p in rows)
+        if amount is not None:
+            bonuses.append((amount, site.name))
         # 只比较两个完整周期都有数据的站点，避免新增站点或漏采造成虚假涨跌。
         if len(rows) != days or len(prev) != prior_days:
             continue
@@ -120,21 +240,35 @@ def report(data: Snapshot, start: date, end: date, limit: int) -> str:
                     )
                 )
 
-    def change(key: str) -> str:
+    traffic_sites.sort(
+        key=lambda item: (
+            item[1] if item[1] is not None else -1,
+            item[2] if item[2] is not None else -1,
+        ),
+        reverse=True,
+    )
+
+    def change(key: str) -> tuple[str, int]:
         pairs = comparisons[key]
         if not pairs:
-            return "—"
+            return "—", 0
         now = sum(a for a, _ in pairs)
         before = sum(b for _, b in pairs)
         if before > 0 and key in ("up", "down"):
             result = f"{(now - before) / before:+.1%}"
+        elif key == "bonus_delta":
+            result = signed(now - before)
         else:
-            result = signed(now - before, points if key == "bonus_delta" else traffic)
-        return (
-            result if len(pairs) == len(data.sites) else f"{result}（{len(pairs)}站）"
-        )
+            result = signed(now - before, compact)
+        return result, len(pairs)
 
-    def stock(key: str, fmt: Callable[[float | None], str]) -> str:
+    sample = max((len(pairs) for pairs in comparisons.values()), default=0)
+
+    def annotated(key: str) -> str:
+        text, count = change(key)
+        return f"{text}（{count}站）" if count and count != sample else text
+
+    def stock(key: str) -> tuple[float | None, float | None]:
         value = total(getattr(p, key) for p in latest)
         diff = None
         if (
@@ -145,33 +279,67 @@ def report(data: Snapshot, start: date, end: date, limit: int) -> str:
             diff = sum(getattr(p, key) for p in latest) - sum(
                 getattr(p, key) for p in baseline
             )
-        return f"{fmt(value)}（{signed(diff, fmt)}）"
+        return value, diff
 
+    seed_value, seed_diff = stock("seeding")
+    size_value, size_diff = stock("size")
+    seed_text = "—" if seed_value is None else f"{points(seed_value)} 个"
+    if seed_diff is not None:
+        seed_text += f" ({signed(seed_diff)})"
+    size_text = compact(size_value)
+    if size_diff is not None:
+        size_text += f" ({signed(size_diff, compact)})"
     share = ratio(latest)
     share_text = f"{share:.2f}" if share is not None else "—"
-    lines = [
-        str(start) if start == end else f"{start} 至 {end}",
-        f"↑ 上传  {traffic(total(p.up for p in current))}",
-        f"↓ 下载  {traffic(total(p.down for p in current))}",
-        f"净上传  {traffic(total(delta(p, 'net') for p in current))}",
-        f"有效上传记录 {sum(p.up is not None for p in current)}/{len(data.sites) * days} 站日",
-        "",
-        f"做种数量  {stock('seeding', points)}",
-        f"做种体积  {stock('size', traffic)}",
-        f"综合分享率  {share_text}",
-        f"魔力值净收益  {signed(total(p.bonus_delta for p in current))}",
-        "",
-        f"较{label} · 上传 {change('up')} · 下载 {change('down')}",
-        f"净上传 {change('net')} · 魔力值 {change('bonus_delta')}",
-        "",
-        *status_lines(data),
-    ]
-    for title, ranking in [("上传排行", uploads), ("魔力值净收益排行", bonuses)]:
-        if ranking:
-            lines.extend(["", title])
-            for i, (value, name) in enumerate(sorted(ranking, reverse=True)[:limit], 1):
-                formatted = traffic(value) if ranking is uploads else signed(value)
-                lines.append(f"{i}. {name}  {formatted}")
+
+    lines = pack(
+        [
+            f"📤 {compact(total(p.up for p in current))}",
+            f"📥 {compact(total(p.down for p in current))}",
+        ]
+    )
+    lines += pack(
+        [
+            f"⚖️ {compact(total(delta(p, 'net') for p in current))}",
+            f"🧩 有效 {sum(p.up is not None for p in current)}/{len(data.sites) * days}站日",
+        ]
+    )
+    lines += pack([f"🌱 {seed_text}", f"📈 {share_text}"])
+    lines.append(f"📦 {size_text}")
+    lines.append(f"✨ 魔力 {signed(total(p.bonus_delta for p in current))}")
+
+    lines.append("")
+    lines.append(f"🔁 较{label}" + (f"（{sample}站）" if sample else ""))
+    lines += pack([f"上传 {annotated('up')}", f"下载 {annotated('down')}"])
+    lines += pack([f"净上传 {annotated('net')}", f"魔力 {annotated('bonus_delta')}"])
+
+    lines.append("")
+    scope = "今日" if start == end else "本期"
+    lines.append(f"📋 {scope}流量 {len(traffic_sites)}/{len(data.sites)} 站")
+    for name, up, down in traffic_sites:
+        lines.append(f"• {name}")
+        lines += pack([f"上传:{compact(up)}", f"下载:{compact(down)}"], sep=" ")
+
+    lines.append("")
+    lines += status_lines(data)
+
+    if bonuses:
+        bonuses.sort(key=lambda item: item[0], reverse=True)
+        ranked = [(name, signed(value)) for value, name in bonuses[:limit]]
+        if len(ranked) == 1:
+            single = f"💎 魔力排行：{ranked[0][0]} {ranked[0][1]}"
+            if cell_width(single) <= LINE_WIDTH:
+                lines.append(single)
+            else:
+                lines.extend(["💎 魔力排行", f"1. {ranked[0][0]} {ranked[0][1]}"])
+        else:
+            lines.append("💎 魔力排行")
+            for i, (name, value) in enumerate(ranked, 1):
+                row = f"{i}. {name} {value}"
+                if cell_width(row) > LINE_WIDTH:
+                    lines.extend([f"{i}. {name}", f"   {value}"])
+                else:
+                    lines.append(row)
     return "\n".join(lines)
 
 
