@@ -179,47 +179,16 @@ def status_lines(data: Snapshot) -> list[str]:
     return lines
 
 
-def ratio(rows: list[Point]) -> float | None:
-    valid = [
-        (p.upload, p.download)
-        for p in rows
-        if p.upload is not None and p.download is not None
-    ]
-    down = sum(d for _, d in valid)
-    return sum(u for u, _ in valid) / down if down else None
-
-
 def report(data: Snapshot, start: date, end: date, limit: int) -> str:
-    label, prior_start, prior_end = previous(start, end)
-    days = (end - start).days + 1
-    prior_days = (prior_end - prior_start).days + 1
-    current: list[Point] = []
     latest: list[Point] = []
-    baseline: list[Point] = []
     traffic_sites: list[tuple[str, float | None, float | None]] = []
     bonuses: list[tuple[float, str]] = []
-    comparisons: dict[str, list[tuple[float, float]]] = {
-        k: [] for k in ("up", "down", "net", "bonus_delta")
-    }
     for site in data.sites:
         rows = [
             p for p in site.history if start.isoformat() <= p.day <= end.isoformat()
         ]
-        prev = [
-            p
-            for p in site.history
-            if prior_start.isoformat() <= p.day <= prior_end.isoformat()
-        ]
-        current.extend(rows)
         if rows:
             latest.append(rows[-1])
-        if (
-            prev
-            and rows
-            and prev[-1].day == prior_end.isoformat()
-            and rows[-1].day == end.isoformat()
-        ):
-            baseline.append(prev[-1])
         up = total(p.up for p in rows)
         down = total(p.down for p in rows)
         if (up or 0) > 0 or (down or 0) > 0:
@@ -227,18 +196,6 @@ def report(data: Snapshot, start: date, end: date, limit: int) -> str:
         amount = total(p.bonus_delta for p in rows)
         if amount is not None:
             bonuses.append((amount, site.name))
-        # 只比较两个完整周期都有数据的站点，避免新增站点或漏采造成虚假涨跌。
-        if len(rows) != days or len(prev) != prior_days:
-            continue
-        for key, pairs in comparisons.items():
-            values = [delta(p, key) for p in rows + prev]
-            if None not in values:
-                pairs.append(
-                    (
-                        sum(v for v in values[:days] if v is not None),
-                        sum(v for v in values[days:] if v is not None),
-                    )
-                )
 
     traffic_sites.sort(
         key=lambda item: (
@@ -248,72 +205,16 @@ def report(data: Snapshot, start: date, end: date, limit: int) -> str:
         reverse=True,
     )
 
-    def change(key: str) -> tuple[str, int]:
-        pairs = comparisons[key]
-        if not pairs:
-            return "—", 0
-        now = sum(a for a, _ in pairs)
-        before = sum(b for _, b in pairs)
-        if before > 0 and key in ("up", "down"):
-            result = f"{(now - before) / before:+.1%}"
-        elif key == "bonus_delta":
-            result = signed(now - before)
-        else:
-            result = signed(now - before, compact)
-        return result, len(pairs)
-
-    sample = max((len(pairs) for pairs in comparisons.values()), default=0)
-
-    def annotated(key: str) -> str:
-        text, count = change(key)
-        return f"{text}（{count}站）" if count and count != sample else text
-
-    def stock(key: str) -> tuple[float | None, float | None]:
-        value = total(getattr(p, key) for p in latest)
-        diff = None
-        if (
-            baseline
-            and len(baseline) == len(latest)
-            and all(getattr(p, key) is not None for p in latest + baseline)
-        ):
-            diff = sum(getattr(p, key) for p in latest) - sum(
-                getattr(p, key) for p in baseline
-            )
-        return value, diff
-
-    seed_value, seed_diff = stock("seeding")
-    size_value, size_diff = stock("size")
+    seed_value = total(p.seeding for p in latest)
     seed_text = "—" if seed_value is None else f"{points(seed_value)} 个"
-    if seed_diff is not None:
-        seed_text += f" ({signed(seed_diff)})"
-    size_text = compact(size_value)
-    if size_diff is not None:
-        size_text += f" ({signed(size_diff, compact)})"
-    share = ratio(latest)
-    share_text = f"{share:.2f}" if share is not None else "—"
+    lines = [
+        f"📤 累计上传 {compact(total(p.upload for p in latest))}",
+        f"📥 累计下载 {compact(total(p.download for p in latest))}",
+        f"🌱 做种数量 {seed_text}",
+        f"📦 做种体积 {compact(total(p.size for p in latest))}",
+        "",
+    ]
 
-    lines = pack(
-        [
-            f"📤 {compact(total(p.up for p in current))}",
-            f"📥 {compact(total(p.down for p in current))}",
-        ]
-    )
-    lines += pack(
-        [
-            f"⚖️ {compact(total(delta(p, 'net') for p in current))}",
-            f"🧩 有效 {sum(p.up is not None for p in current)}/{len(data.sites) * days}站日",
-        ]
-    )
-    lines += pack([f"🌱 {seed_text}", f"📈 {share_text}"])
-    lines.append(f"📦 {size_text}")
-    lines.append(f"✨ 魔力 {signed(total(p.bonus_delta for p in current))}")
-
-    lines.append("")
-    lines.append(f"🔁 较{label}" + (f"（{sample}站）" if sample else ""))
-    lines += pack([f"上传 {annotated('up')}", f"下载 {annotated('down')}"])
-    lines += pack([f"净上传 {annotated('net')}", f"魔力 {annotated('bonus_delta')}"])
-
-    lines.append("")
     scope = "今日" if start == end else "本期"
     lines.append(f"📋 {scope}流量 {len(traffic_sites)}/{len(data.sites)} 站")
     for name, up, down in traffic_sites:
@@ -324,6 +225,7 @@ def report(data: Snapshot, start: date, end: date, limit: int) -> str:
     lines += status_lines(data)
 
     if bonuses:
+        lines.append("")
         bonuses.sort(key=lambda item: item[0], reverse=True)
         ranked = [(name, signed(value)) for value, name in bonuses[:limit]]
         if len(ranked) == 1:
@@ -341,10 +243,3 @@ def report(data: Snapshot, start: date, end: date, limit: int) -> str:
                 else:
                     lines.append(row)
     return "\n".join(lines)
-
-
-def delta(p: Point, key: str) -> float | None:
-    if key == "net":
-        return p.up - p.down if p.up is not None and p.down is not None else None
-    value: float | None = getattr(p, key)
-    return value

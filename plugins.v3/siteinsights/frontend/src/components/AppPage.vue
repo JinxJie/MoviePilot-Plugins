@@ -513,6 +513,8 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
       :metric="rankBy"
       :metric-label="rankLabel"
       :range="rankRange"
+      :config="config"
+      @update:metric="rankBy = $event"
       @open="open"
       @close="rankDialog = false"
     />

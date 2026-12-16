@@ -87,14 +87,10 @@ def test_daily_report():
     )
     body = report(data, today, today, 1)
     for line in [
-        "📤 60.00B|📥 10.00B",
-        "⚖️ 50.00B|🧩 有效 2/3站日",
-        "🌱 26 个 (+2)|📈 1.20",
-        "📦 4.00KiB (-1.00KiB)",
-        "✨ 魔力 +15",
-        "🔁 较昨日（2站）",
-        "上传 +100.0%|下载 +10.00B",
-        "净上传 +20.00B|魔力 +10",
+        "📤 累计上传 300.00B",
+        "📥 累计下载 250.00B",
+        "🌱 做种数量 26 个",
+        "📦 做种体积 4.00KiB",
         "📋 今日流量 2/3 站",
         "• 甲",
         "上传:40.00B 下载:5.00B",
@@ -108,6 +104,7 @@ def test_daily_report():
     ]:
         assert line in body, body
     assert "丙" not in body and "上传排行" not in body
+    assert "净上传" not in body and "较昨日" not in body and "分享率" not in body
     assert all(cell_width(line) <= LINE_WIDTH for line in body.splitlines())
 
 
@@ -128,14 +125,10 @@ def test_missing_data_never_becomes_zero():
     )
     body = report(snapshot, day, day, 2)
     for line in [
-        "📤 —|📥 —",
-        "⚖️ —|🧩 有效 0/2站日",
-        "🌱 —|📈 —",
-        "📦 —",
-        "✨ 魔力 —",
-        "🔁 较昨日",
-        "上传 —|下载 —",
-        "净上传 —|魔力 —",
+        "📤 累计上传 400.00B",
+        "📥 累计下载 800.00B",
+        "🌱 做种数量 —",
+        "📦 做种体积 —",
         "📋 今日流量 0/2 站",
         "✅ 签到 0/2|未确认 2",
         "🌐 在线 —|未知 2",
@@ -185,16 +178,21 @@ def test_monthly_and_weekly_periods():
         today="2024-04-01", sites=[Site(id="1", name="甲", history=history)]
     )
     body = report(data, start, end, 2)
-    assert "🔁 较上月（1站）" in body and "上传 +6.9%|下载 +6.9%" in body
-    assert "✨ 魔力 +31" in body and "🌱 59 个 (+31)|📈 4.00" in body
-    assert "📦 59.00KiB (+31.00KiB)" in body
-    assert "📋 本期流量 1/1 站" in body and "上传:31.00B 下载:31.00B" in body
-    assert "✅ 签到 0/1|未确认 1" in body and "💎 魔力排行：甲 +31" in body
+    for line in [
+        "📤 累计上传 200.00B",
+        "📥 累计下载 50.00B",
+        "🌱 做种数量 59 个",
+        "📦 做种体积 59.00KiB",
+        "📋 本期流量 1/1 站",
+        "上传:31.00B 下载:31.00B",
+        "✅ 签到 0/1|未确认 1",
+        "💎 魔力排行：甲 +31",
+    ]:
+        assert line in body
     assert all(cell_width(line) <= LINE_WIDTH for line in body.splitlines())
     weekly = report(data, date(2024, 3, 25), end, 2)
-    assert "🔁 较上周（1站）" in weekly and "上传 +0.0%|下载 +0.0%" in weekly
-    data.sites[0].history.pop(5)
-    assert "🔁 较上月\n上传 —|下载 —" in report(data, start, end, 2)
+    assert "📋 本期流量 1/1 站" in weekly
+    assert "上传:7.00B 下载:7.00B" in weekly
 
 
 def test_digest_once_with_fallback_and_private_names(monkeypatch):
@@ -245,7 +243,7 @@ def test_digest_once_with_fallback_and_private_names(monkeypatch):
     assert send.call_count == 3
     for call, label in zip(send.call_args_list, ["昨日", "上周", "上月"], strict=True):
         body = call.kwargs["text"]
-        assert f"🔁 较{label}" in body and "✅ 签到 2/3" in body
+        assert "📤 累计上传 —" in body and "✅ 签到 2/3" in body
         assert "⚠️ 未签到 站点 2" in body and "机密站名" not in body
     assert [call.kwargs["title"] for call in send.call_args_list] == [
         "📊 站点日报 04-01",

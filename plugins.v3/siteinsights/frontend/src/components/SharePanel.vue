@@ -279,8 +279,11 @@ const share = computed(() => {
     font-size: 13px;
     gap: 7px;
   }
-  .si-embedded .si-donut {
-    position: static;
+  .si-panel.si-embedded .si-allocation {
+    gap: 12px;
+  }
+  .si-panel.si-embedded .si-donut {
+    position: relative;
   }
 }
 
@@ -360,11 +363,12 @@ const share = computed(() => {
   margin-top: 8px;
   font-size: 13px;
 }
-.si-embedded {
+.si-root.si-root .si-panel.si-embedded {
   padding: 0;
   border: 0;
   border-radius: 0;
   background: none;
+  background-image: none;
   box-shadow: none;
 }
 .si-embedded-head {

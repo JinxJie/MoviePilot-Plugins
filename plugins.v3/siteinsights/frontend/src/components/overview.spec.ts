@@ -6,7 +6,7 @@ import SiteStatus from './SiteStatus.vue';
 import SiteIcon from './SiteIcon.vue';
 import Directory from './Directory.vue';
 import Dashboard from './Dashboard.vue';
-import { latestFlow, flowDay, settings } from '../model';
+import { type Config, latestFlow, flowDay, settings } from '../model';
 
 const today = '2026-12-14';
 const sites = ['海湾', '松林', '晴空'].map((name, i) => ({
@@ -14,7 +14,7 @@ const sites = ['海湾', '松林', '晴空'].map((name, i) => ({
   name,
   username: `test${i}`,
   level: 'Power User',
-  alerts: [],
+  alerts: [] as string[],
   scarcity: [],
   signed_today: [false, true, null][i],
   url: `https://site${i}.invalid/`,
@@ -35,10 +35,15 @@ const sites = ['海湾', '松林', '晴空'].map((name, i) => ({
     },
   ],
 }));
-async function render(privacy = false, profileActivity: Record<string, string> = {}, rows = sites) {
+async function render(
+  privacy = false,
+  profileActivity: Record<string, string> = {},
+  rows = sites,
+  extra: Partial<Config> = {},
+) {
   const api = {
     get: vi.fn(async (path: string) => {
-      if (path.endsWith('/preferences')) return settings({ privacy });
+      if (path.endsWith('/preferences')) return settings({ privacy, ...extra });
       if (path.includes('/profile?')) {
         const site_id = new URLSearchParams(path.split('?')[1]).get('site_id') ?? '';
         return {
@@ -482,6 +487,80 @@ describe('站点总览', () => {
       await dialog.get('button[aria-label="关闭站点排行"]').trigger('click');
       expect(w.find('[role="dialog"]').exists()).toBe(false);
       expect(w.get('.si-root').classes()).not.toContain('si-dialog-open');
+    } finally {
+      w.unmount();
+    }
+  });
+  it('排行弹窗支持搜索、筛选与指标切换并保留原排名', async () => {
+    const base = sites[0];
+    const rows = [
+      { ...base, id: '1', name: '甲站', username: 'alice', level: 'VIP', alerts: ['分享率偏低'] },
+      { ...base, id: '2', name: '乙站', username: 'bob', level: 'Power User', alerts: [] },
+      { ...base, id: '3', name: '丙站', username: 'carol', level: 'User', alerts: ['数据过期'] },
+      { ...base, id: '4', name: '丁站', username: 'dave', level: 'User', alerts: [] },
+      { ...base, id: '5', name: '戊站', username: 'erin', level: 'User', alerts: [] },
+      { ...base, id: '6', name: '己站', username: 'frank', level: 'User', alerts: [] },
+    ];
+    const w = await render(false, {}, rows, {
+      favorites: ['1', '3'],
+      groups: { '1': '主力', '2': '备用' },
+      retention: true,
+    });
+    try {
+      await w.get('.si-ranking .si-more').trigger('click');
+      const dialog = () => w.get('[role="dialog"]');
+      expect(dialog().findAll('.si-rank')).toHaveLength(6);
+      const filter = dialog().get('select[aria-label="筛选排行"]');
+      expect(filter.findAll('option').map((o) => o.text())).toEqual([
+        '全部',
+        '收藏',
+        '分组：主力',
+        '分组：备用',
+        '需关注',
+        '正常',
+        '保号需关注',
+        '保号待确认',
+        '数据过期',
+        '低分享率',
+        '未读',
+      ]);
+      await filter.setValue('收藏');
+      expect(
+        dialog()
+          .findAll('.si-place')
+          .map((el) => el.text()),
+      ).toEqual(['01', '03']);
+      expect(dialog().text()).toContain('筛出 2/6 站');
+      await filter.setValue('分组：主力');
+      expect(dialog().findAll('.si-rank')).toHaveLength(1);
+      expect(dialog().text()).toContain('甲站');
+      await filter.setValue('需关注');
+      expect(dialog().findAll('.si-rank')).toHaveLength(2);
+      expect(dialog().text()).toContain('甲站');
+      expect(dialog().text()).toContain('丙站');
+      await filter.setValue('正常');
+      expect(dialog().findAll('.si-rank')).toHaveLength(4);
+      await filter.setValue('低分享率');
+      expect(dialog().findAll('.si-rank')).toHaveLength(1);
+      expect(dialog().text()).toContain('甲站');
+      await filter.setValue('数据过期');
+      expect(dialog().findAll('.si-rank')).toHaveLength(1);
+      expect(dialog().text()).toContain('丙站');
+      await filter.setValue('全部');
+      const search = dialog().get('input[aria-label="搜索排行站点"]');
+      await search.setValue('bob');
+      expect(dialog().findAll('.si-rank')).toHaveLength(1);
+      expect(dialog().text()).toContain('乙站');
+      await search.setValue('vip');
+      expect(dialog().text()).toContain('甲站');
+      await search.setValue('不存在');
+      expect(dialog().findAll('.si-rank')).toHaveLength(0);
+      expect(dialog().text()).toContain('没有符合筛选的站点');
+      await search.setValue('');
+      await dialog().get('select[aria-label="排行指标"]').setValue('bonus');
+      expect((w.get('.si-ranking select').element as HTMLSelectElement).value).toBe('bonus');
+      expect(dialog().text()).toContain('魔力值');
+      expect(dialog().text()).toContain('6 站有数据');
     } finally {
       w.unmount();
     }
