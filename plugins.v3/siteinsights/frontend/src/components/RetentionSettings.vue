@@ -1,44 +1,62 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import { type Config, type Entry, type RetentionRule } from '../model';
+import {
+  type Config,
+  type Entry,
+  type RetentionRule,
+  type SiteAdapter,
+  ENGINES,
+  ENGINE_LABELS,
+} from '../model';
 import SiteIcon from './SiteIcon.vue';
 
 const props = defineProps<{ config: Config; sites: Entry[]; failed: boolean }>();
 type Draft = {
   enabled: boolean;
-  days: number | '';
   no_community: boolean;
   exempt: string;
-  periods: { level: string; days: number | '' }[];
 };
+function adapterDraft(value?: SiteAdapter): SiteAdapter {
+  return {
+    engine: value?.engine ?? '',
+    profile_url: value?.profile_url ?? '',
+    rules_url: value?.rules_url ?? '',
+    levels_url: value?.levels_url ?? '',
+    level_name_xpath: value?.level_name_xpath ?? '',
+    last_login_xpath: value?.last_login_xpath ?? '',
+    seed_points_xpath: value?.seed_points_xpath ?? '',
+    join_time_xpath: value?.join_time_xpath ?? '',
+    bonus_per_hour_xpath: value?.bonus_per_hour_xpath ?? '',
+  };
+}
 function draft(rule?: RetentionRule): Draft {
   return {
     enabled: rule?.enabled ?? true,
-    days: rule?.days ?? '',
     no_community: rule?.no_community ?? false,
     exempt: rule?.exempt.join('，') ?? '',
-    periods: Object.entries(rule?.periods ?? {}).map(([level, days]) => ({ level, days })),
   };
 }
 const enabled = ref(false),
-  period = ref<number | ''>(30),
+  notifyDays = ref<number | ''>(20),
   community = ref(false),
   notify = ref(false),
-  time = ref(''),
-  reminders = ref('');
+  time = ref('');
 const rules = ref(new Map<string, Draft>());
+const adapters = ref(new Map<string, SiteAdapter>());
 const confirming = ref('');
 const error = ref('');
 watch(
   () => props.config,
   (cfg) => {
     enabled.value = cfg.retention;
-    period.value = cfg.retention_period;
+    notifyDays.value = cfg.retention_notify_days;
     community.value = cfg.retention_community;
     notify.value = cfg.retention_notify;
     time.value = cfg.retention_time;
-    reminders.value = cfg.retention_days.join('，');
     rules.value.clear();
+    adapters.value = new Map(
+      Object.entries(cfg.site_adapters ?? {}).map(([id, value]) => [id, adapterDraft(value)]),
+    );
     confirming.value = error.value = '';
   },
   { immediate: true },
@@ -48,6 +66,8 @@ watch(
   ([sites, cfg]) => {
     for (const site of sites) {
       if (!rules.value.has(site.id)) rules.value.set(site.id, draft(cfg.retention_rules[site.id]));
+      if (!adapters.value.has(site.id))
+        adapters.value.set(site.id, adapterDraft(cfg.site_adapters?.[site.id]));
     }
   },
   { immediate: true },
@@ -79,63 +99,96 @@ function adopt(rule: Draft, suggestions: string[]) {
   rule.exempt = [...new Set([...levels(rule.exempt), ...suggestions])].join('，');
   confirming.value = '';
 }
-function validPeriod(n: number | '') {
+function validDays(n: number | '') {
   return n !== '' && Number.isInteger(n) && n >= 1 && n <= 3650;
+}
+function validTemplate(text: string) {
+  if (!text) return true;
+  if (!text.startsWith('/') || text.startsWith('//') || text.length > 512) return false;
+  if (/[\s\\\x00-\x1f\x7f#]/.test(text) || /%2f|%5c|%00/i.test(text)) return false;
+  if (text.split('?')[0].split('/').includes('..')) return false;
+  const unknown = [...text.matchAll(/\{([^{}]*)\}/g)].some(
+    (match) => !['uid', 'userid', 'username'].includes(match[1]),
+  );
+  return !unknown;
+}
+function xpathLines(text: string) {
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+function collectSiteAdapters(): Record<string, SiteAdapter> | undefined {
+  const result: Record<string, SiteAdapter> = {};
+  for (const [id, source] of adapters.value) {
+    const item = adapterDraft(source);
+    for (const key of ['profile_url', 'rules_url', 'levels_url'] as const) {
+      item[key] = item[key].trim();
+      if (!validTemplate(item[key])) {
+        error.value = `${rows.value.find((row) => row.site.id === id)?.name ?? id} 的 URL 模板不合法。`;
+        return;
+      }
+    }
+    for (const key of [
+      'level_name_xpath',
+      'last_login_xpath',
+      'seed_points_xpath',
+      'join_time_xpath',
+      'bonus_per_hour_xpath',
+    ] as const) {
+      const lines = xpathLines(item[key]);
+      if (
+        lines.length > 5 ||
+        lines.some((line) => line.length > 512 || /[\x00-\x1f\x7f]/.test(line))
+      ) {
+        error.value = 'XPath 最多 5 行，每行最长 512 字符，且不能包含控制字符。';
+        return;
+      }
+      item[key] = lines.join('\n');
+    }
+    if (!(ENGINES as readonly string[]).includes(item.engine)) item.engine = '';
+    if (Object.values(item).some((value) => value !== '')) result[id] = item;
+  }
+  return result;
 }
 function collect() {
   error.value = '';
-  if (!enabled.value) return { retention: false, retention_rules: props.config.retention_rules };
-  if (period.value === '' || !validPeriod(period.value)) {
-    error.value = '默认保号周期请填写 1 至 3650 的整数。';
+  const site_adapters = collectSiteAdapters();
+  if (!site_adapters) return;
+  if (!enabled.value) {
+    return { retention: false, retention_rules: props.config.retention_rules, site_adapters };
+  }
+  if (notifyDays.value === '' || !validDays(notifyDays.value)) {
+    error.value = '提醒阈值请填写 1 至 3650 的整数。';
     return;
   }
-  const tokens = reminders.value.trim().split(/[,，、/\s]+/);
   if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time.value)) {
     error.value = '请填写有效的提醒时间。';
     return;
   }
-  if (tokens.some((s) => !/^\d+$/.test(s) || Number(s) < 1 || Number(s) > 365)) {
-    error.value = '请填写至少一个提前提醒天数，范围为 1 至 365 的整数。';
-    return;
-  }
   const result = { ...props.config.retention_rules };
-  for (const { site, name, rule } of rows.value) {
+  for (const { site, rule } of rows.value) {
     const original = result[site.id];
     if (JSON.stringify(rule) === JSON.stringify(draft(original))) continue;
-    if (rule.days !== '' && !validPeriod(rule.days)) {
-      error.value = `${name} 的默认周期应留空或填写 1 至 3650 的整数。`;
-      return;
-    }
-    const periods = new Map<string, number>();
-    const names = new Set<string>();
-    for (const row of rule.periods) {
-      const key = row.level.trim().replace(/\s+/g, ' ');
-      const nameKey = key.toLowerCase();
-      if (!key || names.has(nameKey) || row.days === '' || !validPeriod(row.days)) {
-        error.value = `${name} 的分级周期需要唯一的等级名称和 1 至 3650 的整数天数。`;
-        return;
-      }
-      names.add(nameKey);
-      periods.set(key, row.days);
-    }
     result[site.id] = {
       ...original,
       enabled: rule.enabled,
-      days: rule.days === '' ? null : rule.days,
       exempt: levels(rule.exempt),
-      periods: Object.fromEntries(periods),
       no_community: rule.no_community,
     };
   }
   return {
     retention: enabled.value,
-    retention_period: period.value,
     retention_community: community.value,
     retention_notify: notify.value,
+    retention_notify_days: notifyDays.value,
     retention_time: time.value,
-    retention_days: [...new Set(tokens.map(Number))].sort((a, b) => b - a),
     retention_rules: result,
+    site_adapters,
   };
+}
+function adapterOf(id: string): SiteAdapter {
+  return adapters.value.get(id) ?? adapterDraft();
 }
 defineExpose({ collect });
 </script>
@@ -146,61 +199,44 @@ defineExpose({ collect });
       >启用保号<input v-model="enabled" name="retention" type="checkbox"
     /></label>
     <p class="si-muted">
-      开启后自动监控统计范围内的站点，并从站点帮助或规则页采集保号规则。登录日期以个人中心记录或手动补录为准，签到成功不算登录。
+      开启后自动监控统计范围内的站点，并从站点帮助或规则页采集保号规则。达到站点保留账号等级即显示已保号；未达到时只按个人中心最近动向时间计算已过天数，签到成功不算登录。
     </p>
     <fieldset v-show="enabled" :disabled="!enabled">
       <label class="si-line"
-        >默认保号周期（天）<input
-          v-model="period"
-          name="retention_period"
+        >提醒阈值（天）<input
+          v-model="notifyDays"
+          name="retention_notify_days"
           type="number"
           min="1"
           max="3650"
       /></label>
       <p class="si-muted">
-        分等级周期和单站自定义规则优先，其次采用官方站规。未获取到适用规则时，按已启用的社区建议判断豁免，周期跟随全局设置。默认
-        30 天仅供提醒。
+        距上次动向达到该天数后发送保号提醒，默认 20
+        天。是否已保号以站点保留账号等级为准，优先采用本站保留等级，其次官方站规的保留账号等级，未读到站规时参考已启用的社区建议。
       </p>
       <label class="si-line"
         >发送保号提醒<input v-model="notify" name="retention_notify" type="checkbox"
       /></label>
       <p v-if="notify" class="si-muted">
-        每天 {{ time }} 检查，提前 {{ reminders }} 天提醒，独立于统计报告。
+        每天 {{ time }} 检查，推送前刷新站点数据；距上次动向达到
+        {{ notifyDays || 20 }} 天时提醒，独立于统计报告。
       </p>
       <label class="si-line"
-        >采用社区免登录等级<input v-model="community" name="retention_community" type="checkbox"
+        >采用社区保留等级建议<input v-model="community" name="retention_community" type="checkbox"
       /></label>
       <p class="si-muted">覆盖 57 个主域名，仅供参考。请核对站规后勾选。</p>
       <p class="si-muted">
-        填写本站豁免等级后，只有列表中的等级可豁免，列表会覆盖官方和社区的自动豁免规则。留空时，若已设置本站周期或命中分等级周期，仍不会自动豁免。社区建议还需全局开启且本站未禁用。
+        填写本站保留等级后，只有列表中的等级判定为已保号，列表会覆盖官方和社区的自动判定。留空时依次参考官方站规和已启用的社区建议；本站禁用社区建议后不再参考。
       </p>
       <details>
-        <summary>高级设置 · 提醒时间和天数</summary>
+        <summary>高级设置 · 提醒时间</summary>
         <label class="si-line"
           >提醒时间<input v-model="time" type="time" name="retention_time" required
         /></label>
-        <label class="si-line"
-          >提前提醒（天）<input
-            v-model="reminders"
-            type="text"
-            name="retention_days"
-            required
-            placeholder="7，3，1"
-        /></label>
-        <p class="si-muted">
-          可填多个 1 至 365 的整数，用逗号分隔。<button
-            type="button"
-            @click="reminders = '7，3，1'"
-          >
-            恢复 7 / 3 / 1 天
-          </button>
-        </p>
       </details>
       <details>
         <summary>自定义站点规则</summary>
-        <p class="si-muted">
-          只需调整例外站点。分等级周期优先于本站周期，留空则依次参考站规和全局周期。
-        </p>
+        <p class="si-muted">只需调整例外站点。保留等级留空时依次参考官方站规和社区建议。</p>
         <p v-if="config.privacy" class="si-muted">隐私模式下隐藏等级及社区建议，原有规则会保留。</p>
         <p v-if="failed" class="si-warn">站点列表读取失败，已有保号规则将保留。</p>
         <details v-for="{ site, name, rule } in rows" :key="site.id">
@@ -211,23 +247,14 @@ defineExpose({ collect });
                 ? '已排除'
                 : !rule.enabled
                   ? '已暂停'
-                  : rule.days
-                    ? `${rule.days} 天`
-                    : '按站规或全局周期'
+                  : rule.exempt
+                    ? `保留等级 ${rule.exempt}`
+                    : '按站规或社区建议'
             }}
             <small v-if="!config.privacy && site.suggestion?.levels.length"> · 有社区建议</small>
           </summary>
           <label class="si-line"
             >启用该站保号<input v-model="rule.enabled" name="rule_enabled" type="checkbox"
-          /></label>
-          <label class="si-line"
-            >本站周期（天）<input
-              v-model="rule.days"
-              type="number"
-              name="rule_days"
-              min="1"
-              max="3650"
-              placeholder="按站规或全局周期"
           /></label>
           <template v-if="!config.privacy">
             <div v-if="site.suggestion" class="suggestion">
@@ -239,9 +266,9 @@ defineExpose({ collect });
                   name="no_community"
               /></label>
               <template v-if="site.suggestion.levels.length">
-                <p>建议豁免 {{ site.suggestion.levels.join('、') }}</p>
+                <p>建议保留等级 {{ site.suggestion.levels.join('、') }}</p>
                 <template v-if="confirming === site.id">
-                  <p>已核对站规，确认将建议加入现有豁免等级？</p>
+                  <p>已核对站规，确认将建议加入现有保留等级？</p>
                   <div class="si-row">
                     <button type="button" @click="adopt(rule, site.suggestion.levels)">
                       确认采用
@@ -253,46 +280,114 @@ defineExpose({ collect });
               </template>
             </div>
             <label class="si-line"
-              >豁免等级<input
+              >保留账号等级<input
                 v-model="rule.exempt"
                 name="exempt"
                 type="text"
-                placeholder="用逗号分隔"
+                placeholder="达到这些等级即已保号，用逗号分隔"
             /></label>
-            <details>
-              <summary>分等级周期</summary>
-              <div class="si-line">
-                <b>等级例外</b
-                ><button type="button" @click="rule.periods.push({ level: '', days: '' })">
-                  添加等级
-                </button>
-              </div>
-              <div v-for="(item, i) in rule.periods" :key="i" class="period-inputs">
-                <input
-                  v-model="item.level"
-                  aria-label="等级名称"
-                  placeholder="等级名称"
-                  type="text"
-                />
-                <input
-                  v-model="item.days"
-                  aria-label="等级周期（天）"
-                  placeholder="天数"
-                  min="1"
-                  max="3650"
-                  type="number"
-                />
-                <button type="button" @click="rule.periods.splice(i, 1)">移除</button>
-              </div>
-              <p class="si-muted">
-                周期为 1 至 3650
-                天。等级名称请按站点填写，未单独设置的等级依次参考本站周期、站规和全局周期。
-              </p>
-            </details>
           </template>
         </details>
       </details>
     </fieldset>
+    <details class="si-adapters">
+      <summary>站点解析适配（可选）</summary>
+      <p class="si-muted">
+        仅接受站内相对路径，例如
+        /userdetails.php?id={uid}。可用占位符：{uid}、{username}、{userid}；留空时按引擎预设和自动发现处理。模板或选择器失败会自动回退，不会覆盖原有结果；不会执行登录、退出、封存、删除等操作。
+      </p>
+      <details v-for="row in rows" :key="row.site.id" class="si-adapter">
+        <summary>
+          {{ row.name }} ·
+          {{ ENGINE_LABELS[adapterOf(row.site.id).engine as keyof typeof ENGINE_LABELS] }}
+        </summary>
+        <label class="si-line"
+          >引擎预设<select
+            v-model="adapterOf(row.site.id).engine"
+            :disabled="config.privacy"
+            aria-label="引擎预设"
+          >
+            <option v-for="engine in ENGINES" :key="engine" :value="engine">
+              {{ ENGINE_LABELS[engine] }}
+            </option>
+          </select></label
+        >
+        <label class="si-line"
+          >个人中心 URL 模板<input
+            v-model.trim="adapterOf(row.site.id).profile_url"
+            :disabled="config.privacy"
+            type="text"
+            maxlength="512"
+            placeholder="/userdetails.php?id={uid}"
+            aria-label="个人中心 URL 模板"
+        /></label>
+        <label class="si-line"
+          >保号规则页 URL 模板<input
+            v-model.trim="adapterOf(row.site.id).rules_url"
+            :disabled="config.privacy"
+            type="text"
+            maxlength="512"
+            placeholder="/rules.php"
+            aria-label="保号规则页 URL 模板"
+        /></label>
+        <label class="si-line"
+          >等级规则页 URL 模板<input
+            v-model.trim="adapterOf(row.site.id).levels_url"
+            :disabled="config.privacy"
+            type="text"
+            maxlength="512"
+            placeholder="/faq.php"
+            aria-label="等级规则页 URL 模板"
+        /></label>
+        <details class="si-xpaths">
+          <summary>字段 XPath 覆盖（高级）</summary>
+          <p class="si-muted">
+            每行一条 XPath，按从上到下顺序尝试；最多 5 行，每行最长 512
+            字符。留空使用内置引擎预设和通用解析；只能提取页面字段，不支持脚本或动作路径。
+          </p>
+          <label class="si-line"
+            >等级名称 XPath<textarea
+              v-model="adapterOf(row.site.id).level_name_xpath"
+              :disabled="config.privacy"
+              rows="2"
+              aria-label="等级名称 XPath"
+            />
+          </label>
+          <label class="si-line"
+            >最近登录 XPath<textarea
+              v-model="adapterOf(row.site.id).last_login_xpath"
+              :disabled="config.privacy"
+              rows="2"
+              aria-label="最近登录 XPath"
+            />
+          </label>
+          <label class="si-line"
+            >做种积分 XPath<textarea
+              v-model="adapterOf(row.site.id).seed_points_xpath"
+              :disabled="config.privacy"
+              rows="2"
+              aria-label="做种积分 XPath"
+            />
+          </label>
+          <label class="si-line"
+            >加入日期 XPath<textarea
+              v-model="adapterOf(row.site.id).join_time_xpath"
+              :disabled="config.privacy"
+              rows="2"
+              aria-label="加入日期 XPath"
+            />
+          </label>
+          <label class="si-line"
+            >每小时魔力 XPath<textarea
+              v-model="adapterOf(row.site.id).bonus_per_hour_xpath"
+              :disabled="config.privacy"
+              rows="2"
+              aria-label="每小时魔力 XPath"
+            />
+          </label>
+        </details>
+      </details>
+    </details>
     <p v-if="error" role="alert" class="si-neg">{{ error }}</p>
   </section>
 </template>
@@ -310,6 +405,22 @@ defineExpose({ collect });
 .si-retention-settings button {
   min-height: 34px;
 }
+.si-adapters > p {
+  margin-block: 8px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.si-adapter {
+  padding-block: 6px;
+}
+.si-xpaths textarea {
+  width: min(100%, 420px);
+  min-height: 42px;
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+  resize: vertical;
+  text-align: start;
+}
 .si-retention-settings input[type='checkbox'] {
   flex-shrink: 0;
 }
@@ -318,16 +429,6 @@ defineExpose({ collect });
   background: var(--tint);
   border-radius: 12px;
   font-size: 14px;
-}
-.period-inputs {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(78px, 32%) auto;
-  gap: 8px;
-  margin-block: 8px;
-}
-.si-retention-settings .period-inputs input {
-  width: 100%;
-  text-align: start;
 }
 @container insights (max-width: 460px) {
   .si-retention-settings .si-line {

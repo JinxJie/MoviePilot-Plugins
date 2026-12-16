@@ -1,7 +1,8 @@
-"""只读核验登录后首页上的今日签到标记。"""
+"""只读核验登录后首页上的今日签到标记，不执行任何签到操作。"""
 
 import re
 from contextlib import closing
+from dataclasses import dataclass
 from hashlib import sha256
 from threading import Lock
 from time import monotonic
@@ -20,6 +21,15 @@ class Attendance(BaseModel):
     site_id: str
     today: str
     signed_today: bool | None = None
+    state: str = ""
+    message: str = ""
+
+
+@dataclass(frozen=True)
+class AttendanceRead:
+    signed: bool | None = None
+    state: str = "unknown"
+    message: str = ""
 
 
 def parse_homepage(text: str) -> bool | None:
@@ -77,7 +87,8 @@ def parse_homepage(text: str) -> bool | None:
         if not label or len(label) > 60:
             continue
         if re.search(
-            r"(?:已(?:经)?(?:签到|打卡)|签到成功|打卡成功|签到已得|签到已领|签到得)",
+            r"(?:已(?:经)?(?:签到|打卡)|签到成功|打卡成功|签到已得|签到已领|签到得|"
+            r"今天已经签过到|今天已签过到|已连续\d+天签到)",
             label,
         ):
             positive = True
@@ -160,7 +171,7 @@ def parse_attendance_page(text: str, today: str = "", url: str = "") -> bool | N
     whole = re.sub(r"\s+", "", "".join(root.itertext())).translate(translations)
     if re.search(
         r"(?:今天|今日)?已(?:经)?(?:签到|打卡)|签到成功|打卡成功|签到已得\d+|签到得\d+|"
-        r"今天已经签过到了|今天已签过到",
+        r"今天已经签过到了|今天已签过到|已连续\d+天签到",
         whole,
     ):
         return True
@@ -202,7 +213,7 @@ def parse_attendance_page(text: str, today: str = "", url: str = "") -> bool | N
     return None
 
 
-def _get_page(client: Any, url: str) -> tuple[str, str]:
+def _get_page(client: Any, url: str) -> tuple[str, str, int]:
     """GET 页面：网络失败重试一次，只跟随同站 HTTPS 重定向。"""
     current = url
     for _ in range(3):
@@ -210,30 +221,31 @@ def _get_page(client: Any, url: str) -> tuple[str, str]:
         if response is None:
             response = client.get_res(url=current, allow_redirects=False)
             if response is None:
-                return "", ""
+                return "", "", 0
         status = getattr(response, "status_code", None)
         if status in (301, 302, 303, 307, 308):
             headers = getattr(response, "headers", None)
             location = headers.get("Location") if hasattr(headers, "get") else None
             if not isinstance(location, str) or not location.strip():
-                return "", ""
+                return "", "", int(status)
             target = urljoin(current, location.strip())
             current_parts, target_parts = urlsplit(current), urlsplit(target)
             if (
                 target_parts.scheme != "https"
                 or target_parts.netloc.lower() != current_parts.netloc.lower()
             ):
-                return "", ""
+                return "", "", int(status)
             current = target
             continue
         if status != 200:
-            return "", ""
+            return "", "", int(status or 0)
         html = RequestUtils.get_decoded_html_content(response)
-        return (html if isinstance(html, str) else ""), current
-    return "", ""
+        return (html if isinstance(html, str) else ""), current, 200
+    return "", "", 0
 
 
-def read_homepage(site: Any, url: str, today: str = "") -> bool | None:
+def read_homepage_detail(site: Any, url: str, today: str = "") -> AttendanceRead:
+    """只读访问首页与同站签到页，返回签到状态及可读原因。"""
     with closing(
         RequestUtils(
             cookies=site.cookie,
@@ -244,20 +256,70 @@ def read_homepage(site: Any, url: str, today: str = "") -> bool | None:
             accept_type="text/html",
         )
     ) as client:
-        html, final = _get_page(client, url)
+        html, final, status = _get_page(client, url)
         if not html:
-            return None
+            if status == 404:
+                return AttendanceRead(
+                    state="unsupported", message="站点首页不存在（HTTP 404）"
+                )
+            if 300 <= status < 400:
+                return AttendanceRead(
+                    state="unreachable", message="站点首页发生跨站跳转"
+                )
+            if status == 0:
+                return AttendanceRead(state="unreachable", message="站点访问失败或超时")
+            return AttendanceRead(
+                state="unreachable", message=f"站点首页返回 HTTP {status}"
+            )
+        if not SiteUtils.is_logged_in(html):
+            return AttendanceRead(
+                state="logged_out", message="站点登录状态已失效，请更新 Cookie"
+            )
         result = parse_homepage(html)
-        if result is not None or not today:
-            return result
-        for target in _secondary_links(html, final or url):
-            page, _ = _get_page(client, target)
+        if result is True:
+            return AttendanceRead(
+                signed=True, state="signed", message="站点首页显示今日已签到"
+            )
+        if result is False:
+            return AttendanceRead(
+                signed=False, state="unsigned", message="站点首页显示今日未签到"
+            )
+        links = _secondary_links(html, final or url) if today else []
+        if not links:
+            return AttendanceRead(
+                state="unsupported", message="站点首页未发现签到入口或明确签到状态"
+            )
+        visited = False
+        last_issue = ""
+        for target in links:
+            page, _, page_status = _get_page(client, target)
             if not page:
+                last_issue = f"HTTP {page_status}" if page_status else "访问失败"
                 continue
+            if not SiteUtils.is_logged_in(page):
+                return AttendanceRead(
+                    state="logged_out", message="站点登录状态已失效，请更新 Cookie"
+                )
+            visited = True
             parsed = parse_attendance_page(page, today, target)
-            if parsed is not None:
-                return parsed
-        return None
+            if parsed is True:
+                return AttendanceRead(
+                    signed=True, state="signed", message="站点签到页显示今日已签到"
+                )
+            if parsed is False:
+                return AttendanceRead(
+                    signed=False, state="unsigned", message="站点签到页显示今日未签到"
+                )
+        if visited:
+            return AttendanceRead(state="unknown", message="站点签到页未给出明确状态")
+        return AttendanceRead(
+            state="unsupported",
+            message=f"站点签到页不可用（{last_issue or 'HTTP 404'}）",
+        )
+
+
+def read_homepage(site: Any, url: str, today: str = "") -> bool | None:
+    return read_homepage_detail(site, url, today).signed
 
 
 class AttendanceChecks:
@@ -265,14 +327,20 @@ class AttendanceChecks:
 
     def __init__(self) -> None:
         self._locks: dict[str, Lock] = {}
-        self._cache: dict[str, tuple[tuple[str, str, bytes], float, bool | None]] = {}
+        self._cache: dict[
+            str, tuple[tuple[str, str, bytes], float, AttendanceRead]
+        ] = {}
 
     def check(self, site: Any, result: Attendance, refresh: bool) -> None:
         url = homepage(site.url)
         if url.startswith("http://"):
             # 站点配置仍为 HTTP 时只读核验尝试同主机 HTTPS，Cookie 不经过明文连接。
             url = "https://" + url[len("http://") :]
-        if not url.startswith("https://") or not (site.cookie or "").strip():
+        if not url.startswith("https://"):
+            result.state, result.message = "unreachable", "站点地址无效或需要 HTTPS"
+            return
+        if not (site.cookie or "").strip():
+            result.state, result.message = "no_cookie", "站点未配置 Cookie"
             return
         key = (result.today, url, sha256(site.cookie.encode()).digest())
         started = monotonic()
@@ -281,10 +349,16 @@ class AttendanceChecks:
             if cached and cached[0] == key:
                 age = started - cached[1]
                 if age <= 0 or (not refresh and age < 60):
-                    result.signed_today = cached[2]
+                    outcome = cached[2]
+                    result.signed_today = outcome.signed
+                    result.state, result.message = outcome.state, outcome.message
                     return
             try:
-                result.signed_today = read_homepage(site, url, result.today)
+                outcome = read_homepage_detail(site, url, result.today)
             except (OSError, ValueError, TypeError, RuntimeError, etree.LxmlError):
-                result.signed_today = None
-            self._cache[result.site_id] = (key, monotonic(), result.signed_today)
+                outcome = AttendanceRead(
+                    state="unreachable", message="站点访问失败或超时"
+                )
+            result.signed_today = outcome.signed
+            result.state, result.message = outcome.state, outcome.message
+            self._cache[result.site_id] = (key, monotonic(), outcome)

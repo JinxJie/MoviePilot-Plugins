@@ -119,3 +119,116 @@ describe('统计报告', () => {
     }
   });
 });
+
+function renderWithAdapters(privacy = false) {
+  const get = vi.fn(async (path: string) => {
+    if (path.endsWith('/directory')) return { sites: [{ id: '1', name: '熊猫高清' }] };
+    return { valid: true };
+  });
+  const w = mount(Config, {
+    props: {
+      pluginId: 'SiteInsights',
+      api: { get, put: vi.fn() },
+      initialConfig: {
+        enabled: true,
+        cron: '5 8 * * *',
+        privacy,
+        site_adapters: {
+          '1': {
+            engine: 'nexusphp',
+            profile_url: '/userdetails.php?id={uid}',
+            rules_url: '',
+            levels_url: '',
+            level_name_xpath: '',
+            last_login_xpath: '',
+            seed_points_xpath: '',
+            join_time_xpath: '',
+            bonus_per_hour_xpath: '',
+          },
+        },
+      },
+    },
+  });
+  return { w, get };
+}
+
+describe('站点解析适配', () => {
+  it('settings 保留旧模板并补齐所有字段，未知引擎回退自动识别', () => {
+    const cfg = settings({
+      site_adapters: {
+        '1': {
+          engine: 'unknown',
+          profile_url: '/profile/{uid}',
+          rules_url: '',
+          levels_url: '',
+          level_name_xpath: '',
+          last_login_xpath: '',
+          seed_points_xpath: '',
+          join_time_xpath: '',
+          bonus_per_hour_xpath: '',
+        },
+      },
+    });
+    expect(cfg.site_adapters['1']).toMatchObject({
+      engine: '',
+      profile_url: '/profile/{uid}',
+      rules_url: '',
+      levels_url: '',
+      level_name_xpath: '',
+      last_login_xpath: '',
+      seed_points_xpath: '',
+      join_time_xpath: '',
+      bonus_per_hour_xpath: '',
+    });
+    expect(Object.keys(cfg).sort()).toEqual(Object.keys(settings()).sort());
+  });
+
+  it('配置模板、引擎与 XPath 后保存，非法模板阻止保存', async () => {
+    const { w } = renderWithAdapters();
+    try {
+      await flushPromises();
+      await w.get('nav[aria-label="设置分页"]').findAll('button')[2].trigger('click');
+      await w.get('[aria-label="个人中心 URL 模板"]').setValue('/profile/{uid}');
+      await w.get('[aria-label="做种积分 XPath"]').setValue('//td[@class="v"]');
+      await w.get('form').trigger('submit');
+      await flushPromises();
+      const saved = w.emitted('save')?.[0][0];
+      expect(saved?.site_adapters['1']).toMatchObject({
+        profile_url: '/profile/{uid}',
+        seed_points_xpath: '//td[@class="v"]',
+        engine: 'nexusphp',
+      });
+    } finally {
+      w.unmount();
+    }
+    const invalid = renderWithAdapters();
+    try {
+      await flushPromises();
+      await invalid.w.get('nav[aria-label="设置分页"]').findAll('button')[2].trigger('click');
+      await invalid.w.get('[aria-label="个人中心 URL 模板"]').setValue('https://evil.invalid/x');
+      await invalid.w.get('form').trigger('submit');
+      await flushPromises();
+      expect(invalid.w.emitted('save')).toBeUndefined();
+      expect(invalid.w.text()).toContain('URL 模板不合法');
+    } finally {
+      invalid.w.unmount();
+    }
+  });
+
+  it('隐私模式禁用输入但不丢失已有模板', async () => {
+    const { w } = renderWithAdapters(true);
+    try {
+      await flushPromises();
+      await w.get('nav[aria-label="设置分页"]').findAll('button')[2].trigger('click');
+      const input = w.get<HTMLInputElement>('[aria-label="个人中心 URL 模板"]');
+      expect((input.element as HTMLInputElement).disabled).toBe(true);
+      await w.get('form').trigger('submit');
+      await flushPromises();
+      expect(w.emitted('save')?.[0][0].site_adapters['1'].profile_url).toBe(
+        '/userdetails.php?id={uid}',
+      );
+    } finally {
+      w.unmount();
+    }
+  });
+});

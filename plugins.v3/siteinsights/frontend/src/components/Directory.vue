@@ -2,7 +2,8 @@
 import SiteIcon from './SiteIcon.vue';
 import { computed, ref } from 'vue';
 import { type Site, type Config, approx, flowDay, fmt } from '../model';
-import { needsLogin, retentionLabel, retentionTone, urgentFirst } from './retention';
+import RetentionState from './RetentionState.vue';
+import { notExempt, urgentFirst } from './retention';
 const props = defineProps<{ sites: Site[]; config: Config; today: string; saving: boolean }>();
 const emit = defineEmits<{ open: [id: string]; favorite: [id: string]; level: [id: string] }>();
 const query = ref(''),
@@ -30,8 +31,8 @@ const rows = computed(() =>
       };
       const filters = {
         收藏: favorite,
-        保号需关注: needsLogin(s),
-        保号待确认: s.retention?.state === 'pending',
+        未保号: notExempt(s),
+        待确认: s.retention?.state === 'pending',
         需关注: s.alerts.length > 0,
         正常: !!p && !s.alerts.length,
         未读: !!p?.unread,
@@ -57,7 +58,8 @@ const rows = computed(() =>
         (!group.value || props.config.groups[r.s.id] === group.value),
     )
     .sort((a, b) =>
-      sort.value === '保号紧急优先' || (sort.value === '默认' && filter.value.startsWith('保号'))
+      sort.value === '保号紧急优先' ||
+      (sort.value === '默认' && ['未保号', '待确认'].includes(filter.value))
         ? urgentFirst(a.s, b.s)
         : sort.value === '默认'
           ? Number(b.favorite) - Number(a.favorite) || a.index - b.index
@@ -77,7 +79,7 @@ const rows = computed(() =>
           '收藏',
           '需关注',
           '正常',
-          ...(config.retention ? ['保号需关注', '保号待确认'] : []),
+          ...(config.retention ? ['未保号', '待确认'] : []),
           '数据过期',
           '低分享率',
           '未读',
@@ -147,11 +149,8 @@ const rows = computed(() =>
         </button>
       </div>
       <button class="si-site-info" @click="emit('open', s.id)">
-        <span v-if="s.retention" class="si-row si-muted">
-          <b :class="retentionTone(s.retention.state)"
-            >保号 · {{ retentionLabel(s.retention, config.privacy) }}</b
-          >
-          <span v-if="!config.privacy && s.retention.due">到期 {{ s.retention.due }}</span>
+        <span v-if="s.retention" class="si-row retention-line">
+          <RetentionState :retention="s.retention" :privacy="config.privacy" />
         </span>
         <span v-if="!config.privacy && s.retention?.zero_warning" class="si-warn">
           新户提醒 · {{ s.retention.zero_warning }}
@@ -187,3 +186,9 @@ const rows = computed(() =>
     </article>
   </div>
 </template>
+<style scoped>
+.retention-line {
+  font-size: 13px;
+  line-height: 1.45;
+}
+</style>

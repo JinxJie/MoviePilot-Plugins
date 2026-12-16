@@ -3,6 +3,27 @@ import DialogShell from './DialogShell.vue';
 import { computed, onMounted, ref } from 'vue';
 import { type LevelEntry, type LevelInfo, type Site, fmt, payload } from '../model';
 
+const GAP_LABELS: Record<string, string> = {
+  weeks: '注册时长',
+  upload: '上传量',
+  download: '下载量',
+  seeding_size: '做种体积',
+  seeding: '做种数',
+  seeding_time: '做种时间',
+  average_seeding_time: '平均做种时间',
+  ratio: '分享率',
+  required_upload: '所需上传量',
+  seed_points: '做种积分',
+  bonus: '魔力值',
+  bonus_per_hour: '每小时魔力',
+  uploads: '发布数',
+  leeching: '下载中数量',
+  snatches: '完成数',
+  posts: '帖子数',
+  adoptions: '认领数',
+  hnr_unsatisfied: '未满足 H&R',
+};
+
 const props = defineProps<{
   api: { get(path: string): Promise<unknown> };
   pluginId: string;
@@ -25,6 +46,23 @@ type MetricRow = {
 };
 
 const latest = computed(() => props.site.history.at(-1));
+const progress = computed(() => info.value?.progress ?? null);
+
+function gapText(key: string, value: number | string | null) {
+  if (value === 'unknown' || value == null) return '未知';
+  if (typeof value !== 'number') return String(value);
+  if (key === 'weeks') return `${value} 周`;
+  if (key === 'ratio') return value.toFixed(2);
+  if (['upload', 'download', 'seeding_size', 'required_upload'].includes(key)) return fmt(value);
+  if (key === 'seeding_time' || key === 'average_seeding_time')
+    return `${(value / 86400).toFixed(1)} 天`;
+  return value.toLocaleString('zh-CN', { maximumFractionDigits: 1 });
+}
+function gapList(gaps: Record<string, number | string | null>) {
+  return Object.entries(gaps).map(
+    ([key, value]) => `${GAP_LABELS[key] ?? key} ${gapText(key, value)}`,
+  );
+}
 const levels = computed(() => info.value?.levels ?? []);
 const currentIndex = computed(() => info.value?.current_index ?? null);
 const nextIndex = computed(() => {
@@ -207,6 +245,27 @@ onMounted(() => load());
         <p v-else class="si-muted">未找到本站等级规则页，可在站点内查看等级说明。</p>
       </div>
       <template v-else>
+        <div v-if="progress" class="si-level-progress">
+          <b>下一等级 · {{ progress.next_level || '—' }}</b>
+          <p v-if="progress.met" class="si-pos">已满足下一等级条件</p>
+          <template v-else>
+            <ul v-if="gapList(progress.unmet).length" class="si-level-gaps">
+              <li v-for="item in gapList(progress.unmet)" :key="item">{{ item }}</li>
+            </ul>
+            <div
+              v-for="(gaps, index) in progress.alternative_unmet"
+              :key="index"
+              class="si-level-alternative"
+            >
+              <span>方案 {{ index + 1 }}</span>
+              <span>{{ gapList(gaps).join('；') }}</span>
+            </div>
+            <p v-if="progress.estimated_days != null" class="si-estimate">
+              预计还需约 {{ progress.estimated_days }} 天（按当前每小时收益估算）
+            </p>
+          </template>
+          <p v-if="progress.message" class="si-muted">{{ progress.message }}</p>
+        </div>
         <div class="si-level-list">
           <article
             v-for="{ level, index } in shown"
@@ -319,6 +378,38 @@ onMounted(() => load());
   color: var(--blue);
   text-decoration: underline;
   text-underline-offset: 3px;
+}
+.si-level-progress {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--tint) 70%, transparent);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.si-level-progress b {
+  font-size: 13px;
+}
+.si-level-progress p {
+  margin: 4px 0 0;
+}
+.si-level-gaps {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 2px;
+}
+.si-level-alternative {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+.si-level-alternative span:first-child {
+  color: var(--muted);
+}
+.si-estimate {
+  color: var(--blue);
+  font-weight: 600;
 }
 .si-level-list {
   display: grid;

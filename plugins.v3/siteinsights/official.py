@@ -22,9 +22,7 @@ class Evidence(BaseModel):
 
 class Official(BaseModel):
     normal_days: int | None = None
-    parked_days: int | None = None
     exempt_min_level: str = ""
-    parked_exempt_min_level: str = ""
     levels: list[str] = []
     zero_days: int | None = None
     action: str = ""
@@ -60,12 +58,14 @@ def safe_failure_reason(value: object) -> str:
 
 
 def read_with_reason(
-    site: Any, reader: Callable[[Any], Official | None]
+    site: Any,
+    reader: Callable[..., Official | None],
+    **kwargs: Any,
 ) -> tuple[Official | None, str]:
-    """仍调用原单参入口，只在本次核验期间捕获固定分类。"""
+    """仍兼容原单参入口，只在本次核验期间捕获固定分类。"""
     token = _reason.set("")
     try:
-        result = reader(site)
+        result = reader(site, **kwargs) if kwargs else reader(site)
         return result, safe_failure_reason(_reason.get()) if result is None else ""
     finally:
         _reason.reset(token)
@@ -419,10 +419,13 @@ def _facts(quote: str) -> dict[str, Any]:
     parked = _PARK.search(
         re.sub(rf"(?:未|不|非|没有|无)(?:进行|开启)?(?:{_PARK.pattern})", "", text)
     )
+    # 只识别保留账号等级，封存相关条款不参与保号判定。
+    if parked:
+        return {}
     if _EXEMPT.search(text):
         level = _threshold_level(text)
         if level:
-            facts["parked_exempt_min_level" if parked else "exempt_min_level"] = level
+            facts["exempt_min_level"] = level
             return facts
     days = [int(d) for d in _DAY.findall(text) if int(d) <= 3650]
     if not days or re.search(
@@ -447,7 +450,7 @@ def _facts(quote: str) -> dict[str, Any]:
             )
         )
     ):
-        facts["parked_days" if parked else "normal_days"] = days[0]
+        facts["normal_days"] = days[0]
         if action:
             facts["action"] = action[0]
     return facts
@@ -509,8 +512,18 @@ def _crawl(url: str, kind: int, base_host: str) -> bool:
     return kind in (2, 3) or _is_doc_host(host, base_host)
 
 
-def read_official(site: Any) -> Official | None:
-    """只读首页及其明确链接的文档，最多六次 GET；跨站 wiki 不携带站点 Cookie。"""
+def _has_terms(result: Official) -> bool:
+    return bool(result.normal_days or result.zero_days or result.exempt_min_level)
+
+
+def read_official(
+    site: Any,
+    rules_url: str = "",
+    userid: str = "",
+    username: str = "",
+) -> Official | None:
+    """只读首页、明确链接文档与可选模板页，最多六次 GET。"""
+    from .site_routes import expand_template
     from .statistics import homepage
 
     base = homepage(getattr(site, "url", ""))
@@ -561,8 +574,31 @@ def read_official(site: Any) -> Official | None:
                     )
                 return anon
 
+            template_url = (
+                expand_template(
+                    rules_url,
+                    base,
+                    userid=userid,
+                    username=username,
+                    purpose="rules",
+                )
+                if rules_url
+                else ""
+            )
+            if template_url:
+                template_root, _template_issue = _get(
+                    client_for(template_url), template_url
+                )
+                if template_root is not None:
+                    _extract(
+                        template_root,
+                        Evidence(title="站规", url=template_url),
+                        result,
+                    )
             home, issue = _get(client, base)
             if issue:
+                if _has_terms(result):
+                    return result
                 _fail(f"首页读取失败（{issue}）")
                 return None
             links = _links(home, base, base)
@@ -584,7 +620,7 @@ def read_official(site: Any) -> Official | None:
                             links[url] = info
             notices = [url for url in links if links[url][0] == 0]
             latest = max(notices, key=lambda url: links[url][1], default="")
-            budget = 4
+            budget = max(0, 4 - (1 if template_url else 0))
             done: set[str] = set()
             while True:
                 pending = [
@@ -595,6 +631,8 @@ def read_official(site: Any) -> Official | None:
                 if not pending:
                     break
                 url = min(pending, key=lambda u: _rank(u, links[u]))
+                if url == template_url:
+                    continue
                 kind, _, _, primary = links[url]
                 if url in roots:
                     root, issue = roots[url]
@@ -622,13 +660,7 @@ def read_official(site: Any) -> Official | None:
     except _READ_EXCEPTIONS:
         _fail(_READ_ERROR)
         return None
-    if (
-        result.normal_days
-        or result.parked_days
-        or result.zero_days
-        or result.exempt_min_level
-        or result.parked_exempt_min_level
-    ):
+    if result.normal_days or result.zero_days or result.exempt_min_level:
         return result
     _fail(reason)
     return None

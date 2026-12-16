@@ -74,8 +74,14 @@ def test_read_only_cache_and_scope(monkeypatch):
     oper.get.assert_not_called()
     for _ in range(2):
         status = instance.attendance(None, 1)
-        assert status.signed_today is False
-        assert set(status.model_dump()) == {"site_id", "today", "signed_today"}
+        assert status.signed_today is False and status.state == "unsigned"
+        assert set(status.model_dump()) == {
+            "site_id",
+            "today",
+            "signed_today",
+            "state",
+            "message",
+        }
     get.assert_called_once_with(url="https://one.invalid/", allow_redirects=False)
     http.get_decoded_html_content.return_value = LOGIN + "<span>今日已签到</span>"
     assert instance.attendance(None, 1, refresh=True).signed_today is True

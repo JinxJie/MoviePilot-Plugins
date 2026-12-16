@@ -9,6 +9,7 @@ const props = defineProps<{
   profile?: Profile | null;
   active: string;
   busy: boolean;
+  refreshing?: boolean;
   ready: boolean;
   canClose: boolean;
 }>();
@@ -81,7 +82,13 @@ function blur(event: FocusEvent) {
       </button>
     </nav>
     <div class="si-tools">
-      <button aria-label="重新读取快照" :disabled="busy" @click="emit('refresh')">
+      <button
+        :aria-label="refreshing ? '正在刷新站点数据' : '刷新全部站点数据'"
+        :title="refreshing ? '正在刷新站点数据' : '刷新全部站点数据'"
+        :aria-busy="refreshing"
+        :disabled="busy || refreshing"
+        @click="emit('refresh')"
+      >
         <svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7" /></svg>
       </button>
       <button aria-label="设置" :disabled="!ready || busy" @click="emit('settings')">
@@ -288,6 +295,19 @@ function blur(event: FocusEvent) {
   }
   .si-search input[type='search'] {
     font-size: 16px;
+  }
+}
+.si-tools button[aria-busy='true'] svg {
+  animation: si-tool-spin 0.9s linear infinite;
+}
+@keyframes si-tool-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .si-tools button[aria-busy='true'] svg {
+    animation: none;
   }
 }
 </style>

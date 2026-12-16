@@ -116,7 +116,7 @@ describe('MoviePilot 跨日刷新', () => {
     const w = mount(AppPage, { props });
     try {
       await flushPromises();
-      await w.get('[aria-label="重新读取快照"]').trigger('click');
+      await w.get('[aria-label="刷新全部站点数据"]').trigger('click');
       await vi.advanceTimersByTimeAsync(2000);
       expect(snapshot).toHaveBeenCalledTimes(2);
       finish(stale);
@@ -136,12 +136,12 @@ describe('MoviePilot 跨日刷新', () => {
       await w.get('[aria-label="设置"]').trigger('click');
       await flushPromises();
       await w.get('[name="retention"]').setValue(true);
-      await w.get('[name="retention_period"]').setValue(42);
-      expect(w.text()).toContain('覆盖官方和社区的自动豁免规则');
-      expect(w.text()).toContain('已设置本站周期或命中分等级周期');
+      await w.get('[name="retention_notify_days"]').setValue('42');
+      expect(w.text()).toContain('距上次动向达到该天数后发送保号提醒');
+      expect(w.text()).toContain('保留等级留空时依次参考官方站规和社区建议');
       await vi.advanceTimersByTimeAsync(2000);
       expect(snapshot).toHaveBeenCalledTimes(1);
-      expect(w.get<HTMLInputElement>('[name="retention_period"]').element.value).toBe('42');
+      expect(w.get<HTMLInputElement>('[name="retention_notify_days"]').element.value).toBe('42');
       await w
         .findAll('button')
         .find((button) => button.text() === '取消')!

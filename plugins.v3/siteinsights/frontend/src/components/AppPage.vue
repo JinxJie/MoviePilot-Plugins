@@ -7,6 +7,7 @@ import {
   ref,
   nextTick,
   watch,
+  onActivated,
   onBeforeUnmount,
   onDeactivated,
 } from 'vue';
@@ -17,7 +18,9 @@ import {
   type Config,
   type Snapshot,
   type Metric,
+  type RefreshStatus,
   type Site,
+  payload,
   settings,
   load,
   range,
@@ -54,6 +57,20 @@ const loading = ref(false),
   saving = ref(false),
   error = ref(''),
   editing = ref(false);
+const refreshing = ref(false),
+  refreshNote = ref(''),
+  refreshProgress = ref<{ done: number; total: number } | null>(null);
+let alive = true,
+  firstActivation = true,
+  refreshToken = 0;
+const refreshStatusText = computed(() => {
+  if (refreshing.value && refreshProgress.value) {
+    const { done, total } = refreshProgress.value;
+    return total ? `正在刷新站点数据… ${done}/${total}` : '正在刷新站点数据…';
+  }
+  if (refreshing.value) return '正在刷新站点数据…';
+  return refreshNote.value;
+});
 const active = ref('总览'),
   detailId = ref(''),
   selected = ref(''),
@@ -149,6 +166,50 @@ async function refresh(reset = false) {
     if (epoch === generation) loading.value = false;
   }
 }
+async function runRefresh(force: boolean, auto = false) {
+  if (!props.api.post) {
+    if (!auto) requestRefresh();
+    return;
+  }
+  if (refreshing.value) return;
+  const token = ++refreshToken;
+  refreshing.value = true;
+  refreshProgress.value = null;
+  if (!auto) refreshNote.value = '';
+  try {
+    const path = `plugin/${props.pluginId}/refresh`;
+    let status = payload<RefreshStatus>(await props.api.post(path, { force }));
+    if (status?.started || status?.running) {
+      refreshProgress.value = { done: status.done, total: status.total };
+      for (let i = 0; i < 900 && alive && token === refreshToken; i++) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1000));
+        status = payload<RefreshStatus>(await props.api.get(path));
+        if (!status) break;
+        refreshProgress.value = { done: status.done, total: status.total };
+        if (!status.running) break;
+      }
+      if (!alive || token !== refreshToken) return;
+      if (status?.running) {
+        if (!auto) refreshNote.value = '刷新仍在后台进行，稍后重新打开即可查看结果。';
+        return;
+      }
+      if (!auto) refreshNote.value = status?.message || '刷新完成。';
+      await refresh(!today.value);
+    } else if (!auto && status?.message) {
+      refreshNote.value = status.message;
+    }
+  } catch {
+    if (alive && token === refreshToken && !auto) refreshNote.value = '刷新失败，请稍后重试。';
+  } finally {
+    if (token === refreshToken) {
+      refreshing.value = false;
+      refreshProgress.value = null;
+    }
+  }
+}
+function autoRefresh() {
+  void runRefresh(false, true);
+}
 function top() {
   nextTick(() => {
     root.value?.scrollTo?.(0, 0);
@@ -229,15 +290,32 @@ watch(
   () => props.pluginId,
   () => {
     generation++;
+    refreshToken++;
+    refreshing.value = false;
+    refreshProgress.value = null;
+    refreshNote.value = '';
     loading.value = false;
     data.value = { today: '', sites: [] };
     config.value = settings();
     navigate('总览');
     requestRefresh();
+    autoRefresh();
   },
   { immediate: true },
 );
+onActivated(() => {
+  alive = true;
+  if (firstActivation) {
+    firstActivation = false;
+    return;
+  }
+  autoRefresh();
+});
 onDeactivated(() => {
+  alive = false;
+  refreshToken++;
+  refreshing.value = false;
+  refreshProgress.value = null;
   generation++;
   rankDialog.value = false;
   shareDialog.value = false;
@@ -247,6 +325,8 @@ onDeactivated(() => {
   loading.value = false;
 });
 onBeforeUnmount(() => {
+  alive = false;
+  refreshToken++;
   generation++;
   rankDialog.value = false;
   shareDialog.value = false;
@@ -291,6 +371,7 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
           :site="site"
           :active="active"
           :busy="loading || saving"
+          :refreshing="refreshing"
           :ready="!!today"
           :can-close="canClose"
           :profile="config.privacy || config.hide_username ? null : data.profile"
@@ -298,11 +379,14 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
           @navigate="navigate"
           @open="open"
           @level="openLevel"
-          @refresh="requestRefresh"
+          @refresh="runRefresh(true)"
           @settings="
             editing = true;
             top();
           " />
+        <p v-if="refreshStatusText" role="status" class="si-muted si-refresh-note">
+          {{ refreshStatusText }}
+        </p>
         <div v-if="loading && !today" class="si-card si-empty" role="status">正在读取站点快照…</div>
         <template v-if="today">
           <div v-if="sites.length && (site || active === '总览')" class="si-intro">

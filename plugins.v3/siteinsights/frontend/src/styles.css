@@ -964,3 +964,8 @@
     transition: none !important;
   }
 }
+
+.si-refresh-note {
+  margin: 0 0 8px;
+  font-size: 12px;
+}

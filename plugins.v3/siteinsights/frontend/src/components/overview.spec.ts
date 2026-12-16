@@ -53,7 +53,6 @@ async function render(
           updated: false,
           last_login: '',
           last_at: profileActivity[site_id] ?? '',
-          parked: null,
           checked_at: `${today} 12:00:00`,
           message: '站点个人中心',
         };
@@ -132,7 +131,6 @@ describe('站点总览', () => {
         updated: false,
         last_login: '',
         last_at: `${today} 09:00:00`,
-        parked: null,
         checked_at: `${today} 12:00:00`,
         message: '站点个人中心',
       };
@@ -167,6 +165,65 @@ describe('站点总览', () => {
       app.unmount();
     }
   });
+  it('签到不可用时显示简短原因并在标题给出完整说明', async () => {
+    const rows = [
+      { ...sites[0], id: '1', signed_today: null, icon: '', joined: '', updated: '', history: [] },
+      { ...sites[0], id: '2', signed_today: null, icon: '', joined: '', updated: '', history: [] },
+      { ...sites[0], id: '3', signed_today: null, icon: '', joined: '', updated: '', history: [] },
+    ];
+    const get = vi.fn(async (path: string) => {
+      const site_id = new URLSearchParams(path.split('?')[1]).get('site_id') ?? '';
+      if (path.includes('/attendance?')) {
+        if (site_id === '1')
+          return {
+            site_id,
+            today,
+            signed_today: null,
+            state: 'logged_out',
+            message: '站点登录状态已失效，请更新 Cookie',
+          };
+        if (site_id === '2')
+          return {
+            site_id,
+            today,
+            signed_today: null,
+            state: 'unsupported',
+            message: '站点首页未发现签到入口或明确签到状态',
+          };
+        return {
+          site_id,
+          today,
+          signed_today: false,
+          state: 'unsigned',
+          message: '站点首页显示今日未签到',
+        };
+      }
+      return {
+        site_id,
+        today,
+        ok: false,
+        updated: false,
+        last_login: '',
+        last_at: '',
+        checked_at: '',
+        message: '未读取',
+      };
+    });
+    const w = mount(SiteStatus, {
+      props: { sites: rows, today, api: { get, put: vi.fn() }, pluginId: 'Demo' },
+    });
+    try {
+      await flushPromises();
+      const signs = w.findAll('.status-sign');
+      expect(signs.map((el) => el.text())).toEqual(['登录失效', '不支持', '未签到']);
+      expect(signs[0].attributes('title')).toContain('登录状态已失效');
+      expect(signs[1].attributes('title')).toContain('未发现签到入口');
+      expect(signs[0].classes()).toContain('si-warn');
+      expect(signs[1].classes()).toContain('si-muted');
+    } finally {
+      w.unmount();
+    }
+  });
   it('个人中心读取失败时显示原因，并保留站点最近动向兜底', async () => {
     const rows = Array.from({ length: 2 }, (_, i) => ({
       ...sites[0],
@@ -187,7 +244,6 @@ describe('站点总览', () => {
         updated: false,
         last_login: '',
         last_at: '',
-        parked: null,
         checked_at: `${today} 12:00:00`,
         message: site_id === '1' ? '站点登录状态已失效，请更新站点 Cookie 或手动补录。' : '',
       };
@@ -216,15 +272,14 @@ describe('站点总览', () => {
         history: [],
         retention: {
           state: 'ok' as const,
-          days: 30,
-          remaining: 30,
+          elapsed: 0,
+          threshold: 20,
           last: '2026-12-14',
           last_at: '2026-12-14 09:00:00',
-          due: '2027-01-13',
           source: '站点个人中心',
           reason: '',
           revision: 'r1',
-          label: '剩余 30 天',
+          label: '未保号 · 距上次动向已过 0 天',
         },
       },
     ];
@@ -238,7 +293,6 @@ describe('站点总览', () => {
         updated: false,
         last_login: '',
         last_at: '',
-        parked: null,
         checked_at: `${today} 12:00:00`,
         message: '暂时无法读取站点个人中心，请稍后重试或手动补录。',
       };
@@ -274,7 +328,6 @@ describe('站点总览', () => {
           updated: false,
           last_login: '',
           last_at: `${today} 09:00:00`,
-          parked: null,
           checked_at: `${today} 12:00:00`,
           message: '站点个人中心',
         };
@@ -518,8 +571,8 @@ describe('站点总览', () => {
         '分组：备用',
         '需关注',
         '正常',
-        '保号需关注',
-        '保号待确认',
+        '未保号',
+        '待确认',
         '数据过期',
         '低分享率',
         '未读',
@@ -648,6 +701,97 @@ describe('站点总览', () => {
       await w.get('.si-back').trigger('click');
       expect(w.find('[aria-label="上传日历站点"]').exists()).toBe(true);
       expect(w.findAll('.si-cell')).toHaveLength(365);
+    } finally {
+      w.unmount();
+    }
+  });
+  it('打开插件时自动刷新全部站点，手动刷新显示进度并在完成后重载快照', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      let status = { started: false, running: false, total: 0, done: 0, failed: 0, message: '' };
+      const post = vi.fn(async (path: string, body: { force?: boolean }) => {
+        if (path.endsWith('/refresh')) {
+          if (!body.force && post.mock.calls.length > 1)
+            return { started: false, running: false, message: '数据刚刚已刷新。' };
+          status = {
+            started: true,
+            running: true,
+            total: 2,
+            done: 0,
+            failed: 0,
+            message: '正在刷新站点数据…',
+          };
+          return status;
+        }
+        return {};
+      });
+      const get = vi.fn(async (path: string) => {
+        if (path.endsWith('/preferences')) return settings();
+        if (path.endsWith('/refresh')) {
+          status = {
+            ...status,
+            running: false,
+            done: status.total,
+            message: `刷新完成：${status.total} 站`,
+          };
+          return status;
+        }
+        return { today, sites, profile: null };
+      });
+      const w = mount(AppPage, {
+        props: { pluginId: 'Demo', api: { get, post, put: vi.fn() } },
+        global: { stubs: { teleport: true } },
+      });
+      try {
+        await flushPromises();
+        expect(post).toHaveBeenCalledWith('plugin/Demo/refresh', { force: false });
+        expect(w.get('[role="status"]').text()).toBe('正在刷新站点数据… 0/2');
+        await vi.advanceTimersByTimeAsync(1000);
+        await flushPromises();
+        expect(w.find('.si-refresh-note').exists()).toBe(false);
+        expect(get.mock.calls.filter(([path]) => String(path).includes('/snapshot?'))).toHaveLength(
+          2,
+        );
+        await w.get('[aria-label="刷新全部站点数据"]').trigger('click');
+        expect(post).toHaveBeenLastCalledWith('plugin/Demo/refresh', { force: true });
+        expect(w.get('.si-refresh-note').text()).toBe('正在刷新站点数据… 0/2');
+        await vi.advanceTimersByTimeAsync(1000);
+        await flushPromises();
+        expect(w.get('.si-refresh-note').text()).toBe('刷新完成：2 站');
+        expect(get.mock.calls.filter(([path]) => String(path).includes('/snapshot?'))).toHaveLength(
+          3,
+        );
+        await w.get('[aria-label="刷新全部站点数据"]').trigger('click');
+        await vi.advanceTimersByTimeAsync(1000);
+        await flushPromises();
+        expect(w.get('.si-refresh-note').text()).toBe('刷新完成：2 站');
+      } finally {
+        w.unmount();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it('打开插件时若刚刚已刷新则静默跳过，不重复读取快照', async () => {
+    const post = vi.fn(async () => ({
+      started: false,
+      running: false,
+      message: '数据刚刚已刷新。',
+    }));
+    const get = vi.fn(async (path: string) =>
+      path.endsWith('/preferences') ? settings() : { today, sites, profile: null },
+    );
+    const w = mount(AppPage, {
+      props: { pluginId: 'Demo', api: { get, post, put: vi.fn() } },
+      global: { stubs: { teleport: true } },
+    });
+    try {
+      await flushPromises();
+      expect(post).toHaveBeenCalledWith('plugin/Demo/refresh', { force: false });
+      expect(w.find('.si-refresh-note').exists()).toBe(false);
+      expect(get.mock.calls.filter(([path]) => String(path).includes('/snapshot?'))).toHaveLength(
+        1,
+      );
     } finally {
       w.unmount();
     }

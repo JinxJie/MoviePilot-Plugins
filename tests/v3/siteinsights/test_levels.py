@@ -204,16 +204,24 @@ def _level_info(instance, monkeypatch, storage, *, levels_result, seed_result):
     )
     calls = {"rules": 0, "seed": 0}
 
-    def rules(_host):
+    def rules(_host, levels_url="", userid="", username=""):
         calls["rules"] += 1
         return levels_result
 
-    def seed(_host, userid, username, today):
+    def seed(_host, adapter=None, userid="", username="", today=None, need_bonus=False):
         calls["seed"] += 1
-        return seed_result
+        return {
+            "seed_points": seed_result[0],
+            "seed_points_at": seed_result[1],
+            "level_name": "",
+            "join_time": "",
+            "bonus_per_hour": None,
+            "seeding_bonus_per_hour": None,
+            "message": seed_result[2],
+        }
 
     monkeypatch.setattr(plugin, "read_level_rules", rules)
-    monkeypatch.setattr(plugin, "read_seed_points", seed)
+    monkeypatch.setattr(plugin, "read_level_profile", seed)
     monkeypatch.setattr(
         instance, "get_data", lambda key, plugin_id=None: storage.get(key)
     )
@@ -299,3 +307,348 @@ def test_level_endpoint_privacy_and_excluded(monkeypatch):
     instance.init_plugin({"excluded": ["1"]})
     result = instance.level(None, 1)
     assert not result.parsed and "统计范围" in result.message
+
+
+def test_header_aware_table_and_heading_block():
+    from app.plugins.siteinsights.levels import (
+        _parse_page,
+        classify_group,
+    )
+
+    html = """
+    <table>
+      <tr><th>等级</th><th>权限</th><th>升级条件</th><th>降级</th></tr>
+      <tr><td>Power User</td><td>得到一个邀请名额；可以查看NFO文档</td><td>注册满4周，上传至少250GB，分享率大于2.0，做种积分达到33600</td><td>分享率低于1.9降级</td></tr>
+    </table>
+    <div><p>Veteran User</p><p>必须注册至少60周，下载至少2TB，分享率大于4，做种积分达到504000</p></div>
+    """
+    parsed = _parse_page(LH.fromstring(html))
+    names = [level.name for level in parsed]
+    assert "Power User" in names and "Veteran User" in names
+    power = next(level for level in parsed if level.name == "Power User")
+    assert power.weeks == 4 and power.upload == 250 * 1024**3
+    assert power.ratio == 2.0 and power.seed_points == 33600
+    assert power.downgrade_ratio == 1.9
+    assert power.privileges == ["得到一个邀请名额", "可以查看NFO文档"]
+    assert classify_group("贵宾(VIP)") == "vip"
+    assert classify_group("Moderator") == "manager"
+    assert classify_group("Power User") == "user"
+
+
+def test_decorated_level_names_parse_and_match():
+    from app.plugins.siteinsights.levels import _aliases, _level_name, match_current
+
+    html = """
+    <table>
+      <tr><td>(冰人)Peasant</td><td>被降级的用户，他们有7天时间来提升分享率。</td></tr>
+      <tr><td>(未烧)User</td><td>新用户的默认级别。</td></tr>
+      <tr><td>(感冒)Power User</td><td>得到一个邀请名额；可以查看NFO文档。</td></tr>
+      <tr><td>(发热)Elite User</td><td>权限同Power User。</td></tr>
+      <tr><td>(高烧)Veteran User</td><td>可以查看其它用户的评论、帖子历史。</td></tr>
+      <tr><td>(烧糊涂)Extreme User</td><td>可以更新过期的外部信息。</td></tr>
+    </table>
+    <table>
+      <tr><td>(冰人)Peasant</td><td>当分享率低于0.4时将被自动降至本级。</td></tr>
+      <tr><td>(感冒)Power User</td><td>必须注册至少4周，下载至少250G，分享率大于2.0，做种积分达到33,600。分享率低于1.9自动降级。</td></tr>
+      <tr><td>(发热)Elite User</td><td>必须注册至少8周，下载至少500G，分享率大于2.5，做种积分达到67,200。分享率低于2.4自动降级。</td></tr>
+      <tr><td>(高烧)Veteran User</td><td>必须注册至少60周，下载至少2TB，分享率大于4，做种积分达到504,000。分享率低于3.9自动降级。</td></tr>
+    </table>
+    """
+    parsed = _parse_page(LH.fromstring(html))
+    names = [level.name for level in parsed]
+    assert "(冰人)Peasant" in names and "(未烧)User" in names
+    assert "(感冒)Power User" in names and "(高烧)Veteran User" in names
+    power = next(level for level in parsed if level.name == "(感冒)Power User")
+    assert power.weeks == 4 and power.download == 250 * 1024**3
+    assert power.ratio == 2.0 and power.seed_points == 33600
+    assert power.privileges == ["得到一个邀请名额", "可以查看NFO文档"]
+    assert match_current(parsed, "Power User") == names.index("(感冒)Power User")
+    assert match_current(parsed, "感冒") == names.index("(感冒)Power User")
+    assert match_current(parsed, "User") == names.index("(未烧)User")
+
+    suffix_html = """
+    <table>
+      <tr><td>Power User</td><td>得到一个邀请名额；可以查看NFO文档。</td></tr>
+      <tr><td>Veteran User</td><td>得到三个邀请名额。</td></tr>
+    </table>
+    <table>
+      <tr><td>Power User(甲龙)</td><td>必须注册至少4周，下载至少200G，分享率大于1.5，做种积分达到40,000。</td></tr>
+      <tr><td>Veteran User(棘龙)</td><td>必须注册至少50周，下载至少2TB，分享率大于6，做种积分达到400,000。</td></tr>
+    </table>
+    """
+    suffix_levels = _parse_page(LH.fromstring(suffix_html))
+    suffix_names = [level.name for level in suffix_levels]
+    assert suffix_names == ["Power User(甲龙)", "Veteran User(棘龙)"]
+    assert "可以查看NFO文档" in suffix_levels[0].privileges
+    assert match_current(suffix_levels, "Power User") == 0
+    assert match_current(suffix_levels, "甲龙") == 0
+    assert match_current(suffix_levels, "Veteran User") == 1
+    assert match_current(suffix_levels, "棘龙") == 1
+    assert _level_name("(感冒)Power User") == "(感冒)Power User"
+    assert _level_name("Power User(甲龙)") == "Power User(甲龙)"
+    assert _level_name("感冒(Power User)") == "感冒(Power User)"
+    assert _level_name("权限同Power User") == ""
+    assert "感冒" in _aliases("感冒(Power User)") and "甲龙" in _aliases(
+        "Power User(甲龙)"
+    )
+
+
+def test_english_requirements_and_downgrade():
+    entry = _parse_requirement(
+        "registered for at least 4 weeks, uploaded at least 250 GB, "
+        "ratio above 2.0, seed points at least 33,600, ratio below 1.9 demoted"
+    )
+    assert entry is not None
+    assert entry.weeks == 4
+    assert entry.upload == 250 * 1024**3
+    assert entry.ratio == 2.0 and entry.seed_points == 33600
+    assert entry.downgrade_ratio == 1.9
+
+
+def test_level_models_defaults_aliases_and_progress():
+    from app.plugins.siteinsights.levels import (
+        LevelEntry,
+        LevelProgress,
+        classify_group,
+        level_progress,
+        match_current,
+    )
+
+    old = LevelEntry.model_validate({"name": "Power User", "weeks": 4})
+    assert old.privileges == [] and old.alternatives == []
+    assert old.group_type == "user" and old.is_kept is None
+    aliased = LevelEntry(name="(小学)Power User", name_aka=["小学", "PowerUser"])
+    assert match_current([aliased], "PowerUser") == 0
+    assert match_current([aliased], "Power User") == 0
+    assert classify_group("养老族(Retiree)") == "vip"
+    today = date(2026, 12, 16)
+    levels = [
+        LevelEntry(name="User"),
+        LevelEntry(name="Power User", weeks=4, download=100, ratio=2, seed_points=500),
+    ]
+    values = {
+        "join_at": date(2026, 11, 1),
+        "download": 100,
+        "ratio": 2.0,
+        "seed_points": 100,
+        "bonus_per_hour": 48,
+        "seeding_bonus_per_hour": 2,
+    }
+    progress = level_progress(levels, 0, values, today)
+    assert progress is not None and progress.next_level == "Power User"
+    assert progress.unmet["seed_points"] == 400
+    assert progress.estimated_days == round(400 / 2 / 24, 1)
+    values["seeding_bonus_per_hour"] = 10
+    progress = level_progress(levels, 0, values, today)
+    assert progress.estimated_days == round(400 / 10 / 24, 1)
+    missing = level_progress(levels, 0, {**values, "join_at": None}, today)
+    assert missing.unmet["weeks"] == "unknown"
+    assert level_progress(levels, None, values, today).next_level == ""
+    assert isinstance(LevelProgress(), LevelProgress)
+
+
+def test_alternatives_do_not_flatten_requirements():
+    from app.plugins.siteinsights.levels import level_progress
+
+    levels = [
+        LevelEntry(name="User"),
+        LevelEntry(
+            name="Power User",
+            alternatives=[
+                {"seed_points": 100, "ratio": 2},
+                {"download": 1000, "ratio": 2},
+            ],
+        ),
+    ]
+    values = {"seed_points": 100, "ratio": 2.0, "download": 100}
+    progress = level_progress(levels, 0, values, date(2026, 12, 16))
+    assert progress is not None and progress.met and not progress.unmet
+    values["seed_points"] = 10
+    progress = level_progress(levels, 0, values, date(2026, 12, 16))
+    assert progress is not None and not progress.met
+    assert len(progress.alternative_unmet) == 2
+
+
+def test_class_name_aliases_match_custom_level_names():
+    from app.plugins.siteinsights.levels import match_current
+
+    html = """
+    <table>
+      <tr><td><b class="Peasant_Name">新手训练家(Peasant)</b></td><td></td><td>被降级的用户。</td></tr>
+      <tr><td><b class="PowerUser_Name">中级训练家(PU)</b></td><td></td><td>必须注册至少4周，下载至少50GB，分享率大于1.05。</td></tr>
+      <tr><td><b class="ExtremeUser_Name">冠军训练家(EU)</b></td><td></td><td>必须注册至少60周，下载至少1TB，分享率大于3.55。</td></tr>
+    </table>
+    """
+    parsed = _parse_page(LH.fromstring(html))
+    names = [level.name for level in parsed]
+    extreme = next(level for level in parsed if level.name == "冠军训练家(EU)")
+    assert "Extreme User" in extreme.name_aka
+    assert "EU" in extreme.name_aka
+    assert match_current(parsed, "Extreme User") == names.index("冠军训练家(EU)")
+
+    fragment = """
+    <table>
+      <tr><td><b class='Peasant_Name'>异教徒</b></td><td></td><td>当分享率低于0.4时将被自动降至本级。</td></tr>
+      <tr><td><b class='PowerUser_Name'>御宅族</b></td><td></td><td>必须注册至少4周，并且下载至少50GB，分享率大于1.05。</td></tr>
+      <tr><td><b class='ExtremeUser_Name'>宅贤者</b></td><td></td><td>必须注册至少60周，并且下载至少1TB，分享率大于3.55。</td></tr>
+    </table>
+    """
+    levels = _parse_page(LH.fromstring(fragment))
+    names = [level.name for level in levels]
+    assert match_current(levels, "宅贤者") == names.index("宅贤者")
+    assert match_current(levels, "Extreme User") == names.index("宅贤者")
+
+
+def _fake_http(monkeypatch, responses):
+    http = Mock()
+    monkeypatch.setattr(levels, "RequestUtils", http)
+    http.get_decoded_html_content.side_effect = lambda response: response.text
+    requested = []
+
+    def get_res(url, allow_redirects):
+        requested.append(url)
+        if url not in responses:
+            return SimpleNamespace(
+                url=url,
+                status_code=404,
+                headers={"Content-Type": "text/html"},
+                text="not found",
+            )
+        return SimpleNamespace(
+            url=url,
+            status_code=200,
+            headers={"Content-Type": "text/html"},
+            text=responses[url],
+        )
+
+    http.return_value.get_res.side_effect = get_res
+    return requested
+
+
+def test_rules_fallback_probes_faq_and_upgrades_http(monkeypatch):
+    faq = """
+    <table>
+      <tr><td>Peasant</td><td></td><td>被降级的用户。</td></tr>
+      <tr><td>Power User</td><td></td><td>必须注册至少4周，并且下载至少50GB，分享率大于1.05。</td></tr>
+      <tr><td>Elite User</td><td></td><td>必须注册至少8周，并且下载至少120GB，分享率大于1.55。</td></tr>
+    </table>
+    """
+    responses = {
+        "https://one.invalid/": (
+            "<html><body><h1>首页</h1>"
+            '<a href="https://wiki.one.invalid/zh/FAQ">FAQ</a></body></html>'
+        ),
+        "https://one.invalid/faq.php": faq,
+    }
+    requested = _fake_http(monkeypatch, responses)
+    host = SimpleNamespace(
+        url="http://one.invalid/", cookie="test=fake", ua="", proxy=False
+    )
+    entries, title, source, error = levels._read_rules(host)
+    assert not error and len(entries) >= 2 and title == "FAQ"
+    assert source == "https://one.invalid/faq.php"
+    assert requested[0].startswith("https://one.invalid/")
+    assert requested[1] == "https://one.invalid/faq.php"
+    assert len(requested) <= levels._MAX_DOC_REQUESTS
+
+
+def test_rules_fallback_fetches_faqauto_criteria(monkeypatch):
+    privileges = """
+    <table>
+      <tr><td>Peasant</td><td></td><td>不能发表趣味盒内容；不能申请友情链接。</td></tr>
+      <tr><td>Power User</td><td></td><td>可以得到邀请名额；可以直接发布种子。</td></tr>
+    </table>
+    """
+    criteria = """
+    <table>
+      <tr><td><b class='PowerUser_Name'>御宅族</b></td><td></td><td>必须注册至少4周，并且下载至少50GB，分享率大于1.05。</td></tr>
+      <tr><td><b class='EliteUser_Name'>宅修士</b></td><td></td><td>必须注册至少8周，并且下载至少120GB，分享率大于1.55。</td></tr>
+    </table>
+    """
+    home = """
+    <html><body>
+      <a href="faq.php">FAQ</a>
+      <a href="rules.php">规则</a>
+    </body></html>
+    """
+    responses = {
+        "https://one.invalid/": home,
+        "https://one.invalid/faq.php": privileges,
+        "https://one.invalid/rules.php": "<html><body><p>规则说明</p></body></html>",
+        "https://one.invalid/faqauto.php?content=user_crit": criteria,
+    }
+    requested = _fake_http(monkeypatch, responses)
+    host = SimpleNamespace(
+        url="https://one.invalid/", cookie="test=fake", ua="", proxy=False
+    )
+    entries, _title, source, error = levels._read_rules(host)
+    names = [entry.name for entry in entries]
+    assert not error and "御宅族" in names and "宅修士" in names
+    assert next(entry for entry in entries if entry.name == "宅修士").weeks == 8
+    assert source == "https://one.invalid/faqauto.php?content=user_crit"
+    assert "https://one.invalid/faqauto.php?content=user_crit" in requested
+    assert len(requested) <= levels._MAX_DOC_REQUESTS
+
+
+def test_cache_fresh_tiers_failure_partial_and_full():
+    from datetime import datetime, timedelta, timezone
+
+    from app.plugins.siteinsights.levels import cache_fresh
+
+    now = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
+    stamp = now.isoformat()
+    full = [{"name": "Power User", "weeks": 4}]
+    partial = [{"name": "Peasant"}]
+    assert cache_fresh(stamp, full, now + timedelta(days=6))
+    assert not cache_fresh(stamp, full, now + timedelta(days=8))
+    assert cache_fresh(stamp, partial, now + timedelta(hours=1))
+    assert not cache_fresh(stamp, partial, now + timedelta(hours=7))
+    assert cache_fresh(stamp, [], now + timedelta(minutes=10))
+    assert not cache_fresh(stamp, [], now + timedelta(minutes=31))
+
+
+def test_partial_refresh_keeps_previous_complete_cache(monkeypatch):
+    instance = plugin.SiteInsights()
+    instance.init_plugin({})
+    storage = {}
+    entries = [
+        LevelEntry(
+            name="Power User",
+            weeks=4,
+            download=250 * 1024**3,
+            ratio=2.0,
+            seed_points=33600,
+        ),
+        LevelEntry(
+            name="Veteran User",
+            weeks=60,
+            download=2 * 1024**4,
+            ratio=4.0,
+            seed_points=504000,
+        ),
+    ]
+    _level_info(
+        instance,
+        monkeypatch,
+        storage,
+        levels_result=(entries, "FAQ", "https://one.invalid/faq.php", ""),
+        seed_result=(None, "", ""),
+    )
+    first = instance.level(None, 1)
+    assert first.parsed and len(first.levels) == 2
+    partial = [LevelEntry(name="Peasant", privileges=["被降级的用户。"])]
+    monkeypatch.setattr(
+        plugin,
+        "read_level_rules",
+        lambda *args, **kwargs: (
+            partial,
+            "FAQ",
+            "https://one.invalid/faq.php",
+            "",
+        ),
+    )
+    refreshed = instance.level(None, 1, refresh=True)
+    assert refreshed.parsed
+    assert [level.name for level in refreshed.levels] == ["Power User", "Veteran User"]
+    assert "不完整" in refreshed.message
+    assert len(storage["levels-rules"]["1"]["levels"]) == 2

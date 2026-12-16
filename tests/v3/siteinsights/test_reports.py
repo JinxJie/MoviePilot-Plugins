@@ -305,26 +305,45 @@ def test_notice_icons_titles_and_zero_notice():
         == "📊 站点周报 12-08~12-14"
     )
     overdue = Status(
-        state="overdue", label="已超期 2 天", due="2026-12-13", remaining=-2
+        state="overdue",
+        label="未保号 · 距上次动向已过 25 天",
+        elapsed=25,
+        threshold=20,
     )
-    assert retention_notice("猫站", overdue) == ["🔴 猫站 已超期 2 天（12-13）"]
-    today_status = Status(
-        state="today", label="今日到期", due="2026-12-15", remaining=0
+    assert retention_notice("猫站", overdue) == [
+        "🔴 猫站 未保号",
+        "   距上次动向已过 25 天",
+    ]
+    ok = Status(
+        state="ok",
+        label="未保号 · 距上次动向已过 3 天",
+        elapsed=3,
+        threshold=20,
     )
-    assert retention_notice("家园", today_status) == ["🟠 家园 今日到期（12-15）"]
-    soon = Status(state="soon", label="剩余 3 天", due="2026-12-18", remaining=3)
-    assert retention_notice("学校", soon) == ["🟡 学校 剩余 3 天（12-18）"]
+    assert retention_notice("学校", ok) == [
+        "🟡 学校 未保号",
+        "   距上次动向已过 3 天",
+    ]
     pending = Status(
-        state="pending", label="待确认", reason="请确认最近一次有效登录日期。"
+        state="pending", label="待确认", reason="请在设置中填写该站保留账号等级。"
     )
     assert retention_notice("观众", pending) == [
         "❓ 观众 待确认",
-        "   请确认最近登录日期",
+        "   请核对站点保留等级",
+    ]
+    refreshing = Status(
+        state="pending",
+        label="待确认",
+        reason="尚未读取到站点最近动向时间，请刷新站点数据。",
+    )
+    assert retention_notice("观众", refreshing) == [
+        "❓ 观众 待确认",
+        "   请刷新站点数据",
     ]
     long_name = "很长的站点名称很长"
-    assert retention_notice(long_name, today_status) == [
-        f"🟠 {long_name}",
-        "   今日到期（12-15）",
+    assert retention_notice(long_name, overdue) == [
+        "🔴 很长的站点名称很长 未保号",
+        "   距上次动向已过 25 天",
     ]
     assert zero_notice("包子", "2026-12-20") == [
         "🌱 包子 新户流量 0",

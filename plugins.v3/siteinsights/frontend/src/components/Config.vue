@@ -310,4 +310,11 @@ const tab = ref<(typeof tabs)[number]>('外观与显示');
     grid-column: 1/-1;
   }
 }
+@container insights (max-width: 500px) {
+  .si-settings-head .si-segment {
+    flex-wrap: wrap;
+    overflow-x: visible;
+    justify-content: flex-start;
+  }
+}
 </style>

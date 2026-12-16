@@ -235,7 +235,7 @@ def test_api_models_and_admin(monkeypatch):
         "/directory",
         "/attendance",
         "/check-cron",
-        "/confirm-login",
+        "/refresh",
         "/refresh-login",
         "/refresh-rules",
     }
@@ -252,10 +252,11 @@ def test_api_models_and_admin(monkeypatch):
         "/directory",
         "/attendance?site_id=1",
         "/check-cron?cron=invalid",
+        "/refresh",
     ):
         assert client.get(path).status_code == 403
     for path, body in (
-        ("/confirm-login", {"site_id": "1", "day": "2026-12-14", "revision": "x"}),
+        ("/refresh", {"site_id": "1"}),
         ("/refresh-login", {"site_id": "1"}),
         ("/refresh-rules", {"site_id": "1"}),
     ):

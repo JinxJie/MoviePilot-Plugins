@@ -3,17 +3,14 @@ import { computed, onBeforeUnmount, onDeactivated, ref, watch } from 'vue';
 import { useForeground } from '../dayRefresh';
 import type { Config, Host, Site } from '../model';
 import { payload, homepage } from '../model';
-import { retentionLabel, retentionTone, ruleLink } from './retention';
+import RetentionState from './RetentionState.vue';
+import { ruleLink } from './retention';
 
 const props = defineProps<
   Pick<Host, 'api' | 'pluginId'> & { site: Site; config: Config; today: string; busy: boolean }
 >();
 const emit = defineEmits<{ refresh: [] }>();
-const selected = ref(props.today),
-  confirming = ref(false),
-  saving = ref(false),
-  checking = ref<'login' | 'rules' | null>(null),
-  message = ref(''),
+const checking = ref<'login' | 'rules' | null>(null),
   profileMessage = ref(''),
   rulesMessage = ref('');
 const home = computed(() => (props.config.privacy ? undefined : homepage(props.site.url)));
@@ -33,26 +30,15 @@ const monitored = computed(
     rule.value?.enabled !== false &&
     retention.value?.state !== 'disabled',
 );
-const revision = computed(() => retention.value?.revision ?? '');
 const foreground = useForeground();
-const working = computed(() => !!checking.value || saving.value);
+const working = computed(() => !!checking.value);
 defineExpose({ working });
 const locked = computed(() => working.value || props.busy || !foreground.value);
-const allowed = computed(
-  () =>
-    !!revision.value &&
-    !!props.api.post &&
-    !locked.value &&
-    selected.value.length === 10 &&
-    selected.value <= props.today,
-);
 const canReadProfile = computed(
   () =>
     monitored.value &&
-    !!revision.value &&
-    !['exempt', 'unconfigured'].includes(retention.value?.state ?? ''),
+    !['exempt', 'unconfigured', 'disabled'].includes(retention.value?.state ?? ''),
 );
-const identity = computed(() => JSON.stringify([props.pluginId, props.site.id, revision.value]));
 const lastStamp = computed(() => {
   const value = retention.value?.last_at || retention.value?.last || '';
   return value ? value.slice(0, 16).replace('T', ' ') : '—';
@@ -61,28 +47,26 @@ const checkedStamp = computed(() => {
   const value = retention.value?.profile_checked_at || '';
   return value ? value.slice(0, 16).replace('T', ' ') : '';
 });
-const progress = computed(() => {
-  const r = retention.value;
-  if (!r || !r.days || !r.last || !r.due) return null;
-  const start = Date.parse(r.last),
-    end = Date.parse(r.due),
-    today = Date.parse(props.today);
-  if (![start, end, today].every(Number.isFinite) || end <= start) return null;
-  return Math.max(0, Math.min(100, Math.round(((today - start) / (end - start)) * 100)));
-});
 const headline = computed(() => {
   const r = retention.value;
   if (!r) return '';
-  if (r.state === 'pending') return '尚未读取到最近登录或最近动向，可重新读取个人中心或手动补录。';
-  if (r.state === 'exempt') return '当前等级符合免登录条件，无需定期登录。';
-  if (r.due) return `最近动向 ${lastStamp.value} · 应在此前登录 ${r.due}`;
-  return '';
+  if (r.state === 'exempt')
+    return r.reason && r.reason.includes('已保号')
+      ? r.reason
+      : '当前等级达到站点保留账号等级，账号已保号。';
+  if (r.state === 'pending') return r.reason || '尚未读取到最近动向时间，请刷新站点数据。';
+  if (r.state === 'overdue')
+    return `距上次动向已过 ${r.elapsed} 天，已达到 ${r.threshold} 天提醒阈值，建议尽快登录站点保持账号活跃。`;
+  if (r.state === 'ok') {
+    const reason = r.reason && r.reason.includes('保留账号等级') ? r.reason : '';
+    return `尚未达到提醒阈值（${r.threshold} 天）。${reason}`;
+  }
+  return r.reason || '';
 });
 let generation = 0;
 function resetReads() {
   generation += 1;
   checking.value = null;
-  saving.value = false;
   profileMessage.value = rulesMessage.value = '';
 }
 async function read(kind: 'login' | 'rules', automatic = false) {
@@ -90,7 +74,7 @@ async function read(kind: 'login' | 'rules', automatic = false) {
   if (locked.value || !props.api.post || !(login ? canReadProfile.value : monitored.value)) return;
   const epoch = ++generation;
   const feedback = login ? profileMessage : rulesMessage;
-  const failure = login ? '未能读取个人中心，请稍后重试或手动补录。' : '未能获取站规，请稍后重试。';
+  const failure = login ? '未能读取个人中心，请稍后重试。' : '未能获取站规，请稍后重试。';
   checking.value = kind;
   feedback.value = '';
   try {
@@ -113,7 +97,7 @@ async function read(kind: 'login' | 'rules', automatic = false) {
     }
   }
 }
-// 日期变化只排队，不重置正在读取或提交的手动操作。先消费再请求，避免回读快照时重入。
+// 日期变化只排队，不重置正在读取的手动操作。先消费再请求，避免回读快照时重入。
 let checkedDay = '';
 watch([() => props.pluginId, () => props.site.id], () => {
   resetReads();
@@ -134,82 +118,22 @@ onDeactivated(resetReads);
 watch(
   () => props.config.privacy,
   () => {
-    message.value = profileMessage.value = rulesMessage.value = '';
-    confirming.value = false;
+    profileMessage.value = rulesMessage.value = '';
   },
 );
-watch([identity, selected], () => {
-  confirming.value = false;
-  message.value = '';
-});
-watch([() => props.site.id, () => props.pluginId, () => props.today], () => {
-  if (!saving.value) selected.value = props.today;
-});
-async function confirmLogin() {
-  if (!confirming.value || !allowed.value || !props.api.post) return;
-  const epoch = ++generation;
-  const submitted = identity.value;
-  saving.value = true;
-  message.value = '';
-  try {
-    const raw = await props.api.post(`plugin/${props.pluginId}/confirm-login`, {
-      site_id: props.site.id,
-      day: selected.value,
-      revision: revision.value,
-    });
-    if (epoch !== generation || submitted !== identity.value) return;
-    const result = payload<{ saved: boolean; message: string }>(raw);
-    if (result?.saved !== true) {
-      message.value = props.config.privacy
-        ? '请刷新后重试'
-        : result?.message || '提交未成功，请刷新后重试。';
-      return;
-    }
-    message.value = props.config.privacy
-      ? '已记录登录日期。'
-      : result.message || '已记录登录日期，正在刷新。';
-    confirming.value = false;
-    profileMessage.value = '';
-    emit('refresh');
-  } catch {
-    if (epoch === generation && submitted === identity.value)
-      message.value = '提交未成功，请刷新后重试。';
-  } finally {
-    if (epoch === generation) saving.value = false;
-  }
-}
 </script>
 <template>
   <section class="si-card si-retention-detail">
     <header class="ret-head">
       <div class="ret-head-main">
         <span class="ret-eyebrow">保号状态</span>
-        <h2 class="ret-state" :class="retention ? retentionTone(retention.state) : ''">
-          {{ retention ? retentionLabel(retention, config.privacy) : '—' }}
+        <h2 class="ret-state">
+          <RetentionState v-if="retention" :retention="retention" :privacy="config.privacy" />
+          <template v-else>—</template>
         </h2>
         <p v-if="headline && !config.privacy" class="si-muted ret-headline">{{ headline }}</p>
       </div>
-      <div v-if="progress != null && !config.privacy" class="ret-meter">
-        <span class="ret-meter-value">{{ progress }}%</span>
-        <div
-          class="ret-meter-bar"
-          role="progressbar"
-          :aria-valuenow="progress"
-          aria-valuemin="0"
-          aria-valuemax="100"
-          aria-label="保号周期进度"
-        >
-          <i
-            :class="retention ? retentionTone(retention.state) : ''"
-            :style="{ width: progress + '%' }"
-          />
-        </div>
-        <span class="si-muted">周期进度</span>
-      </div>
     </header>
-    <p v-if="retention?.reason && !config.privacy" class="si-muted ret-reason">
-      {{ retention.reason }}
-    </p>
     <p v-if="retention?.zero_warning && !config.privacy" class="si-warn ret-zero">
       新户提醒 · {{ retention.zero_warning }}
     </p>
@@ -217,44 +141,37 @@ async function confirmLogin() {
       <span
         >最近动向<b>{{ lastStamp }}</b></span
       >
-      <span
-        >应在此前登录<b>{{ retention?.due || '—' }}</b></span
+      <span v-if="retention?.elapsed != null"
+        >已过天数<b :class="retention?.state === 'overdue' ? 'si-neg' : ''"
+          >{{ retention.elapsed }} 天</b
+        ></span
       >
-      <span v-if="retention?.remaining != null"
-        >剩余天数<b :class="retention ? retentionTone(retention.state) : ''">{{
-          retention.remaining
-        }}</b></span
+      <span v-if="retention?.threshold != null"
+        >提醒阈值<b>{{ retention.threshold }} 天</b></span
       >
       <span v-if="retention?.source"
         >登录记录来源<b>{{ retention.source }}</b></span
       >
-      <span v-if="retention?.days != null"
-        >实际周期<b>{{ retention.days }} 天</b></span
-      >
       <span v-if="retention?.policy_source"
         >规则依据<b>{{ retention.policy_source }}</b></span
       >
-      <span v-if="monitored"
-        >封存状态<b>{{
-          retention?.parked == null ? '未知' : retention.parked ? '已封存' : '未封存'
-        }}</b></span
-      >
       <span v-if="rule?.exempt.length"
-        >免登录等级<b>{{ rule.exempt.join('、') }}</b></span
+        >保留等级<b>{{ rule.exempt.join('、') }}</b></span
       >
     </div>
     <div v-if="rule && !config.privacy" class="retention-rule">
       <b>单站设置</b>
       <span>{{ rule.enabled ? '已启用' : '未启用' }}</span>
-      <span v-if="rule.days != null">本站周期 {{ rule.days }} 天</span>
-      <span v-else>未指定本站周期</span>
-      <span v-if="rule.exempt.length">已配置豁免等级</span>
+      <span v-if="rule.exempt.length">保留等级 {{ rule.exempt.join('、') }}</span>
+      <span v-else>未指定保留等级，按站规判定</span>
     </div>
     <div v-if="api.post && canReadProfile" class="retention-profile">
       <div class="ret-section-head">
         <div>
           <h3>站点个人中心</h3>
-          <p class="si-muted">读取个人中心的「最近动向/最近登录」与封存状态，只读访问。</p>
+          <p class="si-muted">
+            只读读取个人中心的「最近动向/最近登录」，不会执行签到或修改账号状态。
+          </p>
         </div>
         <button type="button" :disabled="locked" @click="read('login')">
           {{ checking === 'login' ? '正在读取个人中心…' : '重新读取个人中心' }}
@@ -290,16 +207,11 @@ async function confirmLogin() {
                 official.normal_days == null ? '未明确' : `${official.normal_days} 天`
               }}</b></span
             >
-            <span
-              >封存周期<b>{{
-                official.parked_days == null ? '未明确' : `${official.parked_days} 天`
-              }}</b></span
-            >
             <span v-if="official.exempt_min_level"
-              >普通免登录门槛<b>{{ official.exempt_min_level }}</b></span
+              >保留账号等级门槛<b>{{ official.exempt_min_level }}</b></span
             >
-            <span v-if="official.parked_exempt_min_level"
-              >封存免登录门槛<b>{{ official.parked_exempt_min_level }}</b></span
+            <span v-if="official.levels.length"
+              >等级顺序<b>{{ official.levels.join('、') }}</b></span
             >
             <span v-if="official.zero_days != null"
               >新户期限<b>{{ official.zero_days }} 天</b></span
@@ -326,35 +238,12 @@ async function confirmLogin() {
       </template>
       <p v-if="rulesMessage" role="status" class="si-muted ret-feedback">{{ rulesMessage }}</p>
     </section>
-    <details v-if="retention?.revision" class="retention-confirm ret-manual">
-      <summary>手动补录登录日期</summary>
-      <p class="si-muted">
-        个人中心无法读取时，可手动确认实际登录日期。签到成功、打开站点链接均不会重置周期。
-      </p>
-      <label class="si-line"
-        >登录日期<input v-model="selected" type="date" :max="today" :disabled="locked"
-      /></label>
-      <p v-if="selected > today" class="si-neg" role="alert">登录日期不能晚于今天。</p>
-      <template v-if="confirming">
-        <p>确认已在 {{ selected }} 登录该站？</p>
-        <div class="si-row">
-          <button type="button" :disabled="!allowed" @click="confirmLogin">
-            {{ saving ? '提交中…' : '确认并刷新' }}
-          </button>
-          <button type="button" :disabled="saving" @click="confirming = false">取消</button>
-        </div>
-      </template>
-      <button v-else type="button" :disabled="!allowed" @click="confirming = true">
-        确认这一天已登录
-      </button>
-    </details>
-    <p v-if="message" role="status" class="si-muted">{{ message }}</p>
     <div class="ret-foot">
       <a v-if="home" class="retention-home" :href="home" target="_blank" rel="noopener noreferrer"
         >前往站点 ↗</a
       >
-      <p v-if="retention?.state === 'pending' && !retention.revision" class="si-muted">
-        当前快照无法提交手动确认，请等待下一次数据刷新。
+      <p v-if="retention?.state === 'pending'" class="si-muted">
+        刷新站点数据后会重新读取最近动向。
       </p>
     </div>
   </section>
@@ -382,43 +271,19 @@ async function confirmLogin() {
   color: var(--muted);
 }
 .ret-state {
-  margin: 2px 0 0;
-  font-size: 26px;
-  line-height: 1.2;
-  font-weight: 750;
+  margin: 4px 0 0;
+  font-size: 24px;
+  line-height: 1.35;
+  font-weight: 400;
+  letter-spacing: -0.01em;
 }
 .ret-headline {
-  margin: 6px 0 0;
+  margin: 8px 0 0;
+  line-height: 1.6;
 }
-.ret-meter {
-  display: grid;
-  gap: 4px;
-  justify-items: end;
-  min-width: 140px;
-  font-size: 12px;
-}
-.ret-meter-value {
-  font-size: 18px;
-  font-weight: 700;
-  line-height: 1;
-}
-.ret-meter-bar {
-  width: 140px;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--track);
-  overflow: hidden;
-}
-.ret-meter-bar i {
-  display: block;
-  height: 100%;
-  border-radius: inherit;
-  background: currentColor;
-  transition: width 0.25s;
-}
-.ret-reason,
 .ret-zero {
-  margin: 0;
+  margin: 4px 0 0;
+  line-height: 1.6;
 }
 .retention-facts {
   display: grid;
@@ -432,14 +297,16 @@ async function confirmLogin() {
   border-radius: 13px;
   background: var(--track);
   font-size: 12px;
+  line-height: 1.45;
   color: var(--muted);
 }
 .retention-facts b {
   display: block;
-  margin-top: 2px;
+  margin-top: 3px;
   color: var(--text);
-  font-size: 14px;
-  font-weight: 650;
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.4;
   overflow-wrap: anywhere;
 }
 .ret-official-facts {
@@ -516,29 +383,6 @@ async function confirmLogin() {
   padding-inline-start: 10px;
   border-inline-start: 2px solid var(--sep);
   white-space: pre-wrap;
-}
-.ret-manual {
-  padding-top: 12px;
-  border-top: 1px solid var(--sep);
-}
-.ret-manual summary {
-  color: var(--blue);
-  font-weight: 600;
-  min-height: 36px;
-  display: flex;
-  align-items: center;
-}
-.ret-manual p {
-  margin: 6px 0 10px;
-}
-.ret-manual label {
-  margin-bottom: 8px;
-}
-.ret-manual .si-line {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
 }
 .ret-foot {
   display: flex;

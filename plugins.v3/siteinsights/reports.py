@@ -10,7 +10,7 @@ from .statistics import Point, Site, Snapshot
 # 手机通知单行最多 14 个全角字符，约 28 个半角列。
 LINE_WIDTH = 28
 SEVERE_ALERTS = ("分享率", "上传无增长", "下降", "失败", "无有效快照")
-STAGE_ICONS = {"overdue": "🔴", "today": "🟠", "soon": "🟡", "pending": "❓"}
+STAGE_ICONS = {"overdue": "🔴", "pending": "❓"}
 
 
 def cell_width(text: str) -> int:
@@ -118,12 +118,12 @@ def alert_lines(sites: Iterable[Site]) -> list[str]:
 
 
 def _short_reason(reason: str) -> str:
-    if "更新站点数据" in reason:
-        return "请先更新站点数据"
-    if "最近一次有效登录" in reason:
-        return "请确认最近登录日期"
-    if "登录周期" in reason:
-        return "请设置登录周期"
+    if "刷新站点数据" in reason or "更新站点数据" in reason:
+        return "请刷新站点数据"
+    if "最近动向" in reason or "最近一次有效登录" in reason:
+        return "请读取站点最近动向"
+    if "保留账号等级" in reason or "保留等级" in reason:
+        return "请核对站点保留等级"
     return reason
 
 
@@ -136,11 +136,15 @@ def retention_notice(name: str, status: Any) -> list[str]:
         if reason:
             lines.append(f"   {reason}")
         return lines
-    due = f"（{status.due[5:]}）" if status.due else ""
-    line = f"{icon} {name} {status.label}{due}"
+    line = f"{icon} {name} {status.label}"
     if cell_width(line) <= LINE_WIDTH:
         return [line]
-    return [f"{icon} {name}", f"   {status.label}{due}"]
+    head, _, detail = status.label.partition(" · ")
+    if detail:
+        first = f"{icon} {name} {head}"
+        if cell_width(first) <= LINE_WIDTH:
+            return [first, f"   {detail}"]
+    return [f"{icon} {name}", f"   {status.label}"]
 
 
 def zero_notice(name: str, due: str) -> list[str]:

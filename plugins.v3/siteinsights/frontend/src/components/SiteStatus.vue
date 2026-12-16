@@ -1,18 +1,20 @@
 <script setup lang="ts">
 import SiteIcon from './SiteIcon.vue';
 import SiteRow from './SiteRow.vue';
-import { computed, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { useForeground } from '../dayRefresh';
 import {
   type Host,
   type Site,
   type Retention,
   type ProfileInfo,
+  type RefreshStatus,
   activityLabel,
   fmt,
   payload,
 } from '../model';
-import { needsLogin, urgentFirst, stateLabels, retentionLabel, retentionTone } from './retention';
+import RetentionState from './RetentionState.vue';
+import { needsLogin, notExempt, urgentFirst } from './retention';
 const props = withDefaults(
   defineProps<
     Pick<Host, 'api' | 'pluginId'> & {
@@ -29,7 +31,7 @@ const props = withDefaults(
 const emit = defineEmits<{ open: [id: string]; level: [id: string]; more: []; refresh: [] }>();
 const dialog = computed(() => props.mode === 'dialog');
 const query = ref('');
-type Filter = Retention['state'] | 'all' | 'urgent' | 'near';
+type Filter = Retention['state'] | 'all' | 'urgent' | 'not_exempt';
 const filter = ref<Filter>('all');
 function toggleFilter(key: Filter) {
   filter.value = filter.value === key ? 'all' : key;
@@ -44,15 +46,18 @@ const counts = computed(() => {
 function count(state: Retention['state']) {
   return counts.value.get(state) ?? 0;
 }
-const nearCount = computed(() => count('today') + count('soon'));
-const urgentCount = computed(() => nearCount.value + count('overdue'));
+const notExemptCount = computed(() => count('overdue') + count('ok'));
+const urgentCount = computed(() => count('overdue'));
 const summary = [
-  { key: 'near', label: '临期' },
-  { key: 'overdue', label: '超期' },
-  { key: 'pending', label: '待确认' },
-  { key: 'ok', label: '正常' },
-  { key: 'exempt', label: '免登录' },
+  { key: 'not_exempt', label: '未保号', tone: 'si-neg' },
+  { key: 'pending', label: '待确认', tone: 'si-warn' },
+  { key: 'exempt', label: '已保号', tone: 'si-pos' },
+  { key: 'unconfigured', label: '未配置', tone: 'si-muted' },
+  { key: 'disabled', label: '已停用', tone: 'si-muted' },
 ] as const;
+function summaryCount(key: (typeof summary)[number]['key']) {
+  return key === 'not_exempt' ? notExemptCount.value : count(key);
+}
 const filtered = computed(() => {
   let list = props.sites;
   if (dialog.value && query.value) {
@@ -67,8 +72,8 @@ const filtered = computed(() => {
   return list
     .filter((site) => {
       const state = site.retention?.state;
-      if (filter.value === 'near') return state === 'today' || state === 'soon';
       if (filter.value === 'urgent') return needsLogin(site);
+      if (filter.value === 'not_exempt') return notExempt(site);
       return filter.value === 'all' || state === filter.value;
     })
     .sort(urgentFirst);
@@ -89,7 +94,21 @@ function recheckAllSites() {
 }
 const checking = ref(false);
 const direct = ref<Record<string, boolean | null>>({});
-type Attendance = { site_id: string; today: string; signed_today: boolean | null };
+const directMessage = ref<Record<string, string>>({});
+const directState = ref<Record<string, string>>({});
+type Attendance = {
+  site_id: string;
+  today: string;
+  signed_today: boolean | null;
+  state?: string;
+  message?: string;
+};
+const signLabels: Record<string, string> = {
+  logged_out: '登录失效',
+  no_cookie: '未配置',
+  unsupported: '不支持',
+  unreachable: '访问失败',
+};
 watch(counts, (states) => {
   if (!states.size) filter.value = 'all';
 });
@@ -104,6 +123,8 @@ watch(
     let stale = false;
     cleanup(() => (stale = true));
     direct.value = {};
+    directMessage.value = {};
+    directState.value = {};
     checking.value = !!enabled && sites.length > 0;
     if (!checking.value) return;
     const force = serial > 0 && serial !== old?.[4];
@@ -119,13 +140,11 @@ watch(
             attendance.set(site.id, request);
           }
           const result = payload<Attendance>(await request);
-          if (
-            !stale &&
-            result?.site_id === site.id &&
-            result.today === today &&
-            typeof result.signed_today === 'boolean'
-          ) {
-            direct.value[site.id] = result.signed_today;
+          if (!stale && result?.site_id === site.id && result.today === today) {
+            direct.value[site.id] =
+              typeof result.signed_today === 'boolean' ? result.signed_today : null;
+            directMessage.value[site.id] = result.message || '';
+            directState.value[site.id] = result.state || '';
           }
         } catch {
           // 单站不可用时保留当日已确认的本地结果。
@@ -197,9 +216,46 @@ function profileReason(message?: string) {
   if (/cookie/i.test(message)) return '未配置';
   if (/https/i.test(message)) return '需 HTTPS';
   if (/缺少/.test(message)) return '无账号';
+  if (/动态渲染/.test(message)) return '动态页面';
   if (/未显示/.test(message)) return '无日期';
   if (/无法核实/.test(message)) return '账号不符';
   return '读取失败';
+}
+const refreshing = ref<Record<string, boolean>>({});
+const refreshNote = ref('');
+let alive = true;
+onBeforeUnmount(() => {
+  alive = false;
+});
+async function refreshSite(site: Site) {
+  if (!props.api.post || refreshing.value[site.id]) return;
+  refreshing.value = { ...refreshing.value, [site.id]: true };
+  refreshNote.value = '';
+  try {
+    const path = `plugin/${props.pluginId}/refresh`;
+    const first = payload<RefreshStatus>(
+      await props.api.post(path, { site_id: site.id, force: true }),
+    );
+    if (first?.started || first?.running) {
+      for (let i = 0; i < 80 && alive; i++) {
+        await new Promise((resolve) => window.setTimeout(resolve, 500));
+        const status = payload<RefreshStatus>(await props.api.get(path));
+        if (!status?.running) {
+          if (status?.failed) refreshNote.value = `${site.name} 刷新失败，请稍后重试。`;
+          break;
+        }
+      }
+    } else if (first?.message) {
+      refreshNote.value = first.message;
+    }
+  } catch {
+    if (alive) refreshNote.value = `${site.name} 刷新失败，请稍后重试。`;
+  } finally {
+    if (alive) {
+      refreshing.value = { ...refreshing.value, [site.id]: false };
+      emit('refresh');
+    }
+  }
 }
 const rows = computed(() =>
   visible.value.map((site) => {
@@ -226,18 +282,38 @@ const rows = computed(() =>
             : '—');
     const activityTone =
       label && activity.slice(0, 10) === props.today ? 'si-pos' : failed ? 'si-warn' : 'si-muted';
+    const signed = pending ? null : (direct.value[site.id] ?? site.signed_today);
+    const state = directState.value[site.id] || '';
+    const message = directMessage.value[site.id] || '';
+    const unknown = state === 'logged_out' || state === 'unreachable';
     return {
       site,
       pending,
       profile,
-      signed: pending ? null : (direct.value[site.id] ?? site.signed_today),
+      signed,
+      signText: pending
+        ? '核验中'
+        : signed == null
+          ? (signLabels[state] ?? '未确认')
+          : signed
+            ? '已签到'
+            : '未签到',
+      signTone: pending
+        ? 'si-muted'
+        : signed == null
+          ? unknown
+            ? 'si-warn'
+            : 'si-muted'
+          : signed
+            ? 'si-pos'
+            : 'si-neg',
       source: pending
         ? '核验中'
         : direct.value[site.id] != null
           ? '站点首页'
           : site.signed_today != null
             ? 'AutoSignIn 当日记录'
-            : '无可靠记录',
+            : message || '无可靠记录',
       p,
       activityText,
       activityTitle,
@@ -253,34 +329,32 @@ const rows = computed(() =>
       <button type="button" @click="emit('more')">全部 {{ sites.length }} 站</button>
     </div>
     <p v-if="!dialog" class="si-muted">
-      最近动向读取自站点个人中心的「最近动向/最近登录」。今日签到以站点为准，无法确认时参考
-      AutoSignIn 当日记录。<template v-if="counts.size">签到不算登录，临期含今日到期。</template>
+      最近动向读取自站点个人中心的「最近动向/最近登录」。今日签到只读核验站点状态，不执行签到；签到不算登录。距上次动向达到阈值后发送提醒。
     </p>
     <div v-if="counts.size" class="si-row retention-filter">
       <button type="button" :aria-pressed="filter === 'urgent'" @click="toggleFilter('urgent')">
-        保号需关注 {{ urgentCount }} 站
+        超过阈值 {{ urgentCount }} 站
       </button>
       <div class="retention-summary" role="group" aria-label="保号概览">
         <button
-          v-for="{ key, label } in summary"
+          v-for="{ key, label, tone } in summary"
           :key="key"
           type="button"
           :aria-pressed="filter === key"
           @click="toggleFilter(key)"
         >
           {{ label }}
-          <b :class="retentionTone(key === 'near' ? 'soon' : key)">{{
-            key === 'near' ? nearCount : count(key)
-          }}</b>
+          <b :class="tone">{{ summaryCount(key) }}</b>
         </button>
       </div>
       <select v-model="filter" aria-label="保号筛选">
-        <option value="all">全部 {{ sites.length }} · 紧急优先</option>
-        <option value="urgent">到期及临期 {{ urgentCount }}</option>
-        <option value="near">临期（含今日） {{ nearCount }}</option>
-        <option v-for="(label, key) in stateLabels" :key="key" :value="key">
-          {{ label }} {{ count(key) }}
-        </option>
+        <option value="all">全部 {{ sites.length }} · 未保号优先</option>
+        <option value="urgent">超过阈值 {{ urgentCount }}</option>
+        <option value="not_exempt">未保号 {{ notExemptCount }}</option>
+        <option value="pending">待确认 {{ count('pending') }}</option>
+        <option value="exempt">已保号 {{ count('exempt') }}</option>
+        <option value="unconfigured">未配置 {{ count('unconfigured') }}</option>
+        <option value="disabled">已停用 {{ count('disabled') }}</option>
       </select>
     </div>
     <div class="si-row status-actions">
@@ -302,6 +376,7 @@ const rows = computed(() =>
         >显示 {{ visible.length }} / {{ filtered.length }} 站</span
       >
     </div>
+    <p v-if="refreshNote" role="status" class="si-muted status-note">{{ refreshNote }}</p>
     <p v-if="!visible.length" class="si-muted">没有符合条件的站点</p>
     <div v-else class="status-list" :class="{ 'status-list-scroll': dialog }">
       <div class="status-row status-head" aria-hidden="true">
@@ -316,9 +391,9 @@ const rows = computed(() =>
           activityText,
           activityTitle,
           activityTone,
-          signed,
+          signText,
+          signTone,
           source,
-          pending,
         } in rows"
         :key="site.id"
         :name="site.name"
@@ -326,17 +401,24 @@ const rows = computed(() =>
         @open="emit('open', site.id)"
       >
         <span class="status-site"
-          ><SiteIcon :site="privacy ? { name: site.name } : site" /><b>{{ site.name }}</b></span
+          ><SiteIcon :site="privacy ? { name: site.name } : site" /><b>{{ site.name }}</b
+          ><button
+            v-if="api.post"
+            type="button"
+            class="status-refresh"
+            :disabled="refreshing[site.id] || busy"
+            :aria-label="`刷新 ${site.name} 数据`"
+            :title="`刷新 ${site.name} 数据`"
+            @click.stop="refreshSite(site)"
+          >
+            {{ refreshing[site.id] ? '刷新中…' : '刷新' }}
+          </button></span
         >
         <span class="status-badge" :class="activityTone" :title="activityTitle"
           ><span>{{ activityText }}</span></span
         >
-        <span
-          class="status-sign"
-          :title="source"
-          :class="signed == null ? 'si-muted' : signed ? 'si-pos' : 'si-neg'"
-        >
-          {{ pending ? '核验中' : signed == null ? '未确认' : signed ? '已签到' : '未签到' }}
+        <span class="status-sign" :title="source" :class="signTone">
+          {{ signText }}
         </span>
         <span class="status-level">
           <template v-if="!privacy"
@@ -350,12 +432,12 @@ const rows = computed(() =>
               {{ site.level }}</button
             ><template v-else>—</template></template
           >
-          <b
+          <span
             v-if="site.retention"
-            :class="retentionTone(site.retention.state)"
+            class="status-retention"
             :title="privacy ? undefined : site.retention.policy_note || site.retention.reason"
-            >{{ retentionLabel(site.retention, privacy) }}</b
-          >
+            ><RetentionState :retention="site.retention" :privacy="privacy"
+          /></span>
         </span>
         <span><small>上传</small>{{ fmt(p?.upload ?? null) }}</span
         ><span><small>下载</small>{{ fmt(p?.download ?? null) }}</span
@@ -411,9 +493,18 @@ const rows = computed(() =>
     font-size: 12px;
   }
 }
-.status-level b {
+.status-level {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  min-width: 0;
+  line-height: 1.4;
+}
+.status-retention {
   display: block;
-  font-size: 13px;
+  font-size: 12.5px;
+  line-height: 1.45;
 }
 .status-actions {
   flex-wrap: wrap;
@@ -456,7 +547,7 @@ const rows = computed(() =>
 }
 .status-row {
   display: grid;
-  grid-template-columns: 1.4fr 1fr 0.8fr 1.15fr 1fr 1fr 0.65fr;
+  grid-template-columns: 1.25fr 0.95fr 0.75fr 1.55fr 1fr 1fr 0.6fr;
   gap: 10px;
   align-items: center;
   width: 100%;
@@ -476,6 +567,24 @@ const rows = computed(() =>
   display: flex;
   align-items: center;
   gap: 8px;
+}
+.status-refresh {
+  position: relative;
+  z-index: 2;
+  min-height: 26px;
+  padding: 2px 8px;
+  border-radius: 8px;
+  background: var(--tint);
+  color: var(--blue);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.status-refresh:disabled {
+  opacity: 0.55;
+}
+.status-note {
+  margin: 0 0 8px;
+  font-size: 12px;
 }
 .status-badge {
   font-size: 12px;

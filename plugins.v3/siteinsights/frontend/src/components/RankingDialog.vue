@@ -4,7 +4,7 @@ import SiteIcon from './SiteIcon.vue';
 import SiteRow from './SiteRow.vue';
 import { computed, ref } from 'vue';
 import { type Config, type Metric, type Site, fmt, tone } from '../model';
-import { needsLogin } from './retention';
+import { notExempt } from './retention';
 
 type Row = { site: Site; n: number; part: number };
 const props = defineProps<{
@@ -40,7 +40,7 @@ const filters = computed(() => [
   ...groups.value.map((g) => GROUP_PREFIX + g),
   '需关注',
   '正常',
-  ...(props.config.retention ? ['保号需关注', '保号待确认'] : []),
+  ...(props.config.retention ? ['未保号', '待确认'] : []),
   '数据过期',
   '低分享率',
   '未读',
@@ -56,8 +56,8 @@ const rows = computed(() => {
         收藏: props.config.favorites.includes(s.id),
         需关注: s.alerts.length > 0,
         正常: s.alerts.length === 0,
-        保号需关注: needsLogin(s),
-        保号待确认: s.retention?.state === 'pending',
+        未保号: notExempt(s),
+        待确认: s.retention?.state === 'pending',
         数据过期: s.alerts.some((a) => /过期|未更新/.test(a)),
         低分享率: s.alerts.some((a) => a.includes('分享率')),
         未读: !!point?.unread,

@@ -4,16 +4,17 @@ import re
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
 from math import isfinite, ulp
-from typing import Annotated, Any, Literal
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from anyio import NoEventLoopError, from_thread, run
 from app.db.oper.site import SiteOper
-from pydantic import BaseModel, Field, PrivateAttr, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_validator
 from sqlalchemy.exc import SQLAlchemyError
 
 from .clock import plugin_now
-from .retention import Period, Rule, Status, Suggestion, fingerprint, suggestion
+from .retention import Rule, Status, Suggestion, fingerprint, suggestion
+from .site_routes import SiteAdapter
 
 # 与官方站点数据统计 v1.9.7 保持一致：基准最多向前回溯 7 天。
 BASELINE_DAYS = 7
@@ -25,13 +26,10 @@ PB_MIN = 1000 * 1024**4
 class Preferences(BaseModel):
     retention: bool = False
     retention_notify: bool = False
-    retention_period: Period = 30
+    retention_notify_days: int = Field(default=20, ge=1, le=3650)
     retention_community: bool = False
     retention_time: str = Field(
         default="09:00", pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
-    )
-    retention_days: list[Annotated[int, Field(ge=1, le=365)]] = Field(
-        default=[7, 3, 1], min_length=1
     )
     retention_rules: dict[str, Rule] = {}
     enabled: bool = False
@@ -58,6 +56,24 @@ class Preferences(BaseModel):
     groups: dict[str, str] = {}
     metrics: list[str] = ["upload", "download", "ratio", "seeding"]
     order: list[str] = []
+    site_adapters: dict[str, SiteAdapter] = {}
+
+    @field_validator("site_adapters", mode="before")
+    @classmethod
+    def _adapters(cls, value: Any) -> dict[str, SiteAdapter]:
+        if not isinstance(value, dict):
+            return {}
+        result: dict[str, SiteAdapter] = {}
+        for key, item in value.items():
+            if not isinstance(item, dict):
+                continue
+            try:
+                adapter = SiteAdapter.model_validate(item)
+            except ValidationError:
+                continue
+            if adapter.model_dump(exclude_defaults=True):
+                result[str(key)] = adapter
+        return result
 
     @field_validator("days", mode="before")
     @classmethod

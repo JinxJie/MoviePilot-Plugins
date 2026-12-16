@@ -1,27 +1,28 @@
-"""只读读取站点个人中心明确标注的最近登录/最近动向日期与账号封存状态。"""
+"""只读读取站点个人中心明确标注的最近登录/最近动向日期。"""
 
 import re
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any
-from urllib.parse import quote, urljoin
 
 from app.sdk.config import settings
 from app.sdk.network import RequestUtils
 from lxml import etree
 
+from . import field_rules, site_routes
 from .clock import plugin_now
 from .statistics import homepage
 
 MESSAGE_OK = "已读取站点个人中心的最近登录/最近动向日期。"
-MESSAGE_NO_COOKIE = "站点管理未配置 Cookie，无法读取个人中心，请手动补录实际登录日期。"
-MESSAGE_NOT_SECURE = "站点必须使用 HTTPS 才能读取个人中心，请手动补录实际登录日期。"
-MESSAGE_UNAVAILABLE = "暂时无法读取站点个人中心，请稍后重试或手动补录。"
-MESSAGE_LOGGED_OUT = "站点登录状态已失效，请更新站点 Cookie 或手动补录。"
-MESSAGE_NO_DATE = "个人中心未显示明确的最近登录或最近动向日期，请手动补录。"
+MESSAGE_NO_COOKIE = "站点管理未配置 Cookie，无法读取个人中心。"
+MESSAGE_NOT_SECURE = "站点必须使用 HTTPS 才能读取个人中心。"
+MESSAGE_UNAVAILABLE = "暂时无法读取站点个人中心，请稍后重试。"
+MESSAGE_LOGGED_OUT = "站点登录状态已失效，请更新站点 Cookie 后刷新站点数据。"
+MESSAGE_NO_DATE = "个人中心未显示明确的最近登录或最近动向日期。"
 MESSAGE_MISMATCH = "无法核实个人中心账号与当前快照一致，未更新。"
-MESSAGE_NO_ACCOUNT = "缺少有效的站点账号标识，请先更新站点数据或手动补录。"
+MESSAGE_NO_ACCOUNT = "缺少有效的站点账号标识，请先刷新站点数据。"
+MESSAGE_DYNAMIC = "站点个人中心由前端动态渲染，静态页面未包含最近动向。"
 
 _LOGIN_LABEL = (
     r"(?:最近|上次|最后|最後)(?:登[录錄陆陸入])"
@@ -37,12 +38,12 @@ _ACTIVITY_LABEL = (
 def _label_patterns(label: str) -> tuple[re.Pattern[str], re.Pattern[str]]:
     return (
         re.compile(
-            rf"^\s*(?P<label>{label})"
+            rf"^\s*(?P<label>{label})(?!\s*[（(])"
             r"(?:\s*(?:时间|時間|日期|time|date))?\s*[:：\-—|]?\s*(?P<rest>.*)$",
             re.IGNORECASE,
         ),
         re.compile(
-            rf"(?P<label>{label})"
+            rf"(?P<label>{label})(?!\s*[（(])"
             r"(?:\s*(?:时间|時間|日期|time|date))?\s*[:：\-—|]?\s*",
             re.IGNORECASE,
         ),
@@ -61,23 +62,6 @@ _USERID_LABEL_RE = re.compile(
     r"\s*[:：\-—|]?\s*(?P<rest>.*)$",
     re.IGNORECASE,
 )
-_PARKED_LABEL = (
-    r"(?:(?:[账帳帐][号號户戶])?(?:是否封存|封存(?:状态|狀態)?)"
-    r"|(?:account )?(?:parked|parking status|parked status))"
-)
-_PARKED_LABEL_RE = re.compile(rf"{_PARKED_LABEL}\s*[:：]?", re.IGNORECASE)
-_PARKED_INLINE_RE = re.compile(rf"{_PARKED_LABEL}\s*[:：]\s*(.+)", re.IGNORECASE)
-_PARKED_TRUE = {"是", "已封存", "封存中", "封存", "yes", "true", "1", "parked"}
-_PARKED_FALSE = {
-    "否",
-    "未封存",
-    "未被封存",
-    "no",
-    "false",
-    "0",
-    "not parked",
-    "unparked",
-}
 _NUMERIC_DATE_RE = re.compile(
     r"(?<!\d)(?P<y>(?:19|20)\d{2})\s*[-/.年]\s*(?P<m>\d{1,2})\s*[-/.月]\s*(?P<d>\d{1,2})(?:\s*日)?(?!\d)"
 )
@@ -120,7 +104,6 @@ _SKIP_TAGS = {"script", "style", "template", "noscript", "head", "meta", "link"}
 class ProfileResult:
     day: date | None = None
     message: str = ""
-    parked: bool | None = None
     at: str = ""
 
 
@@ -327,16 +310,78 @@ def _parse_value_text(text: str, today: date) -> tuple[date, str] | None:
     if re.match(r"^(?:昨天|昨日|yesterday)(?![A-Za-z])", head, re.IGNORECASE):
         yesterday = today - timedelta(days=1)
         return yesterday, _stamp(yesterday, head)
+    if re.match(r"^(?:刚刚|剛剛|just\s+now)(?![A-Za-z])", head, re.IGNORECASE):
+        return today, today.isoformat()
+    relative = _RELATIVE_RE.match(head)
+    if relative:
+        amount = int(relative["n"])
+        unit = relative["unit"].lower()
+        if 0 <= amount <= 3650:
+            if unit in (
+                "秒",
+                "秒钟",
+                "秒鐘",
+                "分钟",
+                "分鐘",
+                "分",
+                "小时",
+                "小時",
+                "时",
+                "時",
+            ):
+                days = 0
+            elif unit in ("天", "日"):
+                days = amount
+            elif unit in ("周", "週", "星期"):
+                days = amount * 7
+            elif unit in ("个月", "個月", "月"):
+                days = amount * 30
+            else:
+                days = amount * 365
+            value = today - timedelta(days=days)
+            return value, value.isoformat()
     return None
 
 
-def _parse_labeled_date(
+_RELATIVE_RE = re.compile(
+    r"^(?P<n>\d{1,4})\s*(?P<unit>秒钟?|秒鐘?|分钟|分鐘|分|小时|小時|时|時|天|日|周|週|星期|个月|個月|月|年)\s*前"
+)
+
+
+def _is_date_like(text: str) -> bool:
+    if not isinstance(text, str):
+        return False
+    value = text.strip()
+    if not value:
+        return False
+    if parse_date(value, date(2100, 1, 1)) is not None:
+        return True
+    return bool(
+        re.search(
+            r"never|从未|從未|未登录|未登入|无记录|無記錄|刚刚|剛剛|just\s+now|ago|"
+            r"\d+\s*(?:秒|分钟|分鐘|分|小时|小時|天|日|周|个月|個月|月|年)\s*前|"
+            r"今天|今日|today|昨天|昨日|yesterday|"
+            r"(?:19|20)\d{2}\s*[-/.年]\s*\d{1,2}",
+            value,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _collect_labeled(
     root: Any,
     today: date,
     label_re: re.Pattern[str],
     search_re: re.Pattern[str],
-) -> tuple[bool, date | None, str]:
+) -> tuple[bool, dict[date, str]]:
     seen = False
+    dates: dict[date, str] = {}
+
+    def add(text: str) -> None:
+        parsed = _parse_value_text(text, today)
+        if parsed and parsed[0] not in dates:
+            dates[parsed[0]] = parsed[1]
+
     for node in root.iter():
         if not isinstance(node.tag, str) or node.tag in _SKIP_TAGS:
             continue
@@ -349,100 +394,89 @@ def _parse_labeled_date(
         seen = True
         remainder = match.group("rest").strip()
         if remainder:
-            parsed = _parse_value_text(remainder, today)
-            if parsed:
-                return True, parsed[0], parsed[1]
-            # 同一字段文本后面还有别的内容（如 Last Login IP），不能转而读取后面的单元格。
+            add(remainder)
             continue
         for value in _following_values(node):
             parsed = _parse_value_text(value, today)
             if parsed:
-                return True, parsed[0], parsed[1]
-    raw_text = _text(root)
-    for match in search_re.finditer(raw_text):
-        seen = True
-        remainder = raw_text[match.end() : match.end() + 72]
-        parsed = _parse_value_text(remainder, today)
-        if parsed:
-            return True, parsed[0], parsed[1]
-    return seen, None, ""
+                if parsed[0] not in dates:
+                    dates[parsed[0]] = parsed[1]
+                break
+    if not dates:
+        raw_text = _text(root)
+        for match in search_re.finditer(raw_text):
+            seen = True
+            remainder = raw_text[match.end() : match.end() + 72]
+            add(remainder)
+    return seen, dates
+
+
+def _extract_login(
+    root: Any, today: date, adapter: Any = None, engine: str = ""
+) -> tuple[bool, date | None, str]:
+    """按 显式XPath -> 引擎预设 -> 通用标签 的顺序提取登录/动向日期。"""
+    if adapter is not None:
+        lines = field_rules.parse_xpath_lines(adapter.last_login_xpath)
+        if lines:
+            rule = field_rules.FieldRule(
+                "last_login", lines, filters=("normalize_space",)
+            )
+            for value in field_rules.rule_values(root, rule):
+                parsed = _parse_value_text(value, today)
+                if parsed:
+                    return True, parsed[0], parsed[1]
+    preset_login_seen = False
+    preset_login: dict[date, str] = {}
+    preset_activity_seen = False
+    preset_activity: dict[date, str] = {}
+    if engine:
+        for value in field_rules.all_values(
+            root, field_rules.preset_rules(engine, "last_login")
+        ):
+            if not _is_date_like(value):
+                continue
+            preset_login_seen = True
+            parsed = _parse_value_text(value, today)
+            if parsed and parsed[0] not in preset_login:
+                preset_login[parsed[0]] = parsed[1]
+        for value in field_rules.all_values(
+            root, field_rules.preset_rules(engine, "last_activity")
+        ):
+            if not _is_date_like(value):
+                continue
+            preset_activity_seen = True
+            parsed = _parse_value_text(value, today)
+            if parsed and parsed[0] not in preset_activity:
+                preset_activity[parsed[0]] = parsed[1]
+    generic_login_seen, generic_login = _collect_labeled(
+        root, today, _LOGIN_LABEL_RE, _LOGIN_SEARCH_RE
+    )
+    login_seen = preset_login_seen or generic_login_seen
+    login_dates = {**generic_login, **preset_login}
+    if login_seen and login_dates:
+        if len(login_dates) == 1:
+            day = next(iter(login_dates))
+            return True, day, login_dates[day]
+        return True, None, ""
+    generic_activity_seen, generic_activity = _collect_labeled(
+        root, today, _ACTIVITY_LABEL_RE, _ACTIVITY_SEARCH_RE
+    )
+    activity_dates = {**generic_activity, **preset_activity}
+    if preset_activity_seen or generic_activity_seen:
+        if len(activity_dates) == 1:
+            day = next(iter(activity_dates))
+            return False, day, activity_dates[day]
+        return False, None, ""
+    return False, None, ""
 
 
 def _parse_login_date(root: Any, today: date) -> tuple[date | None, str]:
-    seen, day, at = _parse_labeled_date(root, today, _LOGIN_LABEL_RE, _LOGIN_SEARCH_RE)
-    if day is not None:
-        return day, at
-    # 页面明确给出最近登录字段但值为 Never 等不可用内容时，不拿最近动向顶替。
-    if seen:
-        return None, ""
-    _, day, at = _parse_labeled_date(
-        root, today, _ACTIVITY_LABEL_RE, _ACTIVITY_SEARCH_RE
-    )
+    _, day, at = _extract_login(root, today)
     return day, at
 
 
 def _normalized(text: str) -> str:
     return " ".join(text.casefold().split())
-
-
-def _parked_values(root: Any) -> set[bool]:
-    """只认完整字段和紧邻的值，不沿用日期解析的跨字段、属性及全文回退。"""
-    states: set[bool] = set()
-    identities: dict[str, set[str]] = {"uid": set(), "name": set()}
-    for node in root.xpath(
-        "//td | //th | //dt | //li | //div | //p | //span | //strong | //b | //label"
-    ):
-        # 原日期逻辑取第一个身份字段。封存状态不能归给混有多个账号的页面。
-        direct = _direct_text(node)
-        for key, pattern in (("uid", _USERID_LABEL_RE), ("name", _USERNAME_LABEL_RE)):
-            match = pattern.match(direct)
-            if not match:
-                continue
-            identity = match["rest"].strip()
-            if not identity and node.getnext() is not None:
-                identity = _text(node.getnext())
-            if identity:
-                identities[key].add(_normalized(identity))
-                if len(identities[key]) > 1:
-                    return set()
-        text = _normalized(_text(node))
-        if not text or len(text) > 64:
-            continue
-        inline = _PARKED_INLINE_RE.fullmatch(text)
-        if not inline and not _PARKED_LABEL_RE.fullmatch(text):
-            continue
-        if node.xpath(
-            "ancestor-or-self::a | ancestor::button | ancestor::noscript | ancestor::nav"
-            " | .//a | .//button | .//select | .//input | .//noscript"
-        ):
-            continue
-        if inline:
-            value = inline[1]
-        else:
-            sibling = node.getnext()
-            if sibling is None or (node.tail or "").strip():
-                continue
-            if node.tag in ("th", "td"):
-                if sibling.tag != "td":
-                    continue
-            elif node.tag == "dt":
-                if sibling.tag != "dd":
-                    continue
-            elif node.tag not in (
-                "span",
-                "strong",
-                "b",
-                "label",
-            ) or sibling.tag not in ("span", "strong", "b", "em"):
-                continue
-            if sibling.xpath(".//a | .//button | .//select | .//input | .//noscript"):
-                continue
-            value = _normalized(_text(sibling))
-        if value in _PARKED_TRUE:
-            states.add(True)
-        elif value in _PARKED_FALSE:
-            states.add(False)
-    return states
 
 
 def _matches_username(value: str, expected: str) -> bool:
@@ -593,19 +627,19 @@ def parse_last_login(
     return day
 
 
+@dataclass
+class ProfilePage:
+    root: Any = None
+    message: str = ""
+    day: date | None = None
+    at: str = ""
+    login_seen: bool = False
+    engine: str = ""
+    gazelle: dict[str, Any] = field(default_factory=dict)
+
+
 def _candidate_urls(base: str, userid: str, username: str) -> list[str]:
-    urls: list[str] = []
-    if userid:
-        quoted = quote(userid, safe="")
-        if _UUID_RE.fullmatch(userid):
-            urls.append(urljoin(base, f"userdetails.php?uuid={quoted}"))
-        urls.append(urljoin(base, f"userdetails.php?id={quoted}"))
-        urls.append(urljoin(base, f"user.php?id={quoted}"))
-    if username:
-        urls.append(urljoin(base, f"users/{quote(username, safe='')}"))
-    if userid and not username:
-        urls.append(urljoin(base, f"users/{quote(userid, safe='')}"))
-    return list(dict.fromkeys(urls))
+    return site_routes.profile_candidates(base, userid, username)
 
 
 def _redirects_to_login(response: Any) -> bool:
@@ -621,33 +655,67 @@ def _redirects_to_login(response: Any) -> bool:
     )
 
 
-def read_last_login(
+def _gazelle_identity(fields: dict[str, Any], userid: str, username: str) -> bool:
+    gid = str(fields.get("id") or "")
+    gname = str(fields.get("username") or "")
+    matched = False
+    if userid and gid:
+        if gid != str(userid):
+            return False
+        matched = True
+    if username and gname:
+        if _normalized(gname) != _normalized(username):
+            return False
+        matched = True
+    return matched if (userid or username) else True
+
+
+def read_profile_page(
     site: Any,
+    *,
     userid: str = "",
     username: str = "",
     today: date | None = None,
-) -> ProfileResult:
-    """只读 GET 个人中心，失败不更新任何保号记录。"""
+    profile_template: str = "",
+    adapter: Any = None,
+    need_gazelle: bool = False,
+    max_requests: int = 9,
+) -> ProfilePage:
+    """读取个人中心页面并提取最近登录/最近动向日期。"""
     base = homepage(getattr(site, "url", ""))
     insecure = base.startswith("http://")
     if insecure:
-        # 站点配置仍为 HTTP 时，只读核验尝试同主机 HTTPS，Cookie 不经过明文连接。
         base = "https://" + base[len("http://") :]
     if not base.startswith("https://"):
-        return ProfileResult(message=MESSAGE_NOT_SECURE)
+        return ProfilePage(message=MESSAGE_NOT_SECURE)
     cookie = str(getattr(site, "cookie", "") or "").strip()
     if not cookie:
-        return ProfileResult(message=MESSAGE_NO_COOKIE)
+        return ProfilePage(message=MESSAGE_NO_COOKIE)
     userid = str(userid or "").strip()
     username = str(username or "").strip()
-    candidates = _candidate_urls(base, userid, username)
+    engine_explicit = getattr(adapter, "engine", "") if adapter is not None else ""
+    preset_profile = field_rules.profile_preset_url(engine_explicit, userid, username)
+    candidates = site_routes.profile_candidates(
+        base,
+        userid,
+        username,
+        profile_template or (getattr(adapter, "profile_url", "") if adapter else ""),
+        preset_profile,
+    )
     if not candidates or (not userid and not username):
-        return ProfileResult(message=MESSAGE_NO_ACCOUNT)
+        return ProfilePage(message=MESSAGE_NO_ACCOUNT)
     now = today or plugin_now().date()
     last_message = MESSAGE_NOT_SECURE if insecure else MESSAGE_UNAVAILABLE
-    states: set[bool] = set()
-    day = None
+    day: date | None = None
     at = ""
+    login_seen = False
+    root_result = None
+    engine_result = ""
+    gazelle: dict[str, Any] = {}
+    tried: set[str] = set()
+    total = 0
+    max_requests = max(1, min(int(max_requests), 9))
+
     try:
         with closing(
             RequestUtils(
@@ -659,42 +727,125 @@ def read_last_login(
                 accept_type="text/html",
             )
         ) as client:
-            for url in candidates:
+
+            def inspect(url: str) -> bool:
+                nonlocal last_message, day, at, login_seen, root_result
+                nonlocal engine_result, total
+                if url in tried or total >= max_requests:
+                    return False
+                tried.add(url)
+                total += 1
                 response = client.get_res(url=url, allow_redirects=False)
                 if response is None:
-                    continue
+                    return False
                 status = getattr(response, "status_code", 0)
                 if status in (301, 302, 303, 307, 308):
                     if _redirects_to_login(response):
                         last_message = MESSAGE_LOGGED_OUT
                     else:
                         last_message = MESSAGE_UNAVAILABLE
-                    continue
+                    return False
                 if status != 200:
                     last_message = MESSAGE_UNAVAILABLE
-                    continue
+                    return False
                 html = RequestUtils.get_decoded_html_content(response)
                 if not isinstance(html, str) or not html.strip():
-                    continue
+                    return False
                 root = _clean_root(html)
                 if root is None:
-                    continue
+                    return False
                 if not _looks_logged_in(root, userid, username):
                     last_message = MESSAGE_LOGGED_OUT
-                    continue
+                    return False
                 if not _identity_matches(root, userid, username):
                     last_message = MESSAGE_MISMATCH
-                    continue
-                states.update(_parked_values(root))
-                day, at = _parse_login_date(root, now)
-                if day is None:
-                    last_message = MESSAGE_NO_DATE
-                    continue
+                    return False
+                page_engine = field_rules.detect_engine(
+                    root, html, url, explicit=engine_explicit
+                )
+                page_login_seen, page_day, page_at = _extract_login(
+                    root, now, adapter, page_engine
+                )
+                login_seen = login_seen or page_login_seen
+                root_result = root
+                engine_result = page_engine
+                if page_day is None:
+                    text = _text(root)
+                    dynamic = len(text) < 120 and root.xpath(
+                        "//script | //div[@id='app' or @id='root']"
+                    )
+                    last_message = MESSAGE_DYNAMIC if dynamic else MESSAGE_NO_DATE
+                    return False
+                day = page_day
+                at = page_at
                 last_message = MESSAGE_OK
-                break
+                return True
+
+            for url in candidates:
+                if inspect(url):
+                    break
+            if day is None and total < max_requests:
+                discovered, used = site_routes.fetch_discovered_profiles(
+                    client, base, userid, username, seen=tried
+                )
+                total += used
+                for url in discovered:
+                    if total >= max_requests:
+                        break
+                    if inspect(url):
+                        break
+            if (
+                day is None
+                and not login_seen
+                and engine_explicit == "gazelle_json"
+                and total < max_requests
+            ):
+                payload, used = site_routes.fetch_gazelle_user(client, base, userid)
+                total += used
+                fields = field_rules.gazelle_fields(payload)
+                if fields and _gazelle_identity(fields, userid, username):
+                    gazelle = fields
+                    activity = str(fields.get("last_activity") or "")
+                    parsed = _parse_value_text(activity, now) if activity else None
+                    if parsed is None and activity:
+                        parsed_day = parse_date(activity, now)
+                        if parsed_day is not None:
+                            parsed = (parsed_day, _stamp(parsed_day, activity))
+                    if parsed is not None:
+                        day, at = parsed
+                        last_message = MESSAGE_OK
+                        engine_result = engine_result or "gazelle_json"
     except (OSError, ValueError, TypeError, RuntimeError, etree.LxmlError):
-        return ProfileResult(
+        return ProfilePage(
             message=MESSAGE_NOT_SECURE if insecure else MESSAGE_UNAVAILABLE
         )
-    parked = next(iter(states)) if len(states) == 1 else None
-    return ProfileResult(day=day, message=last_message, parked=parked, at=at)
+    return ProfilePage(
+        root=root_result,
+        message=last_message,
+        day=day,
+        at=at,
+        login_seen=login_seen,
+        engine=engine_result,
+        gazelle=gazelle,
+    )
+
+
+def read_last_login(
+    site: Any,
+    userid: str = "",
+    username: str = "",
+    today: date | None = None,
+    profile_template: str = "",
+    adapter: Any = None,
+) -> ProfileResult:
+    """只读 GET 个人中心，失败不更新任何保号记录。"""
+    page = read_profile_page(
+        site,
+        userid=userid,
+        username=username,
+        today=today,
+        profile_template=profile_template,
+        adapter=adapter,
+        need_gazelle=False,
+    )
+    return ProfileResult(day=page.day, message=page.message, at=page.at)

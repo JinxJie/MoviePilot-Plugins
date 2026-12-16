@@ -36,33 +36,29 @@ export type Point = {
 >;
 export interface RetentionRule {
   enabled: boolean;
-  days: number | null;
   exempt: string[];
-  periods: Record<string, number>;
   no_community?: boolean;
 }
 export interface Retention {
-  state: 'unconfigured' | 'disabled' | 'pending' | 'exempt' | 'ok' | 'soon' | 'today' | 'overdue';
-  days: number | null;
-  remaining: number | null;
+  state: 'unconfigured' | 'disabled' | 'pending' | 'exempt' | 'ok' | 'overdue';
+  elapsed: number | null;
+  threshold: number;
   last: string;
   last_at?: string;
-  due: string;
   source: string;
   reason: string;
   revision: string;
   label: string;
   policy_source?: string;
-  parked?: boolean | null;
   verified_at?: string;
   profile_checked_at?: string;
   policy_note?: string;
   zero_warning?: string;
+  zero_due?: string;
   official?: {
     normal_days: number | null;
-    parked_days: number | null;
     exempt_min_level: string;
-    parked_exempt_min_level: string;
+    levels: string[];
     zero_days: number | null;
     action: string;
     browser_only: boolean;
@@ -94,6 +90,27 @@ export interface Site {
   scarcity: { label: string; count: number; size: number }[];
   history: Point[];
 }
+export const ENGINES = ['', 'nexusphp', 'unit3d', 'gazelle_json', 'custom'] as const;
+export type EngineOption = (typeof ENGINES)[number];
+export const ENGINE_LABELS: Record<EngineOption, string> = {
+  '': '自动识别',
+  nexusphp: 'NexusPHP',
+  unit3d: 'Unit3D',
+  gazelle_json: 'Gazelle JSON API',
+  custom: '通用（不套引擎预设）',
+};
+export type SiteAdapter = {
+  engine: string;
+  profile_url: string;
+  rules_url: string;
+  levels_url: string;
+  level_name_xpath: string;
+  last_login_xpath: string;
+  seed_points_xpath: string;
+  join_time_xpath: string;
+  bonus_per_hour_xpath: string;
+};
+
 export interface LevelEntry {
   name: string;
   weeks: number | null;
@@ -105,6 +122,14 @@ export interface LevelEntry {
   privileges: string[];
   requirement: string;
 }
+export type LevelProgress = {
+  next_level: string;
+  met: boolean;
+  unmet: Record<string, number | string | null>;
+  alternative_unmet: Record<string, number | string | null>[];
+  estimated_days: number | null;
+  message: string;
+};
 export interface LevelInfo {
   site_id: string;
   site_name: string;
@@ -118,6 +143,10 @@ export interface LevelInfo {
   seed_points: number | null;
   seed_points_at: string;
   message: string;
+  join_time: string;
+  bonus_per_hour: number | null;
+  seeding_bonus_per_hour: number | null;
+  progress: LevelProgress | null;
 }
 export type Profile = { name: string; avatar: string };
 export type Snapshot = {
@@ -134,15 +163,25 @@ export interface HostSdk {
     subscribe(listener: (state: { theme: 'light' | 'dark' }) => void): () => void;
   };
 }
+export type RefreshRequest = { site_id?: string; force?: boolean };
+export type RefreshStatus = {
+  started: boolean;
+  running: boolean;
+  total: number;
+  done: number;
+  failed: number;
+  site_id: string;
+  started_at: string;
+  finished_at: string;
+  message: string;
+};
 export interface Host {
   api: {
     get(path: string): Promise<unknown>;
     put(path: string, data: Config): Promise<unknown>;
     post?(
       path: string,
-      data:
-        | { site_id: string; day: string; revision: string }
-        | { site_id: string; automatic?: boolean },
+      data: { site_id: string; automatic?: boolean } | RefreshRequest,
     ): Promise<unknown>;
   };
   pluginId: string;
@@ -152,10 +191,9 @@ export const defaults = {
   enabled: false,
   retention: false,
   retention_notify: false,
-  retention_period: 30,
+  retention_notify_days: 20,
   retention_community: false,
   retention_time: '09:00',
-  retention_days: [7, 3, 1],
   retention_rules: {} as Record<string, RetentionRule>,
   excluded: [] as string[],
   privacy: false,
@@ -178,6 +216,7 @@ export const defaults = {
   view: 'cards',
   favorites: [] as string[],
   groups: {} as Record<string, string>,
+  site_adapters: {} as Record<string, SiteAdapter>,
   metrics: ['upload', 'download', 'ratio', 'seeding'] as Tile[],
   order: [] as string[],
 };
@@ -187,14 +226,37 @@ export function settings(input?: Partial<Config>): Config {
   for (const [id, rule] of Object.entries(cfg.retention_rules)) {
     cfg.retention_rules[id] = {
       enabled: rule.enabled ?? true,
-      days: rule.days ?? null,
       exempt: rule.exempt ?? [],
-      periods: rule.periods ?? {},
       no_community: rule.no_community ?? false,
     };
   }
   cfg.metrics = cfg.metrics.filter((k) => Object.hasOwn(labels, k));
   if (!cfg.metrics.length) cfg.metrics = [...defaults.metrics];
+  const adapters: Record<string, SiteAdapter> = {};
+  const rawAdapters = (cfg as unknown as { site_adapters?: unknown }).site_adapters;
+  if (rawAdapters && typeof rawAdapters === 'object') {
+    for (const [id, value] of Object.entries(rawAdapters)) {
+      if (!value || typeof value !== 'object') continue;
+      const source = value as Record<string, unknown>;
+      const text = (key: keyof SiteAdapter) =>
+        typeof source[key] === 'string' ? (source[key] as string).trim() : '';
+      const engineValue = text('engine');
+      const engine = (ENGINES as readonly string[]).includes(engineValue) ? engineValue : '';
+      const adapter: SiteAdapter = {
+        engine,
+        profile_url: text('profile_url'),
+        rules_url: text('rules_url'),
+        levels_url: text('levels_url'),
+        level_name_xpath: text('level_name_xpath'),
+        last_login_xpath: text('last_login_xpath'),
+        seed_points_xpath: text('seed_points_xpath'),
+        join_time_xpath: text('join_time_xpath'),
+        bonus_per_hour_xpath: text('bonus_per_hour_xpath'),
+      };
+      if (Object.values(adapter).some((item) => item !== '')) adapters[id] = adapter;
+    }
+  }
+  cfg.site_adapters = adapters;
   return cfg;
 }
 export function payload<T>(raw: unknown): T {
@@ -228,11 +290,12 @@ export async function load(host: Host, days = 365) {
         reason: '',
         source: '',
         last: '',
-        due: '',
+        last_at: '',
+        elapsed: null,
         policy_source: '',
-        parked: null,
         policy_note: '',
         zero_warning: '',
+        zero_due: '',
         official: null,
       },
     }));
@@ -256,7 +319,6 @@ export type ProfileInfo = {
   updated?: boolean;
   last_login: string;
   last_at: string;
-  parked: boolean | null;
   checked_at: string;
   message: string;
 };

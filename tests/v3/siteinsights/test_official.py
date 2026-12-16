@@ -51,17 +51,18 @@ def test_panda_rules_and_faq_keep_both_thresholds(pages):
     """
     result = official.read_official(SITE)
     assert result is not None
-    assert (result.normal_days, result.parked_days, result.zero_days) == (60, 200, 7)
-    assert result.action == "封禁" and result.browser_only and result.conflict
+    assert (result.normal_days, result.zero_days) == (60, 7)
+    assert result.action == "封禁" and result.browser_only and not result.conflict
     assert result.exempt_min_level == "Nexus Master"
-    assert result.parked_exempt_min_level == "Extreme User"
     assert result.levels == []
-    rules, faq = result.sources
-    assert rules.url == BASE + "rules.php" and faq.url == BASE + "faq.php"
-    assert "Extreme User及以上等级的账号在封存账号将永久保留。" in rules.quotes
-    assert faq.quotes == [
-        "可以查看普通日志，Insane User及以上用户封存账号后不会被删除。"
-    ]
+    (rules,) = result.sources
+    assert rules.url == BASE + "rules.php"
+    assert "Extreme User及以上等级的账号在封存账号将永久保留。" not in rules.quotes
+    assert (
+        "封存的账号如连续200天未登录将被系统封禁。封存功能在用户的【控制面板】内的【个人设定】中。"
+        not in rules.quotes
+    )
+    assert "未封存的账号如连续60天未登录将被系统封禁。" in rules.quotes
     assert "申诉" not in result.model_dump_json()
     http.assert_called_once_with(
         cookies=SITE.cookie,
@@ -96,7 +97,7 @@ def test_latest_retention_notice_priority_and_shorter_conflicting_limits(pages):
     routes["levels.php"] = "用户等级（由低到高）：User → Power User → Elite User"
     result = official.read_official(SITE)
     assert result is not None and result.conflict
-    assert (result.normal_days, result.parked_days) == (60, 180)
+    assert result.normal_days == 60
     assert result.exempt_min_level == "Power User" and result.action == "删除"
     assert result.levels == ["User", "Power User", "Elite User"]
     assert [item.title for item in result.sources] == [
@@ -251,7 +252,7 @@ def test_multiple_clauses_and_chinese_threshold(pages):
     )
     result = official.read_official(SITE)
     assert result is not None and not result.conflict
-    assert (result.normal_days, result.parked_days) == (30, 90)
+    assert result.normal_days == 30
     assert result.exempt_min_level == "高级会员"
 
 
@@ -275,7 +276,7 @@ def test_non_level_phrase_is_not_treated_as_exemption(pages):
     )
     result = official.read_official(SITE)
     assert result is not None
-    assert (result.normal_days, result.parked_days) == (30, 45)
+    assert result.normal_days == 30
     assert result.exempt_min_level == "" and not result.conflict
 
 
@@ -330,10 +331,9 @@ def test_wiki_subdomain_account_rules_and_encoded_path(pages):
     """
     result = official.read_official(SITE)
     assert result is not None
-    assert (result.normal_days, result.parked_days, result.zero_days) == (30, 400, 7)
+    assert (result.normal_days, result.zero_days) == (30, 7)
     assert result.action == "封禁"
     assert result.exempt_min_level == "Veteran User"
-    assert result.parked_exempt_min_level == "Elite User"
     assert result.sources[0].url == wiki
 
 
@@ -358,9 +358,8 @@ def test_external_wiki_crawl_uses_anonymous_client(pages):
     """
     result = official.read_official(SITE)
     assert result is not None
-    assert (result.normal_days, result.parked_days, result.zero_days) == (90, 365, 7)
+    assert (result.normal_days, result.zero_days) == (90, 7)
     assert result.exempt_min_level == "Veteran User"
-    assert result.parked_exempt_min_level == "Elite User"
     assert not result.conflict
     assert http.call_count == 2
     assert http.call_args_list[0].kwargs["cookies"] == SITE.cookie
@@ -386,7 +385,6 @@ def test_inactive_wording_and_parenthetical_exemption(pages):
     assert result is not None
     assert result.normal_days == 182 and result.action == "冻结"
     assert result.exempt_min_level == "Extreme User"
-    assert result.parked_days is None
 
 
 def test_login_gated_wiki_is_optional_when_rules_exist(pages):
@@ -415,3 +413,25 @@ def test_adredir_forum_topic_is_unwrapped(pages):
     assert result is not None and result.zero_days == 7
     urls = [call.kwargs["url"] for call in http.return_value.get_res.call_args_list]
     assert BASE + "forums.php?action=viewtopic&topicid=16" in urls
+
+
+def test_rules_template_used_and_home_failure_fallback(pages):
+    routes, _ = pages
+    routes[""] = "<p>首页没有其他规则链接。</p>"
+    routes["custom.php"] = "<p>User及以上等级的账号为永久保留。</p>"
+    result = official.read_official(SITE, rules_url="/custom.php")
+    assert result is not None and result.exempt_min_level == "User"
+    assert any(item.url == BASE + "custom.php" for item in result.sources)
+    routes[""] = None
+    result = official.read_official(SITE, rules_url="/custom.php")
+    assert result is not None and result.exempt_min_level == "User"
+
+
+def test_rules_template_failure_falls_back_to_home(pages):
+    routes, _ = pages
+    routes[""] = RULES + '<a href="faq.php">FAQ</a>'
+    routes["faq.php"] = "普通账号80天未登录将被封禁。"
+    routes["rules.php"] = "普通账号80天未登录将被封禁。"
+    routes["custom.php"] = SimpleNamespace(status_code=404)
+    result = official.read_official(SITE, rules_url="/custom.php")
+    assert result is not None and result.normal_days == 80

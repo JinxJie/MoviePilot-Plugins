@@ -6,16 +6,17 @@ from unittest.mock import Mock
 import pytest
 from app.plugins import siteinsights as plugin
 from app.plugins.siteinsights import retention_profile as profile
+from app.plugins.siteinsights.clock import plugin_now
+from app.plugins.siteinsights.official import Official
 from app.plugins.siteinsights.retention import (
-    Confirmation,
     ProfileRefreshRequest,
     Rule,
     evaluate,
+    fingerprint,
 )
 from app.plugins.siteinsights.statistics import Site, Snapshot
 
 TODAY = date(2026, 12, 14)
-DAYS = [7, 3, 1]
 
 
 def page(body: str, who: str = "alice", uid: str = "42") -> str:
@@ -62,6 +63,8 @@ def page(body: str, who: str = "alice", uid: str = "42") -> str:
         ("<div>Last Login: Today 08:00</div>", TODAY),
         ("<div>最近登录：今天 08:00</div>", TODAY),
         ("<div>Last Login: Yesterday 21:00</div>", TODAY - timedelta(days=1)),
+        ("<div>最近动向：刚刚</div>", TODAY),
+        ("<div>最近动向：3天前</div>", TODAY - timedelta(days=3)),
     ],
 )
 def test_explicit_login_date_formats(body, expected):
@@ -71,13 +74,13 @@ def test_explicit_login_date_formats(body, expected):
 @pytest.mark.parametrize(
     "body",
     [
-        "<tr><th>Last Login</th><td>Never</td></tr><tr><th>Last Activity</th><td>2026-12-13</td></tr>",
         "<tr><th>Last Login IP</th><td>2026-12-13</td></tr>",
         "<tr><th>最近访问记录</th><td>共 26 条记录</td></tr>",
         "<tr><th>最近登录</th><td>2 hours ago</td></tr>",
         "<tr><th>最近登录</th><td>2027-01-10</td></tr>",
         '<tr style="display:none"><th>最近登录</th><td>2026-12-13</td></tr>',
         "<script>document.write('最近登录 2026-12-13')</script>",
+        "<tr><th>最近动向(地点)</th><td>2026-12-13 10:00</td></tr>",
         "",
     ],
 )
@@ -123,12 +126,12 @@ def test_recent_activity_field_is_used_when_login_field_absent(
     assert result.message == profile.MESSAGE_OK
 
 
-def test_recent_activity_does_not_override_explicit_login_field():
+def test_login_never_falls_back_to_recent_activity():
     html = page(
         "<tr><th>Last Login</th><td>Never</td></tr>"
         "<tr><th>最近动向</th><td>2026-12-15 13:39:24</td></tr>"
     )
-    assert profile.parse_last_login(html, TODAY, "42", "alice") is None
+    assert profile.parse_last_login(html, TODAY, "42", "alice") == date(2026, 12, 15)
 
 
 def test_identity_accepts_profile_links_and_title_username():
@@ -312,71 +315,42 @@ def read_pages(monkeypatch, *pages):
     return profile.read_last_login(site(), "42", "alice", TODAY)
 
 
-@pytest.mark.parametrize(
-    ("body", "expected"),
-    [
-        ("<tr><th>封存状态</th><td><b>已封存</b></td></tr>", True),
-        ("<tr><td>账号封存：</td><td>未封存</td></tr>", False),
-        ("<dl><dt>是否封存</dt><dd>否</dd></dl>", False),
-        ("<div>帳號封存狀態：是</div>", True),
-        ("<div><span>Parked</span><span>YES</span></div>", True),
-        ("<li>Account parked: <strong>No</strong></li>", False),
-        ("<p>Parking status: Not parked</p>", False),
-        ("<p>Parked: true</p><p>封存状态：已封存</p>", True),
-        ("<p>Parked: yes</p><p>是否封存：否</p>", None),
-        ("<tr><th>Parked</th><td></td><td>Yes</td></tr>", None),
-        ("<tr><th>账号状态</th><td>正常</td></tr>", None),
-        ("<tr><th>UID</th><td>99</td></tr><p>Parked: yes</p>", None),
-        ("<p>Username: bob</p><p>是否封存：是</p>", None),
-        ("<p>已封存</p><p>Not parked</p>", None),
-        ("<p>说明：账号封存：是</p><p>Parked: yes means inactive</p>", None),
-        ('<a href="park.php"><span>Parked: yes</span></a>', None),
-        ('<tr><th>封存状态</th><td><a href="park.php">封存</a></td></tr>', None),
-        ("<p hidden>Parked: yes</p><script>是否封存：是</script>", None),
-        ('<p title="Parked: yes">设置封存</p>', None),
-        ("", None),
-    ],
-)
-def test_parked_requires_explicit_profile_field(monkeypatch, body, expected):
-    html = page(body + "<tr><th>Last Login</th><td>Today</td></tr>")
-    result = read_pages(monkeypatch, html)
-    assert result.parked is expected
-    assert result.day == TODAY and result.message == profile.MESSAGE_OK
-    assert FakeHTTP.calls == [("https://one.invalid/userdetails.php?id=42", False)]
-
-
-@pytest.mark.parametrize(
-    "html",
-    [
-        page("<p>Parked: Yes</p>", who="bob"),
-        page("<p>Parked: Yes</p>", uid="99"),
-        '<a href="logout.php">Logout</a><p>Parked: Yes</p>',
-        '<form action="login.php"><input type="password"></form><h1>alice</h1><p>Parked: Yes</p>',
-    ],
-)
-def test_unverified_parked_is_never_carried_to_next_page(monkeypatch, html):
-    result = read_pages(monkeypatch, html, page("<p>Last Login: Today</p>"))
-    assert result == profile.ProfileResult(
-        TODAY, profile.MESSAGE_OK, None, TODAY.isoformat()
+def test_parked_field_is_ignored_and_result_has_no_parked_state(monkeypatch):
+    html = page(
+        "<tr><th>封存状态</th><td>已封存</td></tr>"
+        "<tr><th>最近动向</th><td>2026-12-13 09:30:00</td></tr>"
     )
-    assert result.parked is None
+    result = read_pages(monkeypatch, html)
+    assert result.day == date(2026, 12, 13) and result.at == "2026-12-13 09:30:00"
+    assert set(result.__dataclass_fields__) == {"day", "message", "at"}
 
 
-def test_parked_without_date_and_conflicting_fallback(monkeypatch):
-    first = page("<p>账号封存：未封存</p>")
+def test_dynamic_profile_page_reports_specific_message(monkeypatch):
+    html = page('<div id="app"></div>')
+    result = read_pages(monkeypatch, html)
+    assert result.day is None and result.message == profile.MESSAGE_DYNAMIC
+
+
+def test_unverified_page_is_not_carried_to_next_page(monkeypatch):
+    wrong = page("<p>最近动向：2026-12-13</p>", who="bob", uid="99")
+    result = read_pages(monkeypatch, wrong, page("<p>Last Login: Today</p>"))
+    assert result == profile.ProfileResult(
+        day=TODAY, message=profile.MESSAGE_OK, at=TODAY.isoformat()
+    )
+
+
+def test_missing_date_and_fallback_pages(monkeypatch):
+    first = page("")
     result = read_pages(monkeypatch, first)
     assert result.day is None and result.message == profile.MESSAGE_NO_DATE
-    assert result.parked is False
-    assert len(FakeHTTP.calls) == 3
     result = read_pages(monkeypatch, first, page("<p>Last Login: Today</p>"))
-    assert result.day == TODAY and result.parked is False
-    other = page("<p>Parked: Yes</p><p>Last Login: Today</p>")
-    result = read_pages(monkeypatch, first, other)
-    assert result.day == TODAY and result.parked is None
-    assert len(FakeHTTP.calls) == 2
+    assert result.day == TODAY and result.message == profile.MESSAGE_OK
 
 
 def test_profile_failures_report_safe_messages(monkeypatch):
+    FakeHTTP.calls = []
+    FakeHTTP.responses = []
+    monkeypatch.setattr(profile, "RequestUtils", FakeHTTP)
     assert (
         profile.read_last_login(site(""), "42", "alice", TODAY).message
         == profile.MESSAGE_NO_COOKIE
@@ -387,19 +361,19 @@ def test_profile_failures_report_safe_messages(monkeypatch):
         profile.read_last_login(http_site, "42", "alice", TODAY).message
         == profile.MESSAGE_NOT_SECURE
     )
+    assert FakeHTTP.calls[0] == ("https://one.invalid/userdetails.php?id=42", False)
     no_account = profile.read_last_login(site(), "", "", TODAY)
     assert no_account.message == profile.MESSAGE_NO_ACCOUNT
 
     FakeHTTP.calls = []
     FakeHTTP.responses = []
-    monkeypatch.setattr(profile, "RequestUtils", FakeHTTP)
     assert (
         profile.read_last_login(site(), "42", "", TODAY).message
         == profile.MESSAGE_UNAVAILABLE
     )
 
     login = '<form action="login.php"><input type="password"></form>'
-    FakeHTTP.responses = [FakeResponse(200, login), FakeResponse(200, login)]
+    FakeHTTP.responses = [FakeResponse(200, login)] * 4
     assert (
         profile.read_last_login(site(), "42", "", TODAY).message
         == profile.MESSAGE_LOGGED_OUT
@@ -407,7 +381,7 @@ def test_profile_failures_report_safe_messages(monkeypatch):
 
     redirect = FakeResponse(302)
     redirect.headers = {"Location": "login.php?returnto=userdetails.php"}
-    FakeHTTP.responses = [redirect, redirect, redirect]
+    FakeHTTP.responses = [redirect] * 4
     assert (
         profile.read_last_login(site(), "42", "alice", TODAY).message
         == profile.MESSAGE_LOGGED_OUT
@@ -417,12 +391,8 @@ def test_profile_failures_report_safe_messages(monkeypatch):
         FakeResponse(
             200,
             page("<tr><td>最近登录</td><td>2026-12-13</td></tr>", who="bob", uid="99"),
-        ),
-        FakeResponse(
-            200,
-            page("<tr><td>最近登录</td><td>2026-12-13</td></tr>", who="bob", uid="99"),
-        ),
-    ]
+        )
+    ] * 4
     assert (
         profile.read_last_login(site(), "42", "alice", TODAY).message
         == profile.MESSAGE_MISMATCH
@@ -430,7 +400,7 @@ def test_profile_failures_report_safe_messages(monkeypatch):
 
     FakeHTTP.responses = [
         FakeResponse(200, page("<tr><td>最近登录</td><td>Never</td></tr>"))
-    ] * 2
+    ] * 4
     assert (
         profile.read_last_login(site(), "42", "alice", TODAY).message
         == profile.MESSAGE_NO_DATE
@@ -448,14 +418,14 @@ def test_profile_failures_report_safe_messages(monkeypatch):
 
 
 def harness(monkeypatch):
-    cfg = {
-        "retention": True,
-        "retention_notify": True,
-        "retention_rules": {"1": {"days": 30}},
-    }
+    cfg = {"retention": True, "retention_notify": True}
     instance = plugin.SiteInsights()
     instance.init_plugin(cfg)
     storage = {}
+    fixed = plugin_now().replace(
+        year=2026, month=12, day=14, hour=9, minute=0, second=0, microsecond=0
+    )
+    monkeypatch.setattr(plugin, "plugin_now", lambda: fixed)
     monkeypatch.setattr(
         instance, "get_data", lambda key, plugin_id=None: storage.get(key)
     )
@@ -463,22 +433,44 @@ def harness(monkeypatch):
         instance, "save_data", lambda key, value: storage.__setitem__(key, value)
     )
     monkeypatch.setattr(instance, "post_message", Mock())
+    host_site = SimpleNamespace(
+        id=1,
+        is_active=True,
+        domain="one.invalid",
+        name="站点 1",
+        url="https://one.invalid/",
+        cookie="c=1",
+        ua="ua",
+        proxy=False,
+    )
+    monkeypatch.setattr(
+        plugin, "SiteOper", lambda: SimpleNamespace(get=lambda _: host_site)
+    )
+    monkeypatch.setattr(
+        plugin,
+        "read_official",
+        Mock(return_value=Official(normal_days=60, exempt_min_level="Nexus Master")),
+    )
+    monkeypatch.setattr(instance, "_refresh_host_userdata", Mock(return_value=True))
     site_snapshot = Site(
         id="1", name="站点 1", reachable=True, checked_at="2026-12-14 10:00:00"
     )
     site_snapshot._account = "private1"
     site_snapshot._userid = "42"
     site_snapshot._username = "alice"
+    site_snapshot._policy_key = fingerprint("1", "one.invalid")
     data = Snapshot(today=TODAY.isoformat(), sites=[site_snapshot])
     monkeypatch.setattr(plugin, "collect", lambda *_: data)
+    monkeypatch.setattr(
+        plugin,
+        "collect_site",
+        lambda cfg, sid, *a, **k: data.sites[0] if sid == 1 else None,
+    )
     return instance, data, storage, cfg
 
 
-def test_profile_preferred_over_manual_and_refresh_persists(monkeypatch):
+def test_profile_is_only_date_source_and_refresh_persists(monkeypatch):
     instance, _, storage, _ = harness(monkeypatch)
-    host_site = SimpleNamespace(is_active=True, domain="one.invalid")
-    oper = SimpleNamespace(get=lambda site_id: host_site)
-    monkeypatch.setattr(plugin, "SiteOper", lambda: oper)
     read = Mock(
         return_value=profile.ProfileResult(
             day=date(2026, 12, 10), message=profile.MESSAGE_OK
@@ -488,36 +480,24 @@ def test_profile_preferred_over_manual_and_refresh_persists(monkeypatch):
     storage["retention-dates"] = {"private1": {"manual": "2026-12-01"}}
 
     before = instance.snapshot(None).sites[0].retention
-    assert before.source == "手动确认" and before.remaining == 17
+    assert before.state == "pending" and not before.last
     response = instance.refresh_login(None, ProfileRefreshRequest(site_id="1"))
     assert response.saved and response.last_login == "2026-12-10"
     assert response.message == profile.MESSAGE_OK
-    read.assert_called_once_with(host_site, "42", "alice", TODAY)
-    assert storage["retention-dates"]["private1"]["profile"] == "2026-12-10"
-    assert storage["retention-dates"]["private1"]["manual"] == "2026-12-01"
-    assert "signin" not in storage["retention-dates"]["private1"]
+    read.assert_called_once()
+    record = storage["retention-dates"]["private1"]
+    assert record["profile"] == "2026-12-10"
+    assert "manual" not in record and "signin" not in record
 
     after = instance.snapshot(None).sites[0].retention
-    assert (
-        after.source == "站点个人中心"
-        and after.due == "2027-01-09"
-        and after.remaining == 26
-    )
-    # 手动补录作为兜底，可覆盖个人中心记录，下次读取会再次以个人中心为准。
-    manual = instance.confirm_login(
-        None, Confirmation(site_id="1", day=date(2026, 12, 12), revision=after.revision)
-    )
-    assert manual.saved
-    assert "profile" not in storage["retention-dates"]["private1"]
-    assert instance.snapshot(None).sites[0].retention.source == "手动确认"
+    assert after.source == "站点个人中心"
+    assert after.state == "ok" and after.elapsed == 4 and after.threshold == 20
+    assert after.last == "2026-12-10"
+    assert after.label == "未保号 · 距上次动向已过 4 天"
 
 
 def test_refresh_login_rejects_account_change_and_keeps_old_dates(monkeypatch):
     instance, data, storage, _ = harness(monkeypatch)
-    host_site = SimpleNamespace(is_active=True, domain="one.invalid")
-    monkeypatch.setattr(
-        plugin, "SiteOper", lambda: SimpleNamespace(get=lambda _: host_site)
-    )
     monkeypatch.setattr(
         plugin,
         "read_last_login",
@@ -536,21 +516,11 @@ def test_refresh_login_rejects_account_change_and_keeps_old_dates(monkeypatch):
 
 
 def test_profile_endpoint_reads_caches_and_refreshes(monkeypatch):
-    instance, data, storage, _ = harness(monkeypatch)
-    host_site = SimpleNamespace(is_active=True, domain="one.invalid")
-    monkeypatch.setattr(
-        plugin, "SiteOper", lambda: SimpleNamespace(get=lambda _: host_site)
-    )
-    monkeypatch.setattr(
-        plugin,
-        "collect_site",
-        lambda cfg, sid, *a, **k: data.sites[0] if sid == 1 else None,
-    )
+    instance, _data, storage, _ = harness(monkeypatch)
     read = Mock(
         return_value=profile.ProfileResult(
             day=TODAY,
             message=profile.MESSAGE_OK,
-            parked=False,
             at=f"{TODAY.isoformat()} 09:30:00",
         )
     )
@@ -559,7 +529,7 @@ def test_profile_endpoint_reads_caches_and_refreshes(monkeypatch):
     assert first.ok and first.updated
     assert first.last_login == TODAY.isoformat()
     assert first.last_at == f"{TODAY.isoformat()} 09:30:00"
-    assert first.parked is False
+    assert "parked" not in first.model_dump()
     assert storage["retention-dates"]["private1"]["profile_at"] == first.last_at
     cached = instance.profile(None, 1)
     assert not cached.updated and cached.last_at == first.last_at
@@ -571,10 +541,6 @@ def test_profile_endpoint_reads_caches_and_refreshes(monkeypatch):
 
 def test_refresh_login_normalizes_optional_host_site_and_fails_safe(monkeypatch):
     instance, _, storage, cfg = harness(monkeypatch)
-    host_site = SimpleNamespace(is_active=True, domain="one.invalid")
-    monkeypatch.setattr(
-        plugin, "SiteOper", lambda: SimpleNamespace(get=lambda _: host_site)
-    )
     monkeypatch.setattr(
         plugin,
         "read_last_login",
@@ -583,15 +549,15 @@ def test_refresh_login_normalizes_optional_host_site_and_fails_safe(monkeypatch)
     response = instance.refresh_login(None, ProfileRefreshRequest(site_id="1"))
     assert not response.saved and response.message == profile.MESSAGE_NO_DATE
     assert "retention-dates" not in storage
-    cfg["retention_rules"]["1"]["enabled"] = False
+    cfg["retention_rules"] = {"1": {"enabled": False}}
     instance.init_plugin(cfg)
     assert not instance.refresh_login(None, ProfileRefreshRequest(site_id="1")).saved
     instance.init_plugin({**cfg, "retention": False})
     assert not instance.refresh_login(None, ProfileRefreshRequest(site_id="1")).saved
 
 
-def test_reminder_reads_profile_before_alert_and_skips_same_day(monkeypatch):
-    instance, data, storage, _ = harness(monkeypatch)
+def test_reminder_refreshes_profile_before_each_alert_and_dedups_same_day(monkeypatch):
+    instance, _data, storage, _ = harness(monkeypatch)
     reads = []
 
     def read_profile(self, site_id, userid, username, today):
@@ -605,16 +571,14 @@ def test_reminder_reads_profile_before_alert_and_skips_same_day(monkeypatch):
     job["func"](**job["func_kwargs"])
     assert reads == ["1"]
     assert storage["retention-dates"]["private1"]["profile"] == "2026-11-17"
-    assert "剩余 3 天" in instance.post_message.call_args.kwargs["text"]
-    storage["retention-dates"]["private1"]["profile_checked_at"] = (
-        data.today + "T09:00:00+00:00"
-    )
+    text = instance.post_message.call_args.kwargs["text"]
+    assert "未保号" in text and "距上次动向已过 27 天" in text
     job["func"](**job["func_kwargs"])
-    assert reads == ["1"]
+    assert reads == ["1", "1"]
     assert instance.post_message.call_count == 1
 
 
-def test_background_prewarms_profile_cache_without_notifications(monkeypatch):
+def test_background_refreshes_profile_without_notifications(monkeypatch):
     instance, _, storage, cfg = harness(monkeypatch)
     instance.init_plugin({**cfg, "retention_notify": False})
     reads = []
@@ -631,33 +595,44 @@ def test_background_prewarms_profile_cache_without_notifications(monkeypatch):
     assert storage["retention-dates"]["private1"]["profile"] == "2026-11-17"
     instance.post_message.assert_not_called()
     job["func"](**job["func_kwargs"])
-    assert reads == ["1"]
+    assert reads == ["1", "1"]
+    instance.post_message.assert_not_called()
 
 
 def test_evaluate_profile_precedence_and_future_fallback():
-    rule = Rule(days=30)
+    rule = Rule()
     record = {"profile": "2026-12-12", "manual": "2026-12-01"}
-    status = evaluate(rule, TODAY, DAYS, "a", "User", record)
-    assert status.source == "站点个人中心" and status.remaining == 28
-    assert status.last == "2026-12-12"
+    status = evaluate(rule, TODAY, 20, "a", "User", record)
+    assert status.source == "站点个人中心" and status.elapsed == 2
+    assert status.last == "2026-12-12" and status.state == "ok"
     fallback = evaluate(
         rule,
         TODAY,
-        DAYS,
+        20,
         "a",
         "User",
         {"profile": "2027-01-01", "manual": "2026-12-01"},
     )
-    assert fallback.source == "手动确认" and fallback.remaining == 17
+    assert fallback.state == "pending" and fallback.elapsed is None
+    assert not fallback.last
     ignored = evaluate(
         rule,
         TODAY,
-        DAYS,
+        20,
         "a",
         "User",
         {"profile": "2026-12-12", "signin": "2026-12-14"},
     )
     assert ignored.source == "站点个人中心" and ignored.last == "2026-12-12"
+    stamped = evaluate(
+        rule,
+        TODAY,
+        20,
+        "a",
+        "User",
+        {"profile": "2026-12-12", "profile_at": "2026-12-12 08:00:00"},
+    )
+    assert stamped.last_at == "2026-12-12 08:00:00"
 
 
 def test_http_site_upgrades_to_https_for_read_only_profile(monkeypatch):
@@ -671,3 +646,58 @@ def test_http_site_upgrades_to_https_for_read_only_profile(monkeypatch):
     result = profile.read_last_login(http_site, "42", "alice", TODAY)
     assert result.day == date(2026, 12, 13) and result.message == profile.MESSAGE_OK
     assert FakeHTTP.calls == [("https://one.invalid/userdetails.php?id=42", False)]
+
+
+def _fake_http(monkeypatch, *responses):
+    monkeypatch.setattr(profile, "RequestUtils", FakeHTTP)
+    FakeHTTP.responses = [FakeResponse(status, text) for status, text in responses]
+    FakeHTTP.calls = []
+    return FakeHTTP
+
+
+def test_profile_template_preferred_over_defaults(monkeypatch):
+    template_page = page("<tr><th>最近登录</th><td>2026-12-10</td></tr>")
+    default_page = page("<tr><th>最近登录</th><td>2026-12-12</td></tr>")
+    http = _fake_http(monkeypatch, (200, template_page), (200, default_page))
+    result = profile.read_last_login(
+        site(), "42", "alice", TODAY, profile_template="/profile/{uid}"
+    )
+    assert result.day == date(2026, 12, 10)
+    assert http.calls[0] == ("https://one.invalid/profile/42", False)
+
+
+def test_profile_template_404_falls_back_to_defaults(monkeypatch):
+    http = _fake_http(
+        monkeypatch,
+        (404, ""),
+        (200, page("<tr><th>最近登录</th><td>2026-12-11</td></tr>")),
+    )
+    result = profile.read_last_login(
+        site(), "42", "alice", TODAY, profile_template="/profile/{uid}"
+    )
+    assert result.day == date(2026, 12, 11)
+    assert http.calls[0] == ("https://one.invalid/profile/42", False)
+
+
+def test_defaults_fail_then_homepage_link_discovered(monkeypatch):
+    home = '<html><body><a href="profile/42">个人中心</a></body></html>'
+    http = _fake_http(
+        monkeypatch,
+        (404, ""),
+        (404, ""),
+        (404, ""),
+        (200, home),
+        (200, page("<tr><th>最近登录</th><td>2026-12-09</td></tr>")),
+    )
+    result = profile.read_last_login(site(), "42", "alice", TODAY)
+    assert result.day == date(2026, 12, 9)
+    assert ("https://one.invalid/", False) in http.calls
+    assert ("https://one.invalid/profile/42", False) in http.calls
+
+
+def test_conflicting_login_dates_return_none(monkeypatch):
+    html = page(
+        "<tr><th>最近登录</th><td>2026-12-12</td></tr>"
+        "<tr><th>Last Login</th><td>2026-12-11</td></tr>"
+    )
+    assert profile.parse_last_login(html, TODAY, "42", "alice") is None

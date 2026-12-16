@@ -96,6 +96,10 @@ const info: LevelInfo = {
   seed_points: 834673.6,
   seed_points_at: '2026-12-16',
   message: '',
+  join_time: '2025-06-23',
+  bonus_per_hour: 48,
+  seeding_bonus_per_hour: 2,
+  progress: null,
 };
 
 function mountDialog(data: Partial<LevelInfo> = {}) {
@@ -137,6 +141,37 @@ describe('等级信息弹窗', () => {
       expect(get).toHaveBeenLastCalledWith('plugin/SiteInsights/level?site_id=1&refresh=true');
     } finally {
       wrapper.unmount();
+    }
+  });
+
+  it('后端进度存在时展示下一等级缺口、预计时间与备选条件', async () => {
+    const { wrapper } = mountDialog({
+      progress: {
+        next_level: 'Elite User',
+        met: false,
+        unmet: { seed_points: 400, weeks: 'unknown' },
+        alternative_unmet: [{ download: 1000 }],
+        estimated_days: 1.7,
+        message: '部分条件缺少数据，暂无法完整计算。',
+      },
+    });
+    await flushPromises();
+    try {
+      const dialog = wrapper.get('[role="dialog"]');
+      expect(dialog.text()).toContain('下一等级 · Elite User');
+      expect(dialog.text()).toContain('做种积分 400');
+      expect(dialog.text()).toContain('注册时长 未知');
+      expect(dialog.text()).toContain('方案 1');
+      expect(dialog.text()).toContain('预计还需约 1.7 天');
+    } finally {
+      wrapper.unmount();
+    }
+    const withoutProgress = mountDialog();
+    await flushPromises();
+    try {
+      expect(withoutProgress.wrapper.find('.si-level-progress').exists()).toBe(false);
+    } finally {
+      withoutProgress.wrapper.unmount();
     }
   });
 
@@ -249,7 +284,6 @@ describe('等级入口', () => {
             checked_at: '',
             last_login: '',
             last_at: '',
-            parked: null,
           };
         }
         return { today, sites: [site], profile: null };

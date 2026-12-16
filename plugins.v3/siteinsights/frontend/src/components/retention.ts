@@ -1,21 +1,13 @@
 import type { Retention, Site } from '../model';
 
 export const stateLabels = {
-  overdue: '已逾期',
-  today: '今日到期',
-  soon: '即将到期',
+  overdue: '未保号',
+  ok: '未保号',
   pending: '待确认',
-  ok: '正常',
-  exempt: '已豁免',
+  exempt: '已保号',
   unconfigured: '未配置',
   disabled: '已停用',
 } satisfies Record<Retention['state'], string>;
-
-export function retentionTone(state: Retention['state']) {
-  if (state === 'overdue' || state === 'today') return 'si-neg';
-  if (state === 'soon' || state === 'pending') return 'si-warn';
-  return state === 'ok' ? 'si-pos' : 'si-muted';
-}
 
 export function ruleLink(raw: string) {
   try {
@@ -26,20 +18,14 @@ export function ruleLink(raw: string) {
   }
 }
 
-export function retentionLabel(r: Retention, privacy?: boolean) {
-  return privacy || !r.label ? stateLabels[r.state] : r.label;
-}
-
-// 只按快照给出的状态排序，不用浏览器日期重新计算到期日。
+// 只按快照给出的状态排序，不用浏览器日期重新计算天数。
 const priority = {
   overdue: 0,
-  today: 1,
-  soon: 2,
-  pending: 3,
-  ok: 4,
-  exempt: 5,
-  unconfigured: 6,
-  disabled: 7,
+  pending: 1,
+  ok: 2,
+  exempt: 3,
+  unconfigured: 4,
+  disabled: 5,
 };
 export function urgentFirst(a: Site, b: Site) {
   const left = a.retention,
@@ -47,11 +33,15 @@ export function urgentFirst(a: Site, b: Site) {
   if (!left || !right) return Number(!!right) - Number(!!left);
   return (
     priority[left.state] - priority[right.state] ||
-    (left.remaining ?? Infinity) - (right.remaining ?? Infinity) ||
+    (right.elapsed ?? -1) - (left.elapsed ?? -1) ||
     0
   );
 }
 
+export function notExempt(s: Site) {
+  return !!s.retention && (s.retention.state === 'overdue' || s.retention.state === 'ok');
+}
+
 export function needsLogin(s: Site) {
-  return !!s.retention && priority[s.retention.state] <= priority.soon;
+  return s.retention?.state === 'overdue';
 }

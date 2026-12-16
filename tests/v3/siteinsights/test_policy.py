@@ -6,7 +6,7 @@ import pytest
 from app.plugins import siteinsights as plugin
 from app.plugins.siteinsights.clock import plugin_now
 from app.plugins.siteinsights.official import Evidence, Official
-from app.plugins.siteinsights.policy import RuleCache, assess
+from app.plugins.siteinsights.policy import RuleCache, assess, save_profile
 from app.plugins.siteinsights.retention import RuleRefreshRequest, fingerprint
 from app.plugins.siteinsights.retention_profile import ProfileResult
 from app.plugins.siteinsights.statistics import Preferences, Site, Snapshot
@@ -18,9 +18,7 @@ REQUEST = RuleRefreshRequest(site_id="1")
 def rules(**changes):
     return Official(
         normal_days=60,
-        parked_days=200,
         exempt_min_level="Nexus Master",
-        parked_exempt_min_level="Extreme User",
         zero_days=7,
         sources=[Evidence(title="站规", url="https://one.invalid/rules.php")],
         **changes,
@@ -37,65 +35,107 @@ def station(level="User"):
     return site
 
 
+def profile(days_ago: int) -> dict[str, str]:
+    return {"profile": (TODAY - timedelta(days=days_ago)).isoformat()}
+
+
 @pytest.mark.parametrize(
-    "level,parked,expected",
+    "level,expected_state,expected_elapsed",
     [
-        ("User", "no", 60),
-        ("User", "yes", 200),
-        ("Extreme User", "", 60),
-        ("Extreme User", "no", 60),
-        ("Extreme User", "yes", None),
-        ("Nexus Master", "", None),
-        ("", "no", 60),
-        ("Unknown Rank", "yes", 200),
+        ("User", "overdue", 25),
+        ("Extreme User", "overdue", 25),
+        ("Nexus Master", "exempt", None),
+        ("", "overdue", 25),
+        ("Unknown Rank", "overdue", 25),
     ],
 )
-def test_condition_matrix(level, parked, expected):
+def test_condition_matrix(level, expected_state, expected_elapsed):
     cache = RuleCache(rules=rules(), verified=TODAY)
-    record = {
-        "manual": TODAY.isoformat(),
-        "parked": parked,
-        "parked_at": TODAY.isoformat(),
-    }
+    record = {**profile(25), "parked": "yes", "parked_at": TODAY.isoformat()}
     status = assess(
         station(level), TODAY, Preferences(retention_community=True), record, cache
     )
-    assert status.remaining == expected
-    assert (status.state == "exempt") == (expected is None)
+    assert status.state == expected_state
+    assert status.elapsed == expected_elapsed
     assert status.policy_source == "站点官方规则"
+
+
+@pytest.mark.parametrize(
+    "days_ago,threshold,expected",
+    [(19, 20, "ok"), (20, 20, "overdue"), (25, 30, "ok"), (30, 30, "overdue")],
+)
+def test_notify_threshold_boundary(days_ago, threshold, expected):
+    cache = RuleCache(rules=rules(), verified=TODAY)
+    cfg = Preferences(retention_notify_days=threshold)
+    status = assess(station(), TODAY, cfg, profile(days_ago), cache)
+    assert status.state == expected
+    assert status.elapsed == days_ago and status.threshold == threshold
+    assert status.label == f"未保号 · 距上次动向已过 {days_ago} 天"
+
+
+def test_missing_profile_date_is_pending_and_ignores_manual_override():
+    cache = RuleCache(rules=rules(), verified=TODAY)
+    record = {"manual": TODAY.isoformat(), "profile_at": TODAY.isoformat()}
+    status = assess(station(), TODAY, Preferences(), record, cache)
+    assert status.state == "pending" and status.elapsed is None
+    assert "最近动向" in status.reason
 
 
 def test_conservative_precedence_freshness_and_privacy():
     official = rules(levels=["User", "Extreme User", "Insane User", "Nexus Master"])
     cache = RuleCache(rules=official, verified=TODAY)
-    site = station("Insane User")
-    record = {
-        "profile": TODAY.isoformat(),
-        "parked": "yes",
-        "parked_at": TODAY.isoformat(),
-    }
+    site = station("Nexus Master")
+    site._community_levels = ["Insane User"]
+    record = profile(25)
 
     def status(**cfg):
         return assess(site, TODAY, Preferences(**cfg), record, cache)
 
     assert status().state == "exempt"
-    assert status(retention_rules={"1": {"days": 15}}).days == 15
-    assert (
-        status(retention_rules={"1": {"days": 15, "periods": {"Insane User": 9}}}).days
-        == 9
-    )
+    assert status(retention_notify_days=30).threshold == 30
+    site._retention_level = "Insane User"
+    assert status().state == "overdue"
+    assert status(retention_notify_days=30).state == "ok"
+    assert status(retention_rules={"1": {"exempt": ["Insane User"]}}).state == "exempt"
+    assert status(retention_rules={"1": {"exempt": ["User"]}}).state == "overdue"
     official.conflict = True
     assert status().state != "exempt" and "冲突" in status().policy_note
     assert status(retention_rules={"1": {"exempt": ["Insane User"]}}).state == "exempt"
     official.conflict = False
-    record["parked_at"] = (TODAY - timedelta(days=1)).isoformat()
-    assert status().days == 60 and status().parked is None
     assert "one.invalid" not in status(privacy=True).model_dump_json()
-    cache.update(None, TODAY)
-    assert status().days == 30 and status().official == official
-    assert "读取失败" in status().policy_note
+    cache.update(None, TODAY, reason="读取失败")
+    assert status().state != "exempt" and "读取失败" in status().policy_note
+    assert "已保留" in status().policy_note
+    assert status(privacy=True).official is None
+    assert "读取失败" in status(privacy=True).policy_note
     cache.update(Official(normal_days=12), TODAY)
-    assert status().days == 12 and "变更" in status().policy_note
+    assert "变更" in status().policy_note
+
+
+def test_save_profile_keeps_baseline_for_self_induced_refresh():
+    record = {"profile": "2026-12-10", "profile_at": "2026-12-10 08:00:00"}
+    checked = "2026-12-15T13:00:00+08:00"
+    # 站点在插件读取个人中心时把最近动向刷新为当前时间，应保留此前真实基线。
+    result = ProfileResult(day=TODAY, at="2026-12-15 13:00:01")
+    assert save_profile(record, result, checked) is False
+    assert record["profile"] == "2026-12-10"
+    assert record["profile_checked_at"] == checked
+    # 更早的日期不会覆盖基线。
+    older = ProfileResult(day=date(2026, 12, 9), at="2026-12-09 08:00:00")
+    assert save_profile(record, older, checked) is False
+    assert record["profile"] == "2026-12-10"
+    # 与上次核验时间相邻的最近动向同样视为自访问。
+    record = {"profile": "2026-12-10", "profile_checked_at": "2026-12-15 12:00:00"}
+    adjacent = ProfileResult(day=TODAY, at="2026-12-15 12:00:30")
+    assert save_profile(record, adjacent, checked) is False
+    assert record["profile"] == "2026-12-10"
+    # 真实的更晚日期会推进基线。
+    real = ProfileResult(day=date(2026, 12, 14), at="2026-12-14 20:00:00")
+    record = {"profile": "2026-12-10", "profile_checked_at": "2026-12-15 09:00:00"}
+    assert save_profile(record, real, checked) is True
+    assert record["profile"] == "2026-12-14"
+    assert record["profile_at"] == "2026-12-14 20:00:00"
+    assert "manual" not in record and "signin" not in record
 
 
 def test_failed_check_preserves_old_rules_and_hides_diagnostic_in_privacy():
@@ -112,13 +152,14 @@ def test_failed_check_preserves_old_rules_and_hides_diagnostic_in_privacy():
     )
     site = station("Nexus Master")
     site._community_levels = ["Nexus Master"]
+    record = profile(10)
 
     def status(**cfg):
         return assess(
-            site, TODAY, Preferences(retention_community=True, **cfg), {}, cache
+            site, TODAY, Preferences(retention_community=True, **cfg), record, cache
         )
 
-    assert status().state != "exempt" and status().days == 30
+    assert status().state == "ok" and status().elapsed == 10
     assert reason in status().policy_note and "已保留" in status().policy_note
     private = status(privacy=True)
     assert "读取失败" in private.policy_note and "403" not in private.model_dump_json()
@@ -174,11 +215,32 @@ def runtime(monkeypatch):
     store = {}
     site = station()
     data = Snapshot(today=TODAY.isoformat(), sites=[site])
-    host = SimpleNamespace(is_active=True, domain="one.invalid")
+    host = SimpleNamespace(
+        id=1,
+        is_active=True,
+        domain="one.invalid",
+        name="一站",
+        url="https://one.invalid/",
+    )
     read = Mock(return_value=rules())
-    monkeypatch.setattr(plugin, "SiteOper", lambda: SimpleNamespace(get=lambda _: host))
+    fixed = plugin_now().replace(
+        year=2026, month=12, day=15, hour=13, minute=0, second=0, microsecond=0
+    )
+    monkeypatch.setattr(plugin, "plugin_now", lambda: fixed)
+    monkeypatch.setattr(
+        plugin,
+        "SiteOper",
+        lambda: SimpleNamespace(get=lambda _: host, list_active=lambda: [host]),
+    )
     monkeypatch.setattr(plugin, "read_official", read)
     monkeypatch.setattr(plugin, "collect", lambda *_: data)
+    monkeypatch.setattr(
+        plugin,
+        "collect_site",
+        lambda cfg, sid, days=1, now=None: (
+            data.sites[0] if str(sid) == data.sites[0].id else None
+        ),
+    )
     monkeypatch.setattr(
         instance, "get_data", lambda key, plugin_id=None: store.get(key)
     )
@@ -189,6 +251,7 @@ def runtime(monkeypatch):
     monkeypatch.setattr(
         instance, "_read_site_profile", Mock(return_value=ProfileResult())
     )
+    monkeypatch.setattr(instance, "_refresh_host_userdata", Mock(return_value=True))
     return instance, data, read, store
 
 
@@ -205,43 +268,68 @@ def test_default_collection_without_notifications_and_manual_refresh(runtime):
     run(instance)
     run(instance)
     read.assert_called_once()
-    assert instance.snapshot(None).sites[0].retention.days == 60
+    status = instance.snapshot(None).sites[0].retention
+    assert status.state == "pending" and status.official.normal_days == 60
     assert not instance.refresh_login(None, REQUEST).saved
     read.assert_called_once()
     read.return_value = None
     assert not instance.refresh_rules(None, REQUEST).saved
-    assert instance.snapshot(None).sites[0].retention.official.normal_days == 60
+    status = instance.snapshot(None).sites[0].retention
+    assert status.official.normal_days == 60 and "读取失败" in status.policy_note
     assert "retention-dates" not in store
     data.today = (TODAY + timedelta(days=1)).isoformat()
     read.return_value = Official(normal_days=14)
     run(instance)
-    assert instance.snapshot(None).sites[0].retention.days == 14
+    status = instance.snapshot(None).sites[0].retention
+    assert status.official.normal_days == 14 and "变更" in status.policy_note
     instance.post_message.assert_not_called()
     assert read.call_count == 3
 
 
-def test_account_isolated_parking_and_zero_notice(runtime):
+def test_account_isolated_profile_and_zero_notice(runtime):
     instance, data, _, _ = runtime
     instance.init_plugin({"retention": True, "retention_notify": True})
     today = plugin_now().date()
     data.today = today.isoformat()
     site = data.sites[0]
-    site._retention_level = "Extreme User"
+    site._retention_level = "User"
     site._zero_since = data.today
-    instance._read_site_profile.return_value = ProfileResult(day=today, parked=True)
-    assert instance.refresh_login(None, REQUEST).saved
-    assert instance.snapshot(None).sites[0].retention.state == "exempt"
+    last = today - timedelta(days=25)
+    instance._read_site_profile.return_value = ProfileResult(
+        day=last, at=f"{last.isoformat()} 10:00:00"
+    )
     run(instance)
     run(instance)
     instance.post_message.assert_called_once()
-    assert "新户流量 0" in instance.post_message.call_args.kwargs["text"]
+    text = instance.post_message.call_args.kwargs["text"]
+    assert "新户流量 0" in text and "未保号" in text
+    assert "距上次动向已过 25 天" in text
     due = (today + timedelta(days=7)).strftime("%m-%d")
-    assert f"{due} 前核实分享率流量" in instance.post_message.call_args.kwargs["text"]
+    assert f"{due} 前核实分享率流量" in text
+    assert instance._read_site_profile.call_count == 2
+    assert instance.snapshot(None).sites[0].retention.state == "overdue"
     site._account = "changed"
     status = instance.snapshot(None).sites[0].retention
-    assert status.parked is None and status.days == 60 and not status.last
+    assert status.state == "pending" and status.elapsed is None and not status.last
     site._policy_key = fingerprint(site.id, "other.invalid")
     assert instance.snapshot(None).sites[0].retention.official is None
+
+
+def test_exempt_site_is_not_notified(runtime):
+    instance, data, _, _ = runtime
+    instance.init_plugin({"retention": True, "retention_notify": True})
+    today = plugin_now().date()
+    data.today = today.isoformat()
+    site = data.sites[0]
+    site._retention_level = "Nexus Master"
+    last = today - timedelta(days=40)
+    instance._read_site_profile.return_value = ProfileResult(
+        day=last, at=f"{last.isoformat()} 10:00:00"
+    )
+    run(instance)
+    instance.post_message.assert_not_called()
+    status = instance.snapshot(None).sites[0].retention
+    assert status.state == "exempt" and status.label == "已保号"
 
 
 def test_auto_refresh_without_account_respects_daily_cache(runtime):
@@ -255,7 +343,7 @@ def test_auto_refresh_without_account_respects_daily_cache(runtime):
     assert instance.refresh_rules(None, REQUEST).saved
     assert read.call_count == 2
     status = instance.snapshot(None).sites[0].retention
-    assert status.state == "pending" and status.days == 60
+    assert status.state == "pending" and status.official.normal_days == 60
 
 
 def test_paused_reload_and_stop_do_not_write(runtime):

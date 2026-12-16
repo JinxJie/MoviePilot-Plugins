@@ -22,7 +22,7 @@ const emit = defineEmits<{ open: [id: string]; level: [id: string]; close: []; r
     @close="emit('close')"
   >
     <template #subtitle>
-      全部 {{ props.sites.length }} 站 · 最近动向读取自站点个人中心，今日签到以站点为准。
+      全部 {{ props.sites.length }} 站 · 最近动向读取自站点个人中心；今日签到只读核验，不执行签到。
     </template>
     <SiteStatus
       mode="dialog"

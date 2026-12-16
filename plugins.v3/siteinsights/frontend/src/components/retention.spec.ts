@@ -7,16 +7,24 @@ import { settings, type Config, type Entry, type Retention, type Site } from '..
 
 const today = '2026-12-14';
 function retention(state: Retention['state'], extra = {}) {
+  const elapsed = state === 'exempt' ? 0 : state === 'pending' ? null : 5;
+  const label =
+    state === 'exempt'
+      ? '已保号'
+      : state === 'pending'
+        ? '待确认'
+        : state === 'disabled'
+          ? '已停用'
+          : `未保号 · 距上次动向已过 ${elapsed} 天`;
   return {
     state,
-    days: 30,
-    remaining: state === 'overdue' ? -2 : 5,
+    elapsed,
+    threshold: 20,
     last: '2026-11-14',
-    due: '2026-12-15',
-    source: '站规',
+    last_at: '2026-11-14 09:00:00',
+    source: '站点个人中心',
     reason: '按当前规则判定',
-    revision: state === 'pending' ? '' : 'r1',
-    label: state === 'overdue' ? '已逾期' : '正常',
+    label,
     ...extra,
   } as NonNullable<Site['retention']>;
 }
@@ -41,19 +49,25 @@ function baseConfig(overrides: Partial<Config> = {}) {
     retention: true,
     retention_notify: true,
     retention_time: '08:30',
-    retention_days: [7, 3, 1],
+    retention_notify_days: 20,
     ...overrides,
   });
 }
 
 describe('保号总览和配置', () => {
-  it('按保号状态统计筛选并将逾期、今日和临期排在前面', async () => {
+  it('按保号状态统计筛选并将超过阈值、待确认、未达阈值和已保号依次排在前面', async () => {
     const sites = [
-      site('正常站', 'ok'),
-      site('逾期站', 'overdue'),
-      site('临期站', 'soon'),
-      site('今日站', 'today'),
+      site('正常站', 'ok', { elapsed: 3, label: '未保号 · 距上次动向已过 3 天' }),
+      site('逾期站', 'overdue', {
+        elapsed: 25,
+        label: '未保号 · 距上次动向已过 25 天',
+      }),
+      site('观察站', 'overdue', {
+        elapsed: 21,
+        label: '未保号 · 距上次动向已过 21 天',
+      }),
       site('豁免站', 'exempt'),
+      site('待确认站', 'pending'),
     ];
     const get = vi.fn(async (path: string) => {
       const id = new URLSearchParams(path.split('?')[1]).get('site_id') ?? '';
@@ -64,23 +78,35 @@ describe('保号总览和配置', () => {
     });
     try {
       await flushPromises();
-      expect(wrapper.get('.retention-filter').text()).toContain('保号需关注 3 站');
+      expect(wrapper.get('.retention-filter').text()).toContain('超过阈值 2 站');
       const rows = () =>
         wrapper.findAll('.status-row').filter((row) => !row.classes('status-head'));
-      expect(rows()[0].text()).toContain('逾期站');
-      expect(rows()[1].text()).toContain('今日站');
-      expect(rows()[2].text()).toContain('临期站');
+      expect(rows().map((row) => row.find('.status-site b').text())).toEqual([
+        '逾期站',
+        '观察站',
+        '待确认站',
+        '正常站',
+        '豁免站',
+      ]);
+      expect(rows()[0].text()).toContain('未保号 · 距上次动向已过 25 天');
+      expect(rows()[0].get('.status-level .ret-days').text()).toBe('25');
+      expect(rows()[0].get('.status-level .ret-days').classes()).toContain('ret-over');
+      expect(rows()[3].get('.status-level .ret-days').text()).toBe('3');
+      expect(rows()[3].get('.status-level .ret-days').classes()).not.toContain('ret-over');
+      expect(rows()[4].get('.status-level .ret-state-text').classes()).toContain('ret-exempt');
       await wrapper.get('select[aria-label="保号筛选"]').setValue('urgent');
+      expect(rows()).toHaveLength(2);
+      await wrapper.get('select[aria-label="保号筛选"]').setValue('not_exempt');
       expect(rows()).toHaveLength(3);
-      await wrapper.get('select[aria-label="保号筛选"]').setValue('ok');
+      await wrapper.get('select[aria-label="保号筛选"]').setValue('exempt');
       expect(rows()).toHaveLength(1);
-      expect(rows()[0].text()).toContain('正常站');
+      expect(rows()[0].text()).toContain('豁免站');
     } finally {
       wrapper.unmount();
     }
   });
 
-  it('确认采用社区建议后将等级复制到豁免列表，并校验周期边界', async () => {
+  it('确认采用社区建议后将等级复制到保留等级，并校验提醒阈值边界', async () => {
     const entry: Entry = {
       id: 'site-1',
       name: '海湾',
@@ -92,9 +118,7 @@ describe('保号总览和配置', () => {
           retention_rules: {
             'site-1': {
               enabled: true,
-              days: 30,
               exempt: ['User'],
-              periods: {},
             },
           },
         }),
@@ -115,11 +139,13 @@ describe('保号总览和配置', () => {
         .trigger('click');
       const collect = wrapper.vm.collect();
       expect(collect?.retention_rules['site-1'].exempt).toEqual(['User', 'Power User', 'VIP']);
-      expect(collect?.retention_days).toEqual([7, 3, 1]);
-      await wrapper.get('input[name="rule_days"]').setValue('3651');
+      expect(collect?.retention_notify_days).toBe(20);
+      await wrapper.get('input[name="retention_notify_days"]').setValue('0');
       expect(wrapper.vm.collect()).toBeUndefined();
       await flushPromises();
-      expect(wrapper.get('[role="alert"]').text()).toContain('3650');
+      expect(wrapper.get('[role="alert"]').text()).toContain('1 至 3650');
+      await wrapper.get('input[name="retention_notify_days"]').setValue('45');
+      expect(wrapper.vm.collect()?.retention_notify_days).toBe(45);
     } finally {
       wrapper.unmount();
     }
@@ -127,25 +153,49 @@ describe('保号总览和配置', () => {
 });
 
 describe('保号详情', () => {
-  it('显示实际周期、来源和豁免等级，并按确认日期提交后刷新', async () => {
-    const post = vi.fn(async (path: string) =>
-      path.endsWith('/refresh-login')
-        ? { saved: false, message: '未读取到个人中心日期，请手动补录。' }
-        : { success: true, data: { saved: true, message: '已保存' } },
-    );
+  it('达到保留账号等级显示已保号（绿色加粗），不再显示剩余天数', () => {
+    const wrapper = mount(RetentionDetail, {
+      props: {
+        api: { get: vi.fn(), put: vi.fn(), post: vi.fn() },
+        pluginId: 'SiteInsights',
+        site: site('海湾', 'exempt', { policy_source: '站点官方规则' }),
+        config: baseConfig({
+          retention_rules: {
+            海湾: { enabled: true, exempt: ['Power User'] },
+          },
+        }),
+        today,
+        busy: false,
+      },
+    });
+    try {
+      expect(wrapper.get('.ret-state').text()).toBe('已保号');
+      expect(wrapper.get('.ret-state .ret-state-text').classes()).toContain('ret-exempt');
+      expect(wrapper.text()).toContain('当前等级达到站点保留账号等级，账号已保号。');
+      expect(wrapper.text()).toContain('站点官方规则');
+      expect(wrapper.text()).toContain('Power User');
+      expect(wrapper.text()).not.toMatch(/剩余|封存|到期/);
+      expect(wrapper.find('.retention-profile').exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('未保号显示距上次动向已过天数（红色加粗），打开详情自动读取个人中心并刷新', async () => {
+    const post = vi.fn(async () => ({
+      saved: true,
+      last_login: '2026-11-19',
+      last_at: '2026-11-19 09:00:00',
+      message: '已读取站点个人中心。',
+    }));
     const wrapper = mount(RetentionDetail, {
       props: {
         api: { get: vi.fn(), put: vi.fn(), post },
         pluginId: 'SiteInsights',
-        site: site('海湾', 'pending', { revision: 'r2', source: '站规-海湾', days: 45 }),
+        site: site('海湾', 'overdue', { elapsed: 25, label: '未保号 · 距上次动向已过 25 天' }),
         config: baseConfig({
           retention_rules: {
-            海湾: {
-              enabled: true,
-              days: 60,
-              exempt: ['Power User'],
-              periods: {},
-            },
+            海湾: { enabled: true, exempt: ['Power User'] },
           },
         }),
         today,
@@ -154,35 +204,50 @@ describe('保号详情', () => {
     });
     try {
       await flushPromises();
-      expect(wrapper.text()).toContain('实际周期');
-      expect(wrapper.text()).toContain('45 天');
-      expect(wrapper.text()).toContain('站规-海湾');
-      expect(wrapper.text()).toContain('Power User');
-      await wrapper.get('input[type="date"]').setValue('2026-12-13');
-      expect((wrapper.get('input[type="date"]').element as HTMLInputElement).value).toBe(
-        '2026-12-13',
+      expect(wrapper.get('.ret-state').text()).toBe('未保号 · 距上次动向已过 25 天');
+      expect(wrapper.get('.ret-state .ret-state-text').classes()).not.toContain('ret-exempt');
+      expect(wrapper.get('.ret-state .ret-days').text()).toBe('25');
+      expect(wrapper.get('.ret-state .ret-days').classes()).toContain('ret-over');
+      expect(wrapper.text()).toContain(
+        '距上次动向已过 25 天，已达到 20 天提醒阈值，建议尽快登录站点保持账号活跃。',
       );
-      await wrapper
-        .findAll('button')
-        .find((button) => button.text().includes('确认这一天'))!
-        .trigger('click');
-      await wrapper
-        .findAll('button')
-        .find((button) => button.text().includes('确认并刷新'))!
-        .trigger('click');
-      await flushPromises();
-      expect(post).toHaveBeenCalledWith('plugin/SiteInsights/confirm-login', {
-        site_id: '海湾',
-        day: '2026-12-13',
-        revision: 'r2',
-      });
-      expect(wrapper.emitted('refresh')).toHaveLength(2);
+      expect(wrapper.findAll('.ret-headline')).toHaveLength(1);
+      expect(wrapper.text()).not.toContain('距上次动向已过 25 天，已达到 20 天提醒阈值。\n');
+      expect(wrapper.text()).toContain('已过天数');
+      expect(wrapper.text()).toContain('提醒阈值');
+      expect(wrapper.text()).toContain('站点个人中心');
+      expect(post).toHaveBeenCalledWith('plugin/SiteInsights/refresh-login', { site_id: '海湾' });
+      expect(wrapper.emitted('refresh')).toHaveLength(1);
+      expect(wrapper.text()).toContain('已读取站点个人中心。');
     } finally {
       wrapper.unmount();
     }
   });
 
-  it('隐私模式不展示来源、等级和站点链接，停用状态不显示等待刷新提示', () => {
+  it('未达到提醒阈值时天数数字不标红，提示文案不重复', async () => {
+    const post = vi.fn(async () => ({ saved: false, message: '未读取到站点最近动向。' }));
+    const wrapper = mount(RetentionDetail, {
+      props: {
+        api: { get: vi.fn(), put: vi.fn(), post },
+        pluginId: 'SiteInsights',
+        site: site('海湾', 'ok', { elapsed: 5, label: '未保号 · 距上次动向已过 5 天' }),
+        config: baseConfig(),
+        today,
+        busy: false,
+      },
+    });
+    try {
+      await flushPromises();
+      expect(wrapper.get('.ret-state .ret-days').text()).toBe('5');
+      expect(wrapper.get('.ret-state .ret-days').classes()).not.toContain('ret-over');
+      expect(wrapper.text()).toContain('尚未达到提醒阈值（20 天）。');
+      expect(wrapper.find('.retention-facts b.si-neg').exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('隐私模式只显示状态，不展示来源、等级和站点链接', () => {
     const wrapper = mount(RetentionDetail, {
       props: {
         api: { get: vi.fn(), put: vi.fn() },
@@ -190,91 +255,52 @@ describe('保号详情', () => {
         site: site('私密站', 'disabled', {
           source: 'secret-source',
           reason: 'secret-reason',
-          revision: '',
+          label: '已停用',
         }),
         config: baseConfig({
           privacy: true,
           retention_rules: {
-            私密站: {
-              enabled: false,
-              days: null,
-              exempt: ['VIP'],
-              periods: {},
-            },
+            私密站: { enabled: false, exempt: ['VIP'] },
           },
         }),
         today,
         busy: false,
       },
     });
-    expect(wrapper.text()).not.toContain('secret-source');
-    expect(wrapper.text()).not.toContain('secret-reason');
-    expect(wrapper.text()).not.toContain('VIP');
-    expect(wrapper.find('.retention-home').exists()).toBe(false);
-    expect(wrapper.text()).not.toContain('等待下一次数据刷新');
-    wrapper.unmount();
-  });
-
-  it('切换实例后重置日期，忽略旧提交，站点链接只使用首页', async () => {
-    let resolveManual!: (value: unknown) => void;
-    const post = vi.fn((path: string) =>
-      path.endsWith('/refresh-login')
-        ? Promise.resolve({ saved: false, message: '未读取' })
-        : new Promise<unknown>((done) => {
-            resolveManual = done;
-          }),
-    );
-    const wrapper = mount(RetentionDetail, {
-      props: {
-        api: { get: vi.fn(), put: vi.fn(), post },
-        pluginId: 'Demo',
-        today,
-        busy: false,
-        config: baseConfig(),
-        site: { ...site('A', 'soon'), url: 'https://a.invalid/path?q=1' },
-      },
-    });
     try {
-      await flushPromises();
-      expect(wrapper.get('a').attributes('href')).toBe('https://a.invalid/');
-      const date = wrapper.get<HTMLInputElement>('input[type=date]');
-      await date.setValue('2026-12-12');
-      await wrapper
-        .findAll('button')
-        .find((button) => button.text().includes('确认这一'))!
-        .trigger('click');
-      await wrapper
-        .findAll('button')
-        .find((button) => button.text().includes('确认并刷新'))!
-        .trigger('click');
-      expect(
-        post.mock.calls.filter(([path]) => String(path).endsWith('/confirm-login')),
-      ).toHaveLength(1);
-      await wrapper.setProps({ pluginId: 'Clone', site: { ...site('B', 'soon'), url: 'broken' } });
-      resolveManual({ saved: true, message: '旧实例' });
-      await flushPromises();
-      expect(date.element.value).toBe(today);
-      expect(wrapper.find('a').exists()).toBe(false);
-      expect(wrapper.text()).not.toMatch(/旧实例|确认并刷新/);
-      // 两次进入站点各回读一次，迟到的手动提交不能触发第三次刷新。
-      expect(wrapper.emitted('refresh')).toHaveLength(2);
+      expect(wrapper.get('.ret-state').text()).toBe('已停用');
+      expect(wrapper.text()).not.toContain('secret-source');
+      expect(wrapper.text()).not.toContain('secret-reason');
+      expect(wrapper.text()).not.toContain('VIP');
+      expect(wrapper.find('.retention-home').exists()).toBe(false);
     } finally {
       wrapper.unmount();
     }
   });
 
-  it('只有无 revision 的待确认状态显示等待刷新提示', () => {
+  it('缺少最近动向时显示待确认原因并自动读取个人中心', async () => {
+    const post = vi.fn(async () => ({ saved: false, message: '尚未读取到站点最近动向时间。' }));
     const wrapper = mount(RetentionDetail, {
       props: {
-        api: { get: vi.fn(), put: vi.fn() },
+        api: { get: vi.fn(), put: vi.fn(), post },
         pluginId: 'SiteInsights',
-        site: site('待确认站', 'pending', { revision: '' }),
+        site: site('待确认站', 'pending', { reason: '', label: '待确认' }),
         config: baseConfig(),
         today,
         busy: false,
       },
     });
-    expect(wrapper.text()).toContain('等待下一次数据刷新');
-    wrapper.unmount();
+    try {
+      await flushPromises();
+      expect(wrapper.get('.ret-state').text()).toBe('待确认');
+      expect(wrapper.text()).toContain('尚未读取到最近动向时间，请刷新站点数据。');
+      expect(wrapper.text()).toContain('刷新站点数据后会重新读取最近动向。');
+      expect(post).toHaveBeenCalledWith('plugin/SiteInsights/refresh-login', {
+        site_id: '待确认站',
+      });
+      expect(wrapper.emitted('refresh')).toHaveLength(1);
+    } finally {
+      wrapper.unmount();
+    }
   });
 });

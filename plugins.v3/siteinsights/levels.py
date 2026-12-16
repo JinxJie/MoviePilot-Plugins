@@ -1,4 +1,4 @@
-"""读取站点等级规则与个人中心做种积分，供等级弹窗展示。"""
+"""读取站点等级规则、个人中心做种积分与等级进度。"""
 
 import copy
 import re
@@ -6,30 +6,34 @@ from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from app.sdk.config import settings
 from app.sdk.network import RequestUtils
 from lxml import etree
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from . import official
+from . import field_rules, official, site_routes
 from .clock import plugin_now
 from .retention_profile import (
-    _candidate_urls,
+    MESSAGE_NO_DATE,
+    MESSAGE_OK,
     _clean_root,
     _identity_matches,
     _looks_logged_in,
-    _redirects_to_login,
     _text,
+    parse_date,
+    read_profile_page,
 )
 from .statistics import homepage
 
-_READ_EXCEPTIONS = (OSError, ValueError, TypeError, RuntimeError, etree.LxmlError)
-CACHE_VERSION = 2
+CACHE_VERSION = 4
 CACHE_DAYS = 7
-FAIL_CACHE_DAYS = 1
+FAIL_CACHE_MINUTES = 30
+PARTIAL_CACHE_HOURS = 6
 _MAX_PRIVILEGES = 12
+_MAX_DOC_REQUESTS = 6
+_READ_EXCEPTIONS = (OSError, ValueError, TypeError, RuntimeError, etree.LxmlError)
 
 _TRAD_LEVEL = str.maketrans(
     "週載傳積種達於過時間註冊級從無為須連續會僅錄陸號帳戶刪長瀏覽凍結",
@@ -52,17 +56,52 @@ _UNIT = {
     "pb": 1024**5,
     "pib": 1024**5,
 }
-_SPECIAL_LEVEL = re.compile(
-    r"vip|贵宾|貴賓|retiree|养老|uploader|发布员|發佈員|moderator|版主|admin|管理|"
-    r"捐赠|捐贈|其它|其他|自定义|自定义等级|staff|donor",
+_SPECIAL_GROUP = re.compile(
+    r"vip|贵宾|貴賓|retiree|养老|養老|donor|捐赠|捐贈", re.IGNORECASE
+)
+_MANAGER_GROUP = re.compile(
+    r"uploader|发布员|發佈員|moderator|版主|admin|管理|staff|总版主|總版主",
     re.IGNORECASE,
 )
 _POINTS_LABEL = re.compile(
-    r"^(?:做种积分|做種積分|种子积分|種子積分|seed\s*points?|bonus\s*points?)\s*[:：]?$",
+    r"^(?:做种积分|做種積分|种子积分|種子積分|保种积分|保種積分|seeding\s*points?|seed\s*points?|bonus\s*points?)\s*[:：]?$",
     re.IGNORECASE,
 )
 _POINTS_INLINE = re.compile(
-    r"(?:做种积分|做種積分|种子积分|種子積分)\s*[:：]?\s*(-?[\d,]+(?:\.\d+)?)"
+    r"(?:做种积分|做種積分|种子积分|種子積分|保种积分|保種積分|seeding\s*points?|seed\s*points?|bonus\s*points?)\s*[:：]?\s*(-?[\d,]+(?:\.\d+)?)\s*(万|萬|w)?",
+    re.IGNORECASE,
+)
+_HEADER_LEVEL = re.compile(
+    r"等级|等級|级别|級別|用户组|用戶組|level|rank|class", re.IGNORECASE
+)
+_HEADER_REQ = re.compile(r"条件|條件|要求|升级|升級|requirement", re.IGNORECASE)
+_HEADER_PRIV = re.compile(r"权限|權限|权益|權益|privilege", re.IGNORECASE)
+_HEADER_DOWN = re.compile(r"降级|降級|降级条件", re.IGNORECASE)
+_KEEP_RE = re.compile(
+    r"永久保留|永远保留|永遠保留|不会被删除|不會被刪除|不被删除|免登录|免登入|永不(?:被)?删除"
+)
+_ALT_HINT = re.compile(
+    r"任意一组|任意一個|任意一个|满足以下任|滿足以下任|one of the following|any one of",
+    re.IGNORECASE,
+)
+_THRESHOLD_FIELDS = (
+    "weeks",
+    "upload",
+    "download",
+    "ratio",
+    "seed_points",
+    "seeding",
+    "seeding_size",
+    "seeding_time",
+    "average_seeding_time",
+    "bonus",
+    "bonus_per_hour",
+    "uploads",
+    "leeching",
+    "snatches",
+    "posts",
+    "adoptions",
+    "hnr_unsatisfied",
 )
 
 
@@ -76,6 +115,32 @@ class LevelEntry(BaseModel):
     downgrade_ratio: float | None = None
     privileges: list[str] = []
     requirement: str = ""
+    seeding: float | None = None
+    seeding_size: float | None = None
+    seeding_time: float | None = None
+    average_seeding_time: float | None = None
+    bonus: float | None = None
+    bonus_per_hour: float | None = None
+    seeding_bonus_per_hour: float | None = None
+    uploads: float | None = None
+    leeching: float | None = None
+    snatches: float | None = None
+    posts: float | None = None
+    adoptions: float | None = None
+    hnr_unsatisfied: float | None = None
+    alternatives: list[dict[str, Any]] = Field(default_factory=list)
+    group_type: str = "user"
+    name_aka: list[str] = Field(default_factory=list)
+    is_kept: bool | None = None
+
+
+class LevelProgress(BaseModel):
+    next_level: str = ""
+    met: bool = False
+    unmet: dict[str, float | str | None] = Field(default_factory=dict)
+    alternative_unmet: list[dict[str, float | str | None]] = Field(default_factory=list)
+    estimated_days: float | None = None
+    message: str = ""
 
 
 class LevelInfo(BaseModel):
@@ -91,6 +156,10 @@ class LevelInfo(BaseModel):
     seed_points: float | None = None
     seed_points_at: str = ""
     message: str = ""
+    join_time: str = ""
+    bonus_per_hour: float | None = None
+    seeding_bonus_per_hour: float | None = None
+    progress: LevelProgress | None = None
 
 
 @dataclass
@@ -111,15 +180,31 @@ def _clean(value: str) -> str:
 
 def _has_threshold(level: LevelEntry) -> bool:
     return any(
-        value is not None
-        for value in (
-            level.weeks,
-            level.upload,
-            level.download,
-            level.ratio,
-            level.seed_points,
+        getattr(level, name) is not None
+        for name in (
+            "weeks",
+            "upload",
+            "download",
+            "ratio",
+            "seed_points",
+            "seeding",
+            "seeding_size",
+            "seeding_time",
+            "average_seeding_time",
+            "bonus",
+            "bonus_per_hour",
+            "uploads",
+            "leeching",
+            "snatches",
+            "posts",
+            "adoptions",
+            "hnr_unsatisfied",
         )
-    )
+    ) or bool(level.alternatives)
+
+
+def _threshold_count(level: LevelEntry) -> int:
+    return sum(1 for name in _THRESHOLD_FIELDS if getattr(level, name) is not None)
 
 
 def _norm_level(name: str) -> str:
@@ -146,7 +231,7 @@ def _level_name(text: str) -> str:
     if not name or len(name) > 40:
         return ""
     if re.search(
-        r"\d+\s*(?:周|天|日)|分享率|积分|下载|上传|权限|可以|必须|注册|升级|降级|默认|邀请|免费|考核|做种|保留|封禁",
+        r"\d+\s*(?:周|天|日)|分享率|积分|下载|上传|权限|可以|必须|注册|升级|降级|默认|邀请|免费|考核|做种|保留|封禁|条件|说明|规则",
         name,
     ):
         return ""
@@ -158,26 +243,114 @@ def _level_name(text: str) -> str:
         "级别",
         "等级名",
         "权限",
+        "权益",
         "说明",
         "图标",
     }:
         return ""
-    if re.fullmatch(r"[A-Za-z][A-Za-z0-9 .'_&+-]{0,34}", name):
+    latin = r"[A-Za-z][A-Za-z0-9 .'_&+-]{0,34}"
+    cjk = r"[\u4e00-\u9fff]{1,10}"
+    if re.fullmatch(latin, name):
         return name
+    # 兼容中文括注前后缀、中文前缀括注英文等站点自定义等级名，
+    # 例如 (感冒)Power User、Power User(甲龙)、感冒(Power User)。
     if re.fullmatch(
-        r"(?:[\u4e00-\u9fff]{1,8}[（(])?[A-Za-z][A-Za-z0-9 .'_&+-]{0,30}(?:[）)])?",
+        rf"(?:[（(]\s*{cjk}\s*[）)]\s*)?{latin}(?:\s*[（(]\s*{cjk}\s*[）)])?",
         name,
     ):
         return name
-    if re.fullmatch(r"[\u4e00-\u9fff]{2,10}(?:[（(][A-Za-z0-9 ._-]{1,16}[）)])?", name):
+    if re.fullmatch(
+        rf"{cjk}\s*[（(]\s*{latin}\s*[）)](?:\s*[（(]\s*{cjk}\s*[）)])?",
+        name,
+    ):
+        return name
+    if re.fullmatch(rf"{cjk}(?:\s*[（(]\s*[A-Za-z0-9 ._-]{{1,16}}\s*[）)])?", name):
+        return name
+    if re.fullmatch(rf"{cjk}\s+{latin}(?:\s+{cjk})?|{latin}\s+{cjk}", name):
         return name
     return ""
 
 
-def _parse_traffic(text: str, label: str) -> float | None:
+def classify_group(name: str) -> str:
+    if _MANAGER_GROUP.search(name):
+        return "manager"
+    if _SPECIAL_GROUP.search(name):
+        return "vip"
+    return "user"
+
+
+def _aliases(name: str) -> list[str]:
+    aliases: list[str] = []
+
+    def add(value: str) -> None:
+        cleaned = value.strip()
+        if cleaned and cleaned != name and cleaned not in aliases:
+            aliases.append(cleaned)
+
+    for value in re.findall(r"[（(]([^）)]{1,20})[）)]", name):
+        add(value)
+    latin = re.findall(r"[A-Za-z][A-Za-z0-9 .'_&+-]*", name)
+    if latin:
+        add(" ".join(latin).strip())
+    # 提取不在括号或英文段中的中文别名，例如“感冒(Power User)”。
+    outside = re.sub(r"[（(][^）)]{1,20}[）)]", " ", name)
+    outside = re.sub(r"[A-Za-z][A-Za-z0-9 .'_&+-]*", " ", outside)
+    for value in re.findall(r"[\u4e00-\u9fff]{1,10}", outside):
+        add(value)
+    return aliases[:4]
+
+
+_CANONICAL_LEVELS = {
+    "peasant": "Peasant",
+    "user": "User",
+    "poweruser": "Power User",
+    "eliteuser": "Elite User",
+    "crazyuser": "Crazy User",
+    "insaneuser": "Insane User",
+    "veteranuser": "Veteran User",
+    "extremeuser": "Extreme User",
+    "ultimateuser": "Ultimate User",
+    "nexusmaster": "Nexus Master",
+}
+_CLASS_LEVEL = re.compile(r"([A-Za-z]+)_Name")
+
+
+def _class_aliases(node: Any) -> list[str]:
+    """从 NexusPHP 等级单元的 *_Name class 提取标准等级名作为别名。"""
+    aliases: list[str] = []
+    try:
+        nodes = node.xpath("descendant-or-self::*[@class]")
+    except (AttributeError, etree.LxmlError):
+        return aliases
+    for item in nodes:
+        for token in str(item.get("class") or "").split():
+            match = _CLASS_LEVEL.fullmatch(token)
+            if not match:
+                continue
+            canonical = _CANONICAL_LEVELS.get(match[1].lower())
+            if canonical and canonical not in aliases:
+                aliases.append(canonical)
+    return aliases
+
+
+def _number_value(text: str) -> float | None:
+    match = re.search(r"(\d[\d,]*(?:\.\d+)?)\s*(万|萬|w)?", text, re.IGNORECASE)
+    if not match:
+        return None
+    try:
+        number = float(match[1].replace(",", ""))
+    except ValueError:
+        return None
+    if match[2]:
+        number *= 10000
+    if number < 0:
+        return None
+    return number
+
+
+def _parse_traffic_value(text: str) -> float | None:
     match = re.search(
-        rf"{label}(?:量)?\s*(?:至少|大于|超过|达到|需|须|不低于)?\s*([\d.,]+)\s*"
-        r"(PiB|PB|TiB|TB|GiB|GB|MiB|MB|KiB|KB|[TPGMK])(?![A-Za-z])",
+        r"(\d[\d,]*(?:\.\d+)?)\s*(PiB|PB|TiB|TB|GiB|GB|MiB|MB|KiB|KB|[TPGMK]B?|B)(?![A-Za-z])",
         text,
         re.IGNORECASE,
     )
@@ -187,63 +360,285 @@ def _parse_traffic(text: str, label: str) -> float | None:
         number = float(match[1].replace(",", ""))
     except ValueError:
         return None
-    return number * _UNIT.get(match[2].lower(), 1)
+    unit = match[2].lower()
+    if number < 0 or unit not in _UNIT:
+        return None
+    return number * _UNIT[unit]
 
 
-def _parse_requirement(text: str) -> LevelEntry | None:
+def _parse_traffic(text: str, label: str) -> float | None:
+    match = re.search(
+        rf"{label}(?:量)?\s*(?:至少|大于|超过|达到|需|须|不低于|不少于|>=|≥|at\s+least|above|over)?\s*"
+        r"(\d[\d,]*(?:\.\d+)?)\s*(PiB|PB|TiB|TB|GiB|GB|MiB|MB|KiB|KB|[TPGMK]B?)(?![A-Za-z])",
+        text,
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    try:
+        number = float(match[1].replace(",", ""))
+    except ValueError:
+        return None
+    unit = match[2].lower()
+    if number < 0 or unit not in _UNIT:
+        return None
+    return number * _UNIT[unit]
+
+
+def _duration_seconds(text: str) -> float | None:
+    match = re.search(
+        r"(\d+(?:\.\d+)?)\s*(天|日|days?|d|小时|小時|hours?|h|分钟|分鐘|minutes?|min|秒|seconds?|s)",
+        text,
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    number = float(match[1])
+    unit = match[2].lower()
+    if unit in ("天", "日", "day", "days", "d"):
+        return number * 86400
+    if unit in ("小时", "小時", "hour", "hours", "h"):
+        return number * 3600
+    if unit in ("分钟", "分鐘", "minute", "minutes", "min"):
+        return number * 60
+    return number
+
+
+def _parse_alternatives(text: str) -> list[dict[str, Any]]:
+    if not _ALT_HINT.search(text):
+        return []
+    parts = re.split(r"[\n；;]+|(?:^|\s)\d+[.、)]\s*", text)
+    groups: list[dict[str, Any]] = []
+    for part in parts:
+        cleaned = _clean(part)
+        if not cleaned:
+            continue
+        entry = _parse_requirement(cleaned, _allow_alternatives=False)
+        if entry is None:
+            continue
+        group = {
+            name: getattr(entry, name)
+            for name in _THRESHOLD_FIELDS
+            if getattr(entry, name) is not None
+        }
+        if group:
+            groups.append(group)
+    return groups if len(groups) >= 2 else []
+
+
+def _parse_requirement(
+    text: str, *, _allow_alternatives: bool = True
+) -> LevelEntry | None:
     raw = _clean(text)
     translated = raw.translate(_TRAD_LEVEL)
     weeks: float | None = None
     match = re.search(
-        r"注册(?:时间)?\s*(?:已|需|须)?\s*(?:至少|超过|满|大于|达到)?\s*(\d+(?:\.\d+)?)\s*周",
+        r"注册(?:时间)?\s*(?:已|需|须)?\s*(?:至少|超过|满|大于|达到|不少于|不低于)?\s*(\d+(?:\.\d+)?)\s*周",
         translated,
     )
     if match:
         weeks = float(match[1])
     else:
         days_match = re.search(
-            r"注册(?:时间)?\s*(?:已|需|须)?\s*(?:至少|超过|满|大于|达到)?\s*(\d+)\s*天",
+            r"注册(?:时间)?\s*(?:已|需|须)?\s*(?:至少|超过|满|大于|达到|不少于|不低于)?\s*(\d+)\s*天",
             translated,
         )
         if days_match:
             weeks = round(int(days_match[1]) / 7, 2)
+        else:
+            en_weeks = re.search(
+                r"(?:registered|registration)[^.\n]{0,24}?(?:at\s+least|>=|≥|over|above)?\s*"
+                r"(\d+(?:\.\d+)?)\s*weeks?",
+                translated,
+                re.IGNORECASE,
+            )
+            if en_weeks:
+                weeks = float(en_weeks[1])
+            else:
+                en_days = re.search(
+                    r"(?:registered|registration)[^.\n]{0,24}?(?:at\s+least|>=|≥|over|above)?\s*"
+                    r"(\d+)\s*days?",
+                    translated,
+                    re.IGNORECASE,
+                )
+                if en_days:
+                    weeks = round(int(en_days[1]) / 7, 2)
+    if weeks is not None and (weeks <= 0 or weeks > 1000):
+        weeks = None
     upload = _parse_traffic(translated, r"上传量?")
+    if upload is None:
+        match = re.search(
+            r"upload(?:ed)?(?:\s+amount)?\s*(?:at\s+least|>=|≥|above|over)?\s*"
+            r"(\d[\d,]*(?:\.\d+)?)\s*(PiB|PB|TiB|TB|GiB|GB|MiB|MB|KiB|KB|[TPGMK]B?)(?![A-Za-z])",
+            translated,
+            re.IGNORECASE,
+        )
+        if match:
+            unit = match[2].lower()
+            if unit in _UNIT:
+                upload = float(match[1].replace(",", "")) * _UNIT[unit]
     download = _parse_traffic(translated, r"下载量?")
+    if download is None:
+        match = re.search(
+            r"download(?:ed)?(?:\s+amount)?\s*(?:at\s+least|>=|≥|above|over)?\s*"
+            r"(\d[\d,]*(?:\.\d+)?)\s*(PiB|PB|TiB|TB|GiB|GB|MiB|MB|KiB|KB|[TPGMK]B?)(?![A-Za-z])",
+            translated,
+            re.IGNORECASE,
+        )
+        if match:
+            unit = match[2].lower()
+            if unit in _UNIT:
+                download = float(match[1].replace(",", "")) * _UNIT[unit]
     ratio: float | None = None
     ratio_match = re.search(
-        r"分享率\s*(?:在|大于|至少|达到|不低于|高于|>|≥)?\s*([\d.]+)", translated
+        r"分享率\s*(?:在|大于|至少|达到|不低于|不少于|高于|>=|≥)?\s*([\d.]+)",
+        translated,
     )
+    if not ratio_match:
+        ratio_match = re.search(
+            r"\bratio\s*(?:above|at\s+least|over|>=|≥|greater\s+than)?\s*([\d.]+)",
+            translated,
+            re.IGNORECASE,
+        )
     if ratio_match:
         try:
             ratio = float(ratio_match[1])
         except ValueError:
             ratio = None
+    if ratio is not None and (ratio <= 0 or ratio > 1000):
+        ratio = None
     points: float | None = None
     points_match = re.search(
-        r"(?:做种积分|种子积分)\s*(?:达到|大于|至少|超过|不低于|需|须)?\s*"
+        r"(?:做种积分|种子积分)\s*(?:达到|大于|至少|超过|不低于|不少于|需|须|>=|≥)?\s*"
         r"([\d,]+(?:\.\d+)?)\s*(万|w)?",
         translated,
         re.IGNORECASE,
     )
+    if not points_match:
+        points_match = re.search(
+            r"(?:seed(?:ing)?\s*points?|bonus\s*points?|seed\s*bonus(?:\s*points)?)\s*"
+            r"(?:at\s+least|>=|≥|above|over)?\s*([\d,]+(?:\.\d+)?)\s*(万|w|k)?",
+            translated,
+            re.IGNORECASE,
+        )
     if points_match:
         try:
             points = float(points_match[1].replace(",", ""))
             if points_match[2]:
-                points *= 10000
+                suffix = points_match[2].lower()
+                points *= 10000 if suffix in ("万", "w") else 1000
         except ValueError:
             points = None
+    if points is not None and (points < 0 or points > 10**13):
+        points = None
     downgrade: float | None = None
     downgrade_match = re.search(
-        r"分享率\s*(?:低于|小于)\s*([\d.]+)[^。；;]*?(?:降级)", translated
-    ) or re.search(r"(?:低于|小于)\s*([\d.]+)[^。；;]*?(?:自动)?降级", translated)
+        r"分享率\s*(?:低于|小于|<)\s*([\d.]+)[^。；;]*?(?:降级)", translated
+    ) or re.search(
+        r"ratio\s*(?:below|under|<)\s*([\d.]+)[^.\n]*?demot",
+        translated,
+        re.IGNORECASE,
+    )
+    if not downgrade_match:
+        downgrade_match = re.search(
+            r"(?:低于|小于)\s*([\d.]+)[^。；;]*?(?:自动)?降级", translated
+        )
     if downgrade_match:
         try:
             downgrade = float(downgrade_match[1])
         except ValueError:
             downgrade = None
-    if all(value is None for value in (weeks, upload, download, ratio, points)):
+    extra: dict[str, Any] = {}
+    seeding_match = re.search(
+        r"做种数(?:量)?\s*(?:达到|至少|大于|>=|≥)?\s*(\d+)", translated
+    ) or re.search(
+        r"\bseeding\s*(?:at\s+least|>=|≥)?\s*(\d+)", translated, re.IGNORECASE
+    )
+    if seeding_match:
+        extra["seeding"] = float(seeding_match[1])
+    seeding_size_match = re.search(
+        r"做种(?:体积|容量|量)\s*(?:达到|至少|大于|>=|≥)?\s*"
+        r"(\d[\d,]*(?:\.\d+)?)\s*(PiB|PB|TiB|TB|GiB|GB|MiB|MB|KiB|KB|[TPGMK]B?)",
+        translated,
+        re.IGNORECASE,
+    ) or re.search(
+        r"seeding\s*size\s*(?:at\s+least|>=|≥)?\s*"
+        r"(\d[\d,]*(?:\.\d+)?)\s*(PiB|PB|TiB|TB|GiB|GB|MiB|MB|KiB|KB|[TPGMK]B?)",
+        translated,
+        re.IGNORECASE,
+    )
+    if seeding_size_match and seeding_size_match[2].lower() in _UNIT:
+        extra["seeding_size"] = (
+            float(seeding_size_match[1].replace(",", ""))
+            * _UNIT[seeding_size_match[2].lower()]
+        )
+    avg_time = re.search(
+        r"平均做种时间\s*(?:达到|至少|大于|>=|≥)?\s*([^，,。；;]+)",
+        translated,
+    )
+    if avg_time:
+        value = _duration_seconds(avg_time[1])
+        if value is not None:
+            extra["average_seeding_time"] = value
+    seeding_time = re.search(
+        r"(?<!平均)做种时间\s*(?:达到|至少|大于|>=|≥)?\s*([^，,。；;]+)", translated
+    )
+    if seeding_time:
+        value = _duration_seconds(seeding_time[1])
+        if value is not None:
+            extra["seeding_time"] = value
+    bonus_match = re.search(
+        r"(?:魔力值|bonus(?!\s*points?))\s*(?:达到|至少|大于|>=|≥|at\s+least)?\s*"
+        r"([\d,]+(?:\.\d+)?)\s*(万|w)?",
+        translated,
+        re.IGNORECASE,
+    )
+    if bonus_match:
+        value = float(bonus_match[1].replace(",", ""))
+        if bonus_match[2]:
+            value *= 10000
+        if value >= 0:
+            extra["bonus"] = value
+    hour_match = re.search(
+        r"(?:每小时魔力|魔力(?:值)?每小时|bonus\s*(?:points?\s*)?per\s*hour|per\s*hour)"
+        r"\s*(?:达到|至少|大于|>=|≥|at\s+least)?\s*([\d,]+(?:\.\d+)?)",
+        translated,
+        re.IGNORECASE,
+    )
+    if hour_match:
+        extra["bonus_per_hour"] = float(hour_match[1].replace(",", ""))
+    for name, pattern in (
+        (
+            "uploads",
+            r"(?:发布数|发布种子数|uploads?)\s*(?:达到|至少|>=|≥|at\s+least)?\s*(\d+)",
+        ),
+        (
+            "leeching",
+            r"(?:下载中数量|做种中数量|leeching)\s*(?:达到|至少|>=|≥)?\s*(\d+)",
+        ),
+        ("snatches", r"(?:完成数|snatches)\s*(?:达到|至少|>=|≥)?\s*(\d+)"),
+        ("posts", r"(?:帖子数|posts)\s*(?:达到|至少|>=|≥)?\s*(\d+)"),
+        ("adoptions", r"(?:认领数|adoptions)\s*(?:达到|至少|>=|≥)?\s*(\d+)"),
+    ):
+        found = re.search(pattern, translated, re.IGNORECASE)
+        if found:
+            extra[name] = float(found[1])
+    hnr = re.search(
+        r"(?:H&R|H&R\s*未满足|未满足\s*H&R)[^。；;\n]{0,24}?(\d+)",
+        translated,
+        re.IGNORECASE,
+    )
+    if hnr:
+        extra["hnr_unsatisfied"] = float(hnr[1])
+    alternatives = _parse_alternatives(raw) if _allow_alternatives else []
+    if alternatives:
+        return LevelEntry(requirement=raw[:200], alternatives=alternatives)
+    if (
+        all(value is None for value in (weeks, upload, download, ratio, points))
+        and not extra
+    ):
         return None
-    return LevelEntry(
+    entry = LevelEntry(
         weeks=weeks,
         upload=upload,
         download=download,
@@ -251,16 +646,20 @@ def _parse_requirement(text: str) -> LevelEntry | None:
         seed_points=points,
         downgrade_ratio=downgrade,
         requirement=raw[:200],
+        **extra,
     )
+    return entry
 
 
 def _is_upgrade_requirement(text: str) -> bool:
     translated = text.translate(_TRAD_LEVEL)
     return bool(
         re.search(
-            r"注册(?:时间|已|需|须)?\s*(?:至少|超过|满|大于|达到)?\s*\d+(?:\.\d+)?\s*(?:周|天)"
-            r"|升级至|必须注册|注册至少",
+            r"注册(?:时间|已|需|须)?\s*(?:至少|超过|满|大于|达到|不少于|不低于)?\s*\d+(?:\.\d+)?\s*(?:周|天)"
+            r"|升级(?:至|到|为)|晉升|晋升|晋级|晉級|必须注册|注册至少|"
+            r"registered[^.\n]{0,24}?(?:weeks?|days?)",
             translated,
+            re.IGNORECASE,
         )
     )
 
@@ -268,8 +667,10 @@ def _is_upgrade_requirement(text: str) -> bool:
 def _looks_like_requirement(text: str) -> bool:
     return bool(
         re.search(
-            r"必须注册|注册至少|注册时间|升级至|分享率大于|做种积分达到|注册超过|下载至少|上传至少",
+            r"必须注册|注册至少|注册时间|升级至|分享率大于|做种积分达到|注册超过|下载至少|上传至少|"
+            r"registered|ratio\s+(?:above|at\s+least)|uploaded\s+at\s+least",
             text,
+            re.IGNORECASE,
         )
     )
 
@@ -291,6 +692,74 @@ def _split_privileges(text: str) -> list[str]:
     return items
 
 
+def _merge_entry(
+    old: LevelEntry, new: LevelEntry, priority: int, old_priority: int
+) -> None:
+    for name in (*_THRESHOLD_FIELDS, "downgrade_ratio"):
+        new_value = getattr(new, name)
+        old_value = getattr(old, name)
+        if new_value is not None and (old_value is None or priority < old_priority):
+            setattr(old, name, new_value)
+    for item in new.privileges:
+        if item not in old.privileges and len(old.privileges) < _MAX_PRIVILEGES:
+            old.privileges.append(item)
+    if new.alternatives and not old.alternatives:
+        old.alternatives = new.alternatives
+    for alias in new.name_aka:
+        if alias not in old.name_aka:
+            old.name_aka.append(alias)
+    if old.group_type == "user" and new.group_type != "user":
+        old.group_type = new.group_type
+    if old.is_kept is None and new.is_kept is not None:
+        old.is_kept = new.is_kept
+    if not old.requirement and new.requirement:
+        old.requirement = new.requirement
+
+
+def _finalize_level(entry: LevelEntry) -> LevelEntry:
+    entry.group_type = classify_group(entry.name)
+    aliases: list[str] = []
+    for alias in (*entry.name_aka, *_aliases(entry.name)):
+        cleaned = str(alias).strip()
+        if cleaned and cleaned != entry.name and cleaned not in aliases:
+            aliases.append(cleaned)
+    entry.name_aka = aliases[:8]
+    text = " ".join([entry.requirement, *entry.privileges])
+    entry.is_kept = True if _KEEP_RE.search(text) else None
+    return entry
+
+
+def _merge_levels(
+    groups: list[tuple[list[LevelEntry], int]],
+) -> list[LevelEntry]:
+    merged: list[LevelEntry] = []
+    index: dict[str, int] = {}
+    priorities: dict[str, int] = {}
+    for levels, priority in groups:
+        for raw in levels:
+            entry = raw.model_copy(deep=True)
+            entry.name = _level_name(entry.name) or entry.name
+            if not entry.name:
+                continue
+            _finalize_level(entry)
+            key = _norm_level(entry.name)
+            if key in index:
+                idx = index[key]
+                _merge_entry(merged[idx], entry, priority, priorities[key])
+                priorities[key] = min(priorities[key], priority)
+            else:
+                index[key] = len(merged)
+                priorities[key] = priority
+                merged.append(entry)
+    return [
+        level
+        for level in merged
+        if _has_threshold(level)
+        or level.group_type == "user"
+        and _norm_level(level.name) in {"peasant", "user"}
+    ]
+
+
 def _table_entries(
     root: Any,
 ) -> tuple[list[str], dict[str, LevelEntry], dict[str, tuple[str, list[str]]]]:
@@ -298,32 +767,95 @@ def _table_entries(
     requirements: dict[str, LevelEntry] = {}
     privileges: dict[str, tuple[str, list[str]]] = {}
     for row in root.xpath("//tr"):
-        cells = [_cell_text(cell) for cell in row.xpath("./td|./th")]
-        cells = [cell for cell in cells if cell]
+        cells: list[tuple[str, Any]] = []
+        for cell in row.xpath("./td|./th"):
+            text = _cell_text(cell)
+            if text:
+                cells.append((text, cell))
         if len(cells) < 2:
             continue
-        name = _level_name(cells[0])
+        name = _level_name(cells[0][0])
         if not name:
             continue
-        rest = " ".join(cells[1:])
+        aliases = _class_aliases(cells[0][1])
+        rest = " ".join(text for text, _ in cells[1:])
         key = _norm_level(name)
         if not key:
             continue
         requirement = _parse_requirement(rest)
-        if requirement is not None and _is_upgrade_requirement(rest):
+        if requirement is not None and (
+            _is_upgrade_requirement(rest) or requirement.alternatives
+        ):
             requirement.name = name
+            requirement.name_aka = list(aliases)
             if key not in requirements:
                 order.append(key)
             requirements[key] = requirement
             continue
-        if requirement is not None:
-            requirement = None
         if _looks_like_requirement(rest):
             continue
         items = _split_privileges(rest)
         if items:
-            privileges[key] = (name, items)
+            privileges[key] = (name, items, aliases)
     return order, requirements, privileges
+
+
+def _header_table_entries(root: Any) -> list[LevelEntry]:
+    entries: list[LevelEntry] = []
+    for table in root.xpath("//table"):
+        rows = table.xpath("./tr | ./thead/tr | ./tbody/tr")
+        if len(rows) < 2:
+            continue
+        header = [_clean(_text(cell)) for cell in rows[0].xpath("./td|./th")]
+        if not header:
+            continue
+        level_col = req_col = priv_col = down_col = None
+        for idx, text in enumerate(header):
+            if level_col is None and _HEADER_LEVEL.search(text):
+                level_col = idx
+            elif req_col is None and _HEADER_REQ.search(text):
+                req_col = idx
+            elif priv_col is None and _HEADER_PRIV.search(text):
+                priv_col = idx
+            elif down_col is None and _HEADER_DOWN.search(text):
+                down_col = idx
+        if level_col is None or (req_col is None and priv_col is None):
+            continue
+        for row in rows[1:]:
+            raw_cells = row.xpath("./td|./th")
+            if len(raw_cells) <= level_col:
+                continue
+            name = _level_name(_cell_text(raw_cells[level_col]))
+            if not name:
+                continue
+            aliases = _class_aliases(raw_cells[level_col])
+            cells = [_cell_text(cell) for cell in raw_cells]
+            req_text = ""
+            if req_col is not None and req_col < len(cells):
+                req_text = cells[req_col]
+            if down_col is not None and down_col < len(cells):
+                req_text = f"{req_text} {cells[down_col]}".strip()
+            entry = _parse_requirement(req_text) if req_text else None
+            if entry is not None and not (
+                _is_upgrade_requirement(req_text) or entry.alternatives
+            ):
+                entry = None
+            priv_text = (
+                cells[priv_col]
+                if priv_col is not None and priv_col < len(cells)
+                else ""
+            )
+            if entry is None:
+                if not priv_text:
+                    continue
+                entry = LevelEntry(name=name, privileges=_split_privileges(priv_text))
+            else:
+                entry.name = name
+                if priv_text:
+                    entry.privileges = _split_privileges(priv_text)
+            entry.name_aka = aliases
+            entries.append(entry)
+    return entries
 
 
 def _flatten_lines(root: Any) -> list[str]:
@@ -348,11 +880,12 @@ def _paragraph_entries(root: Any) -> tuple[list[str], dict[str, LevelEntry]]:
     order: list[str] = []
     requirements: dict[str, LevelEntry] = {}
     lines = _flatten_lines(root)
+    pattern = re.compile(
+        r"^(?:升级|升級|晋升|晉升|晋级|晉級)\s*(?:至|到|为|為)\s*"
+        r"([A-Za-z][A-Za-z0-9 .'_+-]{1,30}|[\u4e00-\u9fff]{2,10})\s*(.*)$"
+    )
     for index, line in enumerate(lines):
-        match = re.match(
-            r"^升级至\s*([A-Za-z][A-Za-z0-9 .'_+-]{1,30}|[\u4e00-\u9fff]{2,10})\s*(.*)$",
-            line,
-        )
+        match = pattern.match(line)
         if not match:
             continue
         name = match[1].strip()
@@ -362,7 +895,7 @@ def _paragraph_entries(root: Any) -> tuple[list[str], dict[str, LevelEntry]]:
         candidate = _parse_requirement(match[2]) if match[2] else None
         if candidate is None:
             for following in lines[index + 1 : index + 4]:
-                if following.startswith("升级至"):
+                if pattern.match(following):
                     break
                 candidate = _parse_requirement(following)
                 if candidate is not None:
@@ -374,28 +907,84 @@ def _paragraph_entries(root: Any) -> tuple[list[str], dict[str, LevelEntry]]:
     return order, requirements
 
 
+def _heading_entries(root: Any) -> list[LevelEntry]:
+    entries: list[LevelEntry] = []
+    lines = _flatten_lines(root)
+    for index, line in enumerate(lines):
+        name = _level_name(line)
+        if not name:
+            continue
+        for following in lines[index + 1 : index + 5]:
+            if _level_name(following):
+                break
+            if _looks_like_requirement(following) or _ALT_HINT.search(following):
+                candidate = _parse_requirement(following)
+                if candidate is not None and (
+                    _is_upgrade_requirement(following) or candidate.alternatives
+                ):
+                    candidate.name = name
+                    entries.append(candidate)
+                break
+    return entries
+
+
 def _parse_page(root: Any) -> list[LevelEntry]:
     order, requirements, privileges = _table_entries(root)
-    line_order, line_requirements = _paragraph_entries(root)
-    for key in line_order:
-        if key not in requirements:
-            order.append(key)
-            requirements[key] = line_requirements[key]
-    levels: list[LevelEntry] = []
+    table_levels: list[LevelEntry] = []
     for key in ("peasant", "user"):
         if key in privileges and key not in requirements:
-            name, items = privileges[key]
-            levels.append(LevelEntry(name=name, privileges=items))
+            name, items, aliases = privileges[key]
+            table_levels.append(
+                LevelEntry(name=name, privileges=items, name_aka=list(aliases))
+            )
     for key in order:
         entry = requirements[key]
         if key in privileges:
             entry.privileges = privileges[key][1]
-        levels.append(entry)
-    return levels
+            for alias in privileges[key][2]:
+                if alias not in entry.name_aka:
+                    entry.name_aka.append(alias)
+        table_levels.append(entry)
+    header_levels = _header_table_entries(root)
+    line_order, line_requirements = _paragraph_entries(root)
+    paragraph_levels: list[LevelEntry] = []
+    for key in line_order:
+        if key not in requirements:
+            paragraph_levels.append(line_requirements[key])
+    heading_levels = _heading_entries(root)
+    groups: list[tuple[list[LevelEntry], int]] = []
+    for levels in (table_levels, header_levels, paragraph_levels, heading_levels):
+        if levels:
+            groups.append((levels, 1))
+    return _merge_levels(groups) if groups else []
 
 
-def _read_rules(host_site: Any) -> tuple[list[LevelEntry], str, str, str]:
+def _fetch_rank(
+    url: str, info: tuple[int, str, int, bool]
+) -> tuple[int, int, int, int, str]:
+    kind = info[0]
+    return (
+        info[2],
+        0 if kind in (2, 3) else 1,
+        kind,
+        len(urlsplit(url).path),
+        url,
+    )
+
+
+def _page_priority(kind: int) -> int:
+    return 1 if kind in (2, 3) else 2
+
+
+def _read_rules(
+    host_site: Any,
+    levels_url: str = "",
+    userid: str = "",
+    username: str = "",
+) -> tuple[list[LevelEntry], str, str, str]:
     base = homepage(getattr(host_site, "url", ""))
+    if base.startswith("http://"):
+        base = "https://" + base[len("http://") :]
     if not base.startswith("https://"):
         return [], "", "", "站点缺少有效的 HTTPS 地址"
     if not str(getattr(host_site, "cookie", "") or "").strip():
@@ -403,8 +992,59 @@ def _read_rules(host_site: Any) -> tuple[list[LevelEntry], str, str, str]:
     base_host = urlsplit(base).hostname or ""
     ua = host_site.ua or settings.SITE_USER_AGENT
     proxies = settings.PROXY if host_site.proxy else None
-    best: _Parsed | None = None
-    fallback_url = ""
+    merged: list[LevelEntry] = []
+    merged_index: dict[str, int] = {}
+    merged_priority: dict[str, int] = {}
+    main_priority = 99
+    main_score = -1
+    source_url = ""
+    source_title = ""
+    template_url = (
+        site_routes.expand_template(
+            levels_url,
+            base,
+            userid=userid,
+            username=username,
+            purpose="levels",
+        )
+        if levels_url
+        else ""
+    )
+
+    def merge(levels: list[LevelEntry], priority: int, title: str, url: str) -> None:
+        nonlocal main_priority, main_score, source_url, source_title
+        if not levels:
+            return
+        for entry in levels:
+            _finalize_level(entry)
+            key = _norm_level(entry.name)
+            if not key:
+                continue
+            if key in merged_index:
+                idx = merged_index[key]
+                _merge_entry(merged[idx], entry, priority, merged_priority[key])
+                merged_priority[key] = min(merged_priority[key], priority)
+            else:
+                merged_index[key] = len(merged)
+                merged_priority[key] = priority
+                merged.append(entry.model_copy(deep=True))
+        score = sum(_threshold_count(level) for level in levels)
+        if score > 0 and (
+            priority < main_priority
+            or (priority == main_priority and score > main_score)
+        ):
+            main_priority = priority
+            main_score = score
+            source_url = url
+            source_title = title
+
+    def complete() -> bool:
+        has_privileges = any(level.privileges for level in merged)
+        thresholds = sum(_threshold_count(level) for level in merged)
+        return has_privileges and thresholds >= 2
+
+    used = 0
+    tried_urls: set[str] = set()
     try:
         with ExitStack() as stack:
             client = stack.enter_context(
@@ -441,69 +1081,109 @@ def _read_rules(host_site: Any) -> tuple[list[LevelEntry], str, str, str]:
                     )
                 return anon
 
-            home, issue = official._get(client, base)
-            if issue is not None:
-                return [], "", "", f"首页读取失败（{issue}）"
-            links = official._links(home, base, base)
-            budget = 4
-            done: set[str] = set()
-            while budget > 0:
-                pending = [
-                    url for url in links if url not in done and links[url][0] != 0
-                ]
-                if not pending:
-                    break
-                url = min(pending, key=lambda item: _fetch_rank(item, links[item]))
-                done.add(url)
-                kind = links[url][0]
-                budget -= 1
-                root, issue = official._get(client_for(url), url)
-                if issue is not None:
-                    continue
-                if not fallback_url:
-                    fallback_url = url
-                levels = _parse_page(root)
-                if levels:
-                    parsed = _Parsed(
-                        levels=levels,
-                        source_title=official._TITLES[kind],
-                        source_url=url,
-                    )
-                    if best is None or parsed.score() > best.score():
-                        best = parsed
-                    if parsed.score()[0] and parsed.score()[1] >= 2:
+            def probe_common() -> None:
+                nonlocal used
+                if complete() or sum(_threshold_count(level) for level in merged) >= 2:
+                    return
+                for path, priority, title in (
+                    ("faq.php", 1, "FAQ"),
+                    ("faqauto.php?content=user_crit", 1, "FAQ"),
+                    ("rules.php", 2, "站规"),
+                    ("faq.php?action=classes", 1, "FAQ"),
+                ):
+                    if used >= _MAX_DOC_REQUESTS:
                         break
-                if official._crawl(url, kind, base_host):
-                    for found, info in official._links(root, url, base).items():
-                        old = links.get(found)
-                        if old is None or official._rank(found, info) < official._rank(
-                            found, old
-                        ):
-                            links[found] = info
-    except (OSError, ValueError, TypeError, RuntimeError, etree.LxmlError):
-        return [], "", fallback_url, "站规核验异常"
-    if best and best.levels:
-        return best.levels, best.source_title or "站点等级规则", best.source_url, ""
-    return [], "", fallback_url, "未解析到本站等级规则"
+                    url = urljoin(base, path)
+                    if url in tried_urls or url == template_url:
+                        continue
+                    tried_urls.add(url)
+                    used += 1
+                    root, issue = official._get(client, url)
+                    if issue is not None or root is None:
+                        continue
+                    merge(_parse_page(root), priority, title, url)
+                    if (
+                        complete()
+                        or sum(_threshold_count(level) for level in merged) >= 2
+                    ):
+                        break
+
+            if template_url:
+                used += 1
+                tried_urls.add(template_url)
+                root, issue = official._get(client_for(template_url), template_url)
+                if issue is None and root is not None:
+                    merge(_parse_page(root), 0, "用户等级", template_url)
+            home, issue = official._get(client, base)
+            used += 1
+            if issue is not None:
+                if merged:
+                    return merged, source_title or "用户等级", source_url, ""
+                return [], "", "", f"首页读取失败（{issue}）"
+            merge(_parse_page(home), 1, "FAQ", base)
+            if not complete():
+                links = official._links(home, base, base)
+                has_local_docs = any(
+                    info[0] != 0
+                    and official._same_site(urlsplit(url).hostname or "", base_host)
+                    and not official._is_doc_host(
+                        urlsplit(url).hostname or "", base_host
+                    )
+                    for url, info in links.items()
+                )
+                if not has_local_docs:
+                    # 首页只链接站外 wiki 时，先回退探测常见站内入口，避免预算被占满。
+                    probe_common()
+                done: set[str] = set()
+                while not complete() and used < _MAX_DOC_REQUESTS:
+                    pending = [
+                        url
+                        for url in links
+                        if url not in done
+                        and links[url][0] != 0
+                        and url != template_url
+                    ]
+                    if not pending:
+                        break
+                    url = min(pending, key=lambda item: _fetch_rank(item, links[item]))
+                    done.add(url)
+                    tried_urls.add(url)
+                    used += 1
+                    root, issue = official._get(client_for(url), url)
+                    if issue is not None or root is None:
+                        continue
+                    kind = links[url][0]
+                    merge(
+                        _parse_page(root),
+                        _page_priority(kind),
+                        official._TITLES[kind],
+                        url,
+                    )
+                    if complete():
+                        break
+                    if official._crawl(url, kind, base_host):
+                        for found, info in official._links(root, url, base).items():
+                            old = links.get(found)
+                            if old is None or _fetch_rank(found, info) < _fetch_rank(
+                                found, old
+                            ):
+                                links[found] = info
+                probe_common()
+    except _READ_EXCEPTIONS:
+        return [], "", source_url, "站规核验异常"
+    if merged:
+        return merged, source_title or "站点等级规则", source_url, ""
+    return [], "", "", "未解析到本站等级规则"
 
 
-def _fetch_rank(
-    url: str, info: tuple[int, str, int, bool]
-) -> tuple[int, int, int, int, str]:
-    # 等级信息优先看 FAQ 与等级页，其次才是规则页。
-    kind = info[0]
-    return (
-        info[2],
-        0 if kind in (2, 3) else 1,
-        kind,
-        len(urlsplit(url).path),
-        url,
-    )
-
-
-def read_level_rules(host_site: Any) -> tuple[list[LevelEntry], str, str, str]:
-    """读取站点 FAQ/规则/Wiki 中的等级门槛与权限。"""
-    return _read_rules(host_site)
+def read_level_rules(
+    host_site: Any,
+    levels_url: str = "",
+    userid: str = "",
+    username: str = "",
+) -> tuple[list[LevelEntry], str, str, str]:
+    """读取站点 FAQ/规则/Wiki 中的等级门槛与权限，并合并多个文档。"""
+    return _read_rules(host_site, levels_url, userid, username)
 
 
 def match_current(levels: list[LevelEntry], current: str) -> int | None:
@@ -514,33 +1194,280 @@ def match_current(levels: list[LevelEntry], current: str) -> int | None:
         if _norm_level(level.name) == key:
             return index
     for index, level in enumerate(levels):
+        if any(_norm_level(alias) == key for alias in level.name_aka):
+            return index
+    for index, level in enumerate(levels):
         name = _norm_level(level.name)
-        if name and (name.startswith(key) or key.startswith(name)):
+        if name and len(key) >= 3 and (name.startswith(key) or key.startswith(name)):
             return index
     return None
 
 
-def _parse_seed_points(root: Any) -> float | None:
-    for row in root.xpath("//tr"):
-        cells = row.xpath("./td|./th")
-        for index, cell in enumerate(cells[:-1]):
-            label = _clean(_text(cell))
-            if not _POINTS_LABEL.match(label):
-                continue
-            match = re.search(r"(-?[\d,]+(?:\.\d+)?)", _clean(_text(cells[index + 1])))
-            if not match:
-                continue
-            try:
-                return float(match[1].replace(",", ""))
-            except ValueError:
-                continue
-    match = _POINTS_INLINE.search(_clean(_text(root)))
-    if match:
-        try:
-            return float(match[1].replace(",", ""))
-        except ValueError:
+def _points_number(text: str) -> float | None:
+    match = re.search(r"(-?[\d,]+(?:\.\d+)?)\s*(万|萬|w)?", text, re.IGNORECASE)
+    if not match:
+        return None
+    try:
+        number = float(match[1].replace(",", ""))
+    except ValueError:
+        return None
+    if match[2]:
+        number *= 10000
+    return number if number >= 0 else None
+
+
+def _parse_seed_points(
+    root: Any, adapter: Any = None, engine: str = ""
+) -> float | None:
+    if root is None:
+        return None
+    if adapter is not None:
+        lines = field_rules.parse_xpath_lines(adapter.seed_points_xpath)
+        if lines:
+            rule = field_rules.FieldRule(
+                "seed_points", lines, filters=("normalize_space",)
+            )
+            for value in field_rules.rule_values(root, rule):
+                number = _points_number(value)
+                if number is not None:
+                    return number
+    if engine:
+        values = [
+            _points_number(value)
+            for value in field_rules.all_values(
+                root, field_rules.preset_rules(engine, "seed_points")
+            )
+        ]
+        numbers = {value for value in values if value is not None}
+        if len(numbers) == 1:
+            return next(iter(numbers))
+        if len(numbers) > 1:
             return None
+    numbers: set[float] = set()
+    for node in root.xpath(
+        "//td | //th | //dt | //div | //span | //strong | //b | //label | //p"
+    ):
+        if node.xpath(
+            "ancestor-or-self::a | ancestor::button | ancestor::noscript | ancestor::nav"
+            " | .//a | .//button | .//select | .//input | .//noscript"
+        ):
+            continue
+        text = _clean(_text(node))
+        if not text or len(text) > 160:
+            continue
+        inline = _POINTS_LABEL.match(text)
+        if inline:
+            value_node = node.getnext()
+            while value_node is not None and not isinstance(value_node.tag, str):
+                value_node = value_node.getnext()
+            value = (
+                _points_number(_text(value_node)) if value_node is not None else None
+            )
+            if value is not None:
+                numbers.add(value)
+            continue
+        inline_match = re.match(
+            r"^(?:做种积分|做種積分|种子积分|種子積分|保种积分|保種積分|seeding\s*points?|seed\s*points?|bonus\s*points?)\s*[:：]\s*(.+)$",
+            text,
+            re.IGNORECASE,
+        )
+        if inline_match:
+            value = _points_number(inline_match[1])
+            if value is not None:
+                numbers.add(value)
+    for match in _POINTS_INLINE.finditer(_clean(_text(root))):
+        value = _points_number(match[0])
+        if value is not None:
+            numbers.add(value)
+    if len(numbers) == 1:
+        return next(iter(numbers))
     return None
+
+
+def _extract_xpath_field(
+    root: Any,
+    field: str,
+    xpath_text: str,
+    preset_engine: str,
+    filters: tuple[str, ...] = ("normalize_space",),
+) -> str:
+    if root is None:
+        return ""
+    lines = field_rules.parse_xpath_lines(xpath_text)
+    if lines:
+        rule = field_rules.FieldRule(field, lines, filters=filters)
+        for value in field_rules.rule_values(root, rule):
+            return value
+    if preset_engine:
+        value = field_rules.first_value(
+            root, field_rules.preset_rules(preset_engine, field)
+        )
+        if value:
+            return value
+    return ""
+
+
+def _read_bonus_page(
+    host_site: Any,
+    base: str,
+    engine: str,
+    userid: str,
+    username: str,
+    adapter: Any,
+    today: date,
+) -> float | None:
+    template = field_rules.bonus_page_template(engine)
+    if not template:
+        return None
+    url = site_routes.expand_template(
+        template, base, userid=userid, username=username, purpose="profile"
+    )
+    if not url:
+        return None
+    try:
+        with closing(
+            RequestUtils(
+                cookies=host_site.cookie,
+                ua=host_site.ua or settings.SITE_USER_AGENT,
+                proxies=settings.PROXY if host_site.proxy else None,
+                timeout=6,
+                verify=True,
+                accept_type="text/html",
+            )
+        ) as client:
+            response = client.get_res(url=url, allow_redirects=False)
+            if response is None or getattr(response, "status_code", 0) != 200:
+                return None
+            html = RequestUtils.get_decoded_html_content(response)
+            if not isinstance(html, str) or not html.strip():
+                return None
+            root = _clean_root(html)
+            if root is None:
+                return None
+            if not _looks_logged_in(root, userid, username):
+                return None
+            if not _identity_matches(root, userid, username):
+                return None
+            value = _extract_xpath_field(
+                root,
+                "bonus_per_hour",
+                adapter.bonus_per_hour_xpath if adapter else "",
+                engine,
+                filters=("normalize_space",),
+            )
+            number = _points_number(value) if value else None
+            if number is not None:
+                return number
+            text = _clean(_text(root))
+            match = re.search(
+                r"(?:每小时能获取|每小時能獲取|You are currently getting)[^0-9]{0,16}"
+                r"([\d,]+(?:\.\d+)?)",
+                text,
+                re.IGNORECASE,
+            )
+            return _points_number(match[1]) if match else None
+    except _READ_EXCEPTIONS:
+        return None
+
+
+def read_level_profile(
+    host_site: Any,
+    adapter: Any = None,
+    userid: str = "",
+    username: str = "",
+    today: date | None = None,
+    need_bonus: bool = False,
+) -> dict[str, Any]:
+    """单站按需读取等级相关字段：做种积分、等级名、加入日期与每小时魔力。"""
+    now = today or plugin_now().date()
+    profile_template = getattr(adapter, "profile_url", "") if adapter else ""
+    page = read_profile_page(
+        host_site,
+        userid=userid,
+        username=username,
+        today=now,
+        profile_template=profile_template,
+        adapter=adapter,
+        need_gazelle=True,
+        max_requests=8 if need_bonus else 9,
+    )
+    engine = page.engine or (
+        getattr(adapter, "engine", "") if adapter is not None else ""
+    )
+    gazelle = page.gazelle or {}
+    root = page.root
+    seed_points: float | None = None
+    if root is not None:
+        seed_points = _parse_seed_points(root, adapter, engine)
+    if seed_points is None and gazelle.get("seed_points") is not None:
+        seed_points = float(gazelle["seed_points"])
+    level_name = ""
+    if root is not None:
+        level_name = _extract_xpath_field(
+            root,
+            "level_name",
+            adapter.level_name_xpath if adapter else "",
+            engine,
+        )
+    if not level_name:
+        level_name = str(gazelle.get("level_name") or "")
+    join_raw = ""
+    if root is not None:
+        join_raw = _extract_xpath_field(
+            root,
+            "join_time",
+            adapter.join_time_xpath if adapter else "",
+            engine,
+        )
+    if not join_raw:
+        join_raw = str(gazelle.get("join_time") or "")
+    join_time = ""
+    if join_raw:
+        parsed_join = parse_date(join_raw, now)
+        join_time = parsed_join.isoformat() if parsed_join else ""
+    bonus_per_hour: float | None = None
+    if root is not None:
+        raw_hour = _extract_xpath_field(
+            root,
+            "bonus_per_hour",
+            adapter.bonus_per_hour_xpath if adapter else "",
+            engine,
+        )
+        if raw_hour:
+            bonus_per_hour = _points_number(raw_hour)
+    if bonus_per_hour is None and gazelle.get("bonus_per_hour") is not None:
+        bonus_per_hour = float(gazelle["bonus_per_hour"])
+    if bonus_per_hour is None and need_bonus and root is not None:
+        base = homepage(getattr(host_site, "url", ""))
+        if base.startswith("http://"):
+            base = "https://" + base[len("http://") :]
+        if base.startswith("https://"):
+            bonus_per_hour = _read_bonus_page(
+                host_site, base, engine, userid, username, adapter, now
+            )
+    seeding_bonus_per_hour = None
+    if gazelle.get("seeding_bonus_per_hour") is not None:
+        seeding_bonus_per_hour = float(gazelle["seeding_bonus_per_hour"])
+    message = page.message
+    if (
+        seed_points is None
+        and root is not None
+        and message
+        in (
+            MESSAGE_OK,
+            MESSAGE_NO_DATE,
+        )
+    ):
+        message = "个人中心未显示做种积分"
+    return {
+        "seed_points": seed_points,
+        "seed_points_at": now.isoformat() if seed_points is not None else "",
+        "level_name": level_name,
+        "join_time": join_time,
+        "bonus_per_hour": bonus_per_hour,
+        "seeding_bonus_per_hour": seeding_bonus_per_hour,
+        "message": message,
+    }
 
 
 def read_seed_points(
@@ -548,6 +1475,8 @@ def read_seed_points(
     userid: str = "",
     username: str = "",
     today: date | None = None,
+    profile_template: str = "",
+    adapter: Any = None,
 ) -> tuple[float | None, str, str]:
     """只读个人中心页面中的做种积分。"""
     base = homepage(getattr(host_site, "url", ""))
@@ -559,11 +1488,27 @@ def read_seed_points(
         return None, "", "缺少站点登录信息"
     userid = str(userid or "").strip()
     username = str(username or "").strip()
-    candidates = _candidate_urls(base, userid, username)
+    engine_explicit = getattr(adapter, "engine", "") if adapter is not None else ""
+    if adapter is None and profile_template:
+        adapter = site_routes.SiteAdapter(profile_url=profile_template)
+    elif adapter is not None and profile_template and not adapter.profile_url:
+        adapter = adapter.model_copy(update={"profile_url": profile_template})
+    preset = field_rules.profile_preset_url(engine_explicit, userid, username)
+    candidates = site_routes.profile_candidates(
+        base,
+        userid,
+        username,
+        profile_template or (getattr(adapter, "profile_url", "") if adapter else ""),
+        preset,
+    )
     if not candidates or (not userid and not username):
         return None, "", "缺少有效账号快照"
     now = today or plugin_now().date()
     message = "暂时无法读取站点个人中心"
+    seen_root = False
+    tried: set[str] = set()
+    total = 0
+    max_requests = 9
     try:
         with closing(
             RequestUtils(
@@ -575,39 +1520,225 @@ def read_seed_points(
                 accept_type="text/html",
             )
         ) as client:
-            for url in candidates:
+
+            def inspect(url: str) -> float | None:
+                nonlocal message, seen_root, total
+                if url in tried or total >= max_requests:
+                    return None
+                tried.add(url)
+                total += 1
                 try:
                     response = client.get_res(url=url, allow_redirects=False)
                 except _READ_EXCEPTIONS:
-                    continue
+                    return None
                 if response is None:
-                    continue
+                    return None
                 status = getattr(response, "status_code", 0)
                 if status in (301, 302, 303, 307, 308):
-                    if _redirects_to_login(response):
-                        message = "站点登录状态已失效，请更新站点 Cookie"
-                    continue
+                    location = ""
+                    headers = getattr(response, "headers", None)
+                    if headers is not None:
+                        location = str(headers.get("Location") or "")
+                    message = (
+                        "站点登录状态已失效，请更新站点 Cookie"
+                        if re.search(r"(?:login|signin|auth)", location, re.IGNORECASE)
+                        else message
+                    )
+                    return None
                 if status != 200:
-                    continue
+                    return None
                 html = RequestUtils.get_decoded_html_content(response)
                 if not isinstance(html, str) or not html.strip():
-                    continue
+                    return None
                 root = _clean_root(html)
                 if root is None:
-                    continue
+                    return None
                 if not _looks_logged_in(root, userid, username):
                     message = "站点登录状态已失效，请更新站点 Cookie"
-                    continue
+                    return None
                 if not _identity_matches(root, userid, username):
                     message = "无法核实个人中心账号与当前快照一致"
-                    continue
-                value = _parse_seed_points(root)
+                    return None
+                seen_root = True
+                engine = field_rules.detect_engine(
+                    root, html, url, explicit=engine_explicit
+                )
+                value = _parse_seed_points(root, adapter, engine)
+                if value is not None:
+                    message = ""
+                return value
+
+            for url in candidates:
+                value = inspect(url)
                 if value is not None:
                     return value, now.isoformat(), ""
-                message = "个人中心未显示做种积分"
-    except (OSError, ValueError, TypeError, RuntimeError, etree.LxmlError):
+            if not seen_root and total < max_requests:
+                discovered, used = site_routes.fetch_discovered_profiles(
+                    client, base, userid, username, seen=tried
+                )
+                total += used
+                for url in discovered:
+                    if total >= max_requests:
+                        break
+                    value = inspect(url)
+                    if value is not None:
+                        return value, now.isoformat(), ""
+            if engine_explicit == "gazelle_json" and total < max_requests:
+                payload, used = site_routes.fetch_gazelle_user(client, base, userid)
+                total += used
+                fields = field_rules.gazelle_fields(payload)
+                gid = str(fields.get("id") or "")
+                gname = str(fields.get("username") or "")
+                identity = (bool(userid) and gid == str(userid)) or (
+                    bool(username) and gname.casefold() == username.casefold()
+                )
+                if identity and fields.get("seed_points") is not None:
+                    return float(fields["seed_points"]), now.isoformat(), ""
+    except _READ_EXCEPTIONS:
         return None, "", "读取站点个人中心失败"
+    if seen_root and not message:
+        message = "个人中心未显示做种积分"
     return None, "", message
+
+
+def _requirement_gap(
+    requirements: dict[str, Any],
+    values: dict[str, Any],
+    today: date,
+) -> dict[str, float | str | None]:
+    unmet: dict[str, float | str | None] = {}
+    if requirements.get("weeks") is not None:
+        join_at = values.get("join_at")
+        required = float(requirements["weeks"])
+        if join_at is None:
+            unmet["weeks"] = "unknown"
+        else:
+            current = max(0.0, (today - join_at).days / 7)
+            if current < required:
+                unmet["weeks"] = required - current
+    for key in (
+        "upload",
+        "download",
+        "seeding_size",
+        "seeding",
+        "leeching",
+        "snatches",
+        "uploads",
+        "posts",
+        "adoptions",
+        "seeding_time",
+        "average_seeding_time",
+        "bonus",
+        "bonus_per_hour",
+        "seed_points",
+    ):
+        required = requirements.get(key)
+        if required is None:
+            continue
+        actual = values.get(key)
+        if actual is None:
+            unmet[key] = "unknown"
+            continue
+        gap = max(0.0, float(required) - float(actual))
+        if gap > 0:
+            unmet[key] = gap
+    required_ratio = requirements.get("ratio")
+    if required_ratio is not None:
+        actual_ratio = values.get("ratio")
+        if actual_ratio is None:
+            unmet["ratio"] = "unknown"
+        else:
+            gap = max(0.0, float(required_ratio) - float(actual_ratio))
+            if gap > 0:
+                unmet["ratio"] = gap
+                uploaded = values.get("uploaded")
+                downloaded = values.get("downloaded")
+                if uploaded is not None and downloaded is not None and downloaded > 0:
+                    needed = float(required_ratio) * float(downloaded) - float(uploaded)
+                    if needed > 0:
+                        unmet["required_upload"] = needed
+    required_hnr = requirements.get("hnr_unsatisfied")
+    if required_hnr is not None:
+        actual_hnr = values.get("hnr_unsatisfied")
+        if actual_hnr is None:
+            unmet["hnr_unsatisfied"] = "unknown"
+        elif float(actual_hnr) > float(required_hnr):
+            unmet["hnr_unsatisfied"] = float(actual_hnr) - float(required_hnr)
+    return unmet
+
+
+def _group_requirements(group: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in group.items()
+        if key in _THRESHOLD_FIELDS and value is not None
+    }
+
+
+def level_progress(
+    levels: list[LevelEntry],
+    current_index: int | None,
+    values: dict[str, Any],
+    today: date,
+) -> LevelProgress | None:
+    """只读计算下一普通等级缺口，不参与保号判定。"""
+    if current_index is None or current_index < 0 or current_index >= len(levels):
+        return LevelProgress(message="当前等级未匹配到等级列表。")
+    current = levels[current_index]
+    if current.group_type != "user":
+        return LevelProgress(message="当前等级不是普通用户等级，暂不计算下一级缺口。")
+    next_index = current_index + 1
+    if next_index >= len(levels) or levels[next_index].group_type != "user":
+        return LevelProgress(message="已是最高普通等级或没有下一普通等级。")
+    target = levels[next_index]
+    requirements = {
+        name: getattr(target, name)
+        for name in _THRESHOLD_FIELDS
+        if getattr(target, name) is not None
+    }
+    primary = _requirement_gap(requirements, values, today)
+    alternative_unmet: list[dict[str, float | str | None]] = []
+    met = False
+    if target.alternatives:
+        satisfied = False
+        for group in target.alternatives:
+            gaps = _requirement_gap(_group_requirements(group), values, today)
+            if not gaps:
+                satisfied = True
+            else:
+                alternative_unmet.append(gaps)
+        met = satisfied and not primary
+        if satisfied:
+            primary = {}
+        if not satisfied and not alternative_unmet:
+            alternative_unmet.append({"alternatives": "unknown"})
+    else:
+        met = not primary
+    estimated_days: float | None = None
+    if not met and len(primary) == 1:
+        key, gap = next(iter(primary.items()))
+        if (
+            key in ("bonus", "seed_points")
+            and isinstance(gap, (int, float))
+            and gap > 0
+        ):
+            rate_key = "bonus_per_hour" if key == "bonus" else "seeding_bonus_per_hour"
+            rate = values.get(rate_key)
+            if rate is not None and float(rate) > 0:
+                estimated_days = round(float(gap) / float(rate) / 24, 1)
+    message = ""
+    if any(value == "unknown" for value in primary.values()) or any(
+        any(value == "unknown" for value in gaps.values()) for gaps in alternative_unmet
+    ):
+        message = "部分条件缺少数据，暂无法完整计算。"
+    return LevelProgress(
+        next_level=target.name,
+        met=met,
+        unmet=primary,
+        alternative_unmet=alternative_unmet,
+        estimated_days=estimated_days,
+        message=message,
+    )
 
 
 def latest_account(rows: Any) -> tuple[str, str]:
@@ -631,14 +1762,36 @@ def latest_account(rows: Any) -> tuple[str, str]:
     return "", ""
 
 
-def cache_fresh(fetched_at: str, parsed: bool, now: datetime) -> bool:
+def _has_any_threshold(levels: list[Any]) -> bool:
+    for item in levels:
+        if isinstance(item, dict):
+            if any(item.get(name) is not None for name in _THRESHOLD_FIELDS) or bool(
+                item.get("alternatives")
+            ):
+                return True
+        elif _has_threshold(item):
+            return True
+    return False
+
+
+def has_level_thresholds(levels: list[Any]) -> bool:
+    """判断解析结果是否包含至少一个可用的等级门槛或替代条件。"""
+    return _has_any_threshold(levels)
+
+
+def cache_fresh(fetched_at: str, levels: list[Any], now: datetime) -> bool:
     try:
         saved = datetime.fromisoformat(fetched_at)
     except (ValueError, TypeError):
         return False
-    days = CACHE_DAYS if parsed else FAIL_CACHE_DAYS
+    if not levels:
+        ttl = timedelta(minutes=FAIL_CACHE_MINUTES)
+    elif not _has_any_threshold(levels):
+        ttl = timedelta(hours=PARTIAL_CACHE_HOURS)
+    else:
+        ttl = timedelta(days=CACHE_DAYS)
     try:
         age = (now - saved).total_seconds()
     except TypeError:
         return False
-    return 0 <= age < timedelta(days=days).total_seconds()
+    return 0 <= age < ttl.total_seconds()
