@@ -7,6 +7,7 @@ from app.plugins.siteinsights import SiteInsights, report
 from app.plugins.siteinsights.attendance import Attendance
 from app.plugins.siteinsights.reports import (
     LINE_WIDTH,
+    TRAFFIC_WIDTH,
     alert_lines,
     cell_width,
     previous,
@@ -87,15 +88,13 @@ def test_daily_report():
     )
     body = report(data, today, today, 1)
     for line in [
-        "📤 累计上传 300.00B",
-        "📥 累计下载 250.00B",
+        "📤 累计上传 300.0B",
+        "📥 累计下载 250.0B",
         "🌱 做种数量 26 个",
-        "📦 做种体积 4.00KiB",
+        "📦 做种体积 4.0KiB",
         "📋 今日流量 2/3 站",
-        "• 甲",
-        "上传:40.00B 下载:5.00B",
-        "• 乙",
-        "上传:20.00B 下载:5.00B",
+        "• 甲 ↑40.0B ↓5.0B",
+        "• 乙 ↑20.0B ↓5.0B",
         "✅ 签到 1/3|未确认 1",
         "⚠️ 未签到 乙",
         "🌐 在线 50.0%|未知 1",
@@ -125,8 +124,8 @@ def test_missing_data_never_becomes_zero():
     )
     body = report(snapshot, day, day, 2)
     for line in [
-        "📤 累计上传 400.00B",
-        "📥 累计下载 800.00B",
+        "📤 累计上传 400.0B",
+        "📥 累计下载 800.0B",
         "🌱 做种数量 —",
         "📦 做种体积 —",
         "📋 今日流量 0/2 站",
@@ -179,12 +178,12 @@ def test_monthly_and_weekly_periods():
     )
     body = report(data, start, end, 2)
     for line in [
-        "📤 累计上传 200.00B",
-        "📥 累计下载 50.00B",
+        "📤 累计上传 200.0B",
+        "📥 累计下载 50.0B",
         "🌱 做种数量 59 个",
-        "📦 做种体积 59.00KiB",
+        "📦 做种体积 59.0KiB",
         "📋 本期流量 1/1 站",
-        "上传:31.00B 下载:31.00B",
+        "• 甲 ↑31.0B ↓31.0B",
         "✅ 签到 0/1|未确认 1",
         "💎 魔力排行：甲 +31",
     ]:
@@ -192,7 +191,7 @@ def test_monthly_and_weekly_periods():
     assert all(cell_width(line) <= LINE_WIDTH for line in body.splitlines())
     weekly = report(data, date(2024, 3, 25), end, 2)
     assert "📋 本期流量 1/1 站" in weekly
-    assert "上传:7.00B 下载:7.00B" in weekly
+    assert "• 甲 ↑7.0B ↓7.0B" in weekly
 
 
 def test_digest_once_with_fallback_and_private_names(monkeypatch):
@@ -287,12 +286,79 @@ def test_notice_lines_fit_mobile_width_and_split_long_values():
     data = Snapshot(today=str(today), sites=sites)
     body = report(data, today, today, 3)
     lines = body.splitlines()
-    assert all(cell_width(line) <= LINE_WIDTH for line in lines), body
-    assert "上传:999.99GiB" in lines and "下载:999.99GiB" in lines
+    assert all(
+        cell_width(line)
+        <= (TRAFFIC_WIDTH if "↑" in line and "↓" in line else LINE_WIDTH)
+        for line in lines
+    ), body
+    assert "↑999.99GiB ↓999.99GiB" in body
+    assert not any("上传:" in line or "下载:" in line for line in lines)
     assert "⚠️ 未签到 " in body and "\n   " in body
     alerts = alert_lines([s for s in sites if s.alerts])
-    assert alerts == ["🔴 站点1 · 分享率偏低", "   连续 7 天上传无增长"]
+    assert alerts == ["🔴 站点1 · 分享率偏低", "   上传停滞7天"]
     assert all(cell_width(line) <= LINE_WIDTH for line in alerts)
+
+
+def test_traffic_lines_stay_on_one_line_and_compact_alerts():
+    day = date(2026, 12, 16)
+    history = [
+        Point(
+            day=str(day),
+            upload=10,
+            download=5,
+            ratio=2,
+            seeding=1,
+            size=1,
+            up=400 * 1024**3,
+            down=200 * 1024**3,
+            bonus_delta=1,
+        )
+    ]
+    longpt = Site(id="1", name="LongPT", signed_today=True, history=history)
+    panda = Site(
+        id="2",
+        name="熊猫高清",
+        signed_today=True,
+        history=[
+            Point(
+                day=str(day),
+                upload=10,
+                download=5,
+                ratio=2,
+                seeding=1,
+                size=1,
+                up=int(40.96 * 1024**3),
+                down=0,
+            )
+        ],
+    )
+    body = report(Snapshot(today=str(day), sites=[longpt, panda]), day, day, 3)
+    lines = body.splitlines()
+    assert "• LongPT ↑400.0GiB ↓200.0GiB" in lines
+    assert "• 熊猫高清 ↑40.96GiB ↓0.0B" in lines
+    assert all(
+        cell_width(line) <= TRAFFIC_WIDTH
+        for line in lines
+        if "↑" in line and "↓" in line
+    )
+    assert "上传:" not in body and "下载:" not in body
+    assert "400.00GiB" not in body and "0.00B" not in body
+    alerts = alert_lines(
+        [
+            Site(
+                id="3",
+                name="高清视界",
+                alerts=["做种体积下降 78%", "连续 7 天上传无增长"],
+            )
+        ]
+    )
+    assert alerts == ["🔴 高清视界 · 做种体积↓78%", "   上传停滞7天"]
+    assert all(cell_width(line) <= LINE_WIDTH for line in alerts)
+    long_alert = alert_lines(
+        [Site(id="4", name="HD-Torrents", alerts=["暂无有效快照"])]
+    )
+    assert long_alert == ["🔴 HD-Torrents·暂无有效快照"]
+    assert all(cell_width(line) <= LINE_WIDTH for line in long_alert)
 
 
 def test_notice_icons_titles_and_zero_notice():

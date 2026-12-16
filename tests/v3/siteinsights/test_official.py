@@ -435,3 +435,55 @@ def test_rules_template_failure_falls_back_to_home(pages):
     routes["custom.php"] = SimpleNamespace(status_code=404)
     result = official.read_official(SITE, rules_url="/custom.php")
     assert result is not None and result.normal_days == 80
+
+
+def test_park_keyword_is_ignored_and_keeps_retention_level(pages):
+    routes, _ = pages
+    routes[""] = RULES
+    routes["rules.php"] = (
+        "1.Veteran User及以上等级用户会永远保留；\n"
+        "2.中校及以上用户Park后不会被删除帐号。"
+    )
+    result = official.read_official(SITE)
+    assert result is not None and not result.conflict
+    assert result.exempt_min_level == "Veteran User"
+    assert "Park" not in " ".join(result.sources[0].quotes)
+
+
+def test_same_site_https_redirect_is_followed(pages):
+    routes, _ = pages
+    routes[""] = SimpleNamespace(status_code=302, headers={"Location": "/index.php"})
+    routes["index.php"] = RULES
+    routes["rules.php"] = "连续30天未登录删除账号。"
+    result = official.read_official(SITE)
+    assert result is not None and result.normal_days == 30
+    assert result.sources[0].url == BASE + "rules.php"
+
+
+def test_nexusphp_home_falls_back_to_common_rule_paths(pages):
+    routes, http = pages
+    routes[""] = '<a href="usercp.php">控制面板</a><a href="torrents.php">种子</a>'
+    routes["rules.php"] = "1.Veteran User及以上等级用户会永远保留；"
+    routes["faq.php"] = "Veteran User及以上用户会永远保留账号。"
+    result = official.read_official(SITE)
+    assert result is not None and result.exempt_min_level == "Veteran User"
+    assert result.exempt_levels == ["Veteran User"]
+    assert not result.conflict
+    called = {item.kwargs["url"] for item in http.return_value.get_res.call_args_list}
+    assert {BASE + "rules.php", BASE + "faq.php"} <= called
+
+
+def test_limit_quotes_collected_separately_from_retention(pages):
+    routes, _ = pages
+    routes[""] = RULES
+    routes["rules.php"] = (
+        "盒子限速 125 MiB/s，72小时内上传量不超过3倍种子体积。<br>"
+        "未封存账号30天不登录删除。<br>为什么端口会被限速？"
+    )
+    result = official.read_official(SITE)
+    assert result is not None and result.normal_days == 30
+    assert result.limit_sources
+    assert result.limit_sources[0].url == BASE + "rules.php"
+    quotes = " ".join(result.limit_sources[0].quotes)
+    assert "盒子限速 125 MiB/s" in quotes
+    assert "为什么端口" not in quotes

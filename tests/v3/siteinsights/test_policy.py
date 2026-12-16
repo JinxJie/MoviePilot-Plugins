@@ -260,6 +260,36 @@ def run(instance):
     job["func"](**job["func_kwargs"])
 
 
+def test_limit_rules_endpoint_and_cache(runtime):
+    instance, _, read, store = runtime
+    read.return_value = Official(
+        normal_days=30,
+        sources=[],
+        limit_sources=[
+            Evidence(
+                title="站规",
+                url="https://one.invalid/rules.php",
+                quotes=["盒子限速 100 MiB/s，72小时内上传量不超过3倍种子体积。"],
+            )
+        ],
+    )
+    assert instance.refresh_rules(None, REQUEST).saved
+    stored = store["limit-rules"]["1"]
+    assert stored["site_name"] == "一站"
+    assert stored["domain"] == "one.invalid"
+    assert stored["sources"][0]["quotes"] == [
+        "盒子限速 100 MiB/s，72小时内上传量不超过3倍种子体积。"
+    ]
+    assert stored["parsed"]["limit72h"] == "3倍种子体积限制"
+    assert stored["parsed"]["user"] == ""
+    result = instance.limit_rules(None)
+    assert [entry.site_name for entry in result.entries] == ["一站"]
+    assert result.entries[0].sources[0].url.endswith("rules.php")
+    assert result.entries[0].parsed.limit72h == "3倍种子体积限制"
+    instance.init_plugin({"retention": True, "privacy": True})
+    assert instance.limit_rules(None).entries == []
+
+
 def test_default_collection_without_notifications_and_manual_refresh(runtime):
     instance, data, read, store = runtime
     assert instance.get_state() and "retention_official" not in instance.get_form()[1]
@@ -289,7 +319,7 @@ def test_default_collection_without_notifications_and_manual_refresh(runtime):
 def test_account_isolated_profile_and_zero_notice(runtime):
     instance, data, _, _ = runtime
     instance.init_plugin({"retention": True, "retention_notify": True})
-    today = plugin_now().date()
+    today = plugin.plugin_now().date()
     data.today = today.isoformat()
     site = data.sites[0]
     site._retention_level = "User"
@@ -318,7 +348,7 @@ def test_account_isolated_profile_and_zero_notice(runtime):
 def test_exempt_site_is_not_notified(runtime):
     instance, data, _, _ = runtime
     instance.init_plugin({"retention": True, "retention_notify": True})
-    today = plugin_now().date()
+    today = plugin.plugin_now().date()
     data.today = today.isoformat()
     site = data.sites[0]
     site._retention_level = "Nexus Master"
@@ -359,3 +389,44 @@ def test_paused_reload_and_stop_do_not_write(runtime):
     instance.stop_service()
     assert not instance.refresh_rules(None, REQUEST).saved
     assert not store
+
+
+def test_level_alias_order_resolves_threshold_and_conflict():
+    official = Official(
+        exempt_min_level="Veteran User",
+        exempt_levels=["Veteran User", "上校"],
+        conflict=True,
+        conflict_fields=["exempt_min_level"],
+    )
+    cache = RuleCache(rules=official, verified=TODAY)
+    order = [
+        ["User", "列兵"],
+        ["中校", "Insane User"],
+        ["上校", "Veteran User"],
+        ["少将", "Extreme User"],
+    ]
+    status = assess(
+        station("上校"),
+        TODAY,
+        Preferences(),
+        profile(5),
+        cache,
+        level_order=order,
+    )
+    assert status.state == "exempt" and "冲突" not in status.policy_note
+    lower = assess(
+        station("中校"),
+        TODAY,
+        Preferences(),
+        profile(5),
+        cache,
+        level_order=order,
+    )
+    assert lower.state == "ok"
+
+
+def test_standard_nexusphp_order_fallback_without_level_list():
+    cache = RuleCache(rules=Official(exempt_min_level="Veteran User"), verified=TODAY)
+    high = assess(station("Ultimate User"), TODAY, Preferences(), profile(5), cache)
+    low = assess(station("Elite User"), TODAY, Preferences(), profile(5), cache)
+    assert high.state == "exempt" and low.state == "ok"

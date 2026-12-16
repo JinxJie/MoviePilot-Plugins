@@ -1,5 +1,6 @@
 """定时报告的周期汇总与推送日状态。"""
 
+import re
 import unicodedata
 from collections.abc import Callable, Iterable
 from datetime import date, timedelta
@@ -7,8 +8,9 @@ from typing import Any
 
 from .statistics import Point, Site, Snapshot
 
-# 手机通知单行最多 14 个全角字符，约 28 个半角列。
+# 手机通知单行最多 14 个全角字符，约 28 个半角列；流量行允许略宽以避免折断箭头组。
 LINE_WIDTH = 28
+TRAFFIC_WIDTH = 32
 SEVERE_ALERTS = ("分享率", "上传无增长", "下降", "失败", "无有效快照")
 STAGE_ICONS = {"overdue": "🔴", "pending": "❓"}
 
@@ -27,7 +29,10 @@ def traffic(n: float | None) -> str:
         return "—"
     for unit in ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]:
         if abs(n) < 1024 or unit == "EiB":
-            return f"{n:.2f} {unit}"
+            text = f"{n:.2f}"
+            if text.endswith(".00"):
+                text = text[:-1]
+            return f"{text} {unit}"
         n /= 1024
     raise AssertionError
 
@@ -35,22 +40,6 @@ def traffic(n: float | None) -> str:
 def compact(n: float | None) -> str:
     """通知用紧凑流量：数字与单位之间不留空格。"""
     return traffic(n).replace(" ", "")
-
-
-def pack(parts: list[str], sep: str = "|") -> list[str]:
-    """把片段拼成不超宽的行，超出时拆行。"""
-    lines: list[str] = []
-    current = ""
-    for part in parts:
-        candidate = f"{current}{sep}{part}" if current else part
-        if current and cell_width(candidate) > LINE_WIDTH:
-            lines.append(current)
-            current = part
-        else:
-            current = candidate
-    if current:
-        lines.append(current)
-    return lines
 
 
 def wrap(
@@ -100,20 +89,33 @@ def report_title(label: str, start: date, end: date) -> str:
     return f"📊 站点{label} {span}"
 
 
+def _alert_text(alert: str) -> str:
+    text = alert.strip()
+    text = re.sub(r"^(做种数|做种体积)下降\s*(\d+%)$", r"\1↓\2", text)
+    text = re.sub(r"^连续\s*(\d+)\s*天上传无增长$", r"上传停滞\1天", text)
+    return text
+
+
 def alert_lines(sites: Iterable[Site]) -> list[str]:
     lines: list[str] = []
     for site in sites:
-        if not site.alerts:
+        original = [alert.strip() for alert in site.alerts if alert.strip()]
+        if not original:
             continue
-        severe = any(k in alert for alert in site.alerts for k in SEVERE_ALERTS)
+        alerts = [_alert_text(alert) for alert in original]
+        severe = any(k in alert for alert in original for k in SEVERE_ALERTS)
         icon = "🔴" if severe else "🟡"
-        head = f"{icon} {site.name} · {site.alerts[0]}"
+        head = f"{icon} {site.name} · {alerts[0]}"
         if cell_width(head) > LINE_WIDTH:
-            lines.append(f"{icon} {site.name}")
-            lines.extend(f"   {alert}" for alert in site.alerts)
-            continue
+            compact_head = f"{icon} {site.name}·{alerts[0]}"
+            if cell_width(compact_head) <= LINE_WIDTH:
+                head = compact_head
+            else:
+                lines.append(f"{icon} {site.name}")
+                lines.extend(f"   {alert}" for alert in alerts)
+                continue
         lines.append(head)
-        lines.extend(f"   {alert}" for alert in site.alerts[1:])
+        lines.extend(f"   {alert}" for alert in alerts[1:])
     return lines
 
 
@@ -222,8 +224,13 @@ def report(data: Snapshot, start: date, end: date, limit: int) -> str:
     scope = "今日" if start == end else "本期"
     lines.append(f"📋 {scope}流量 {len(traffic_sites)}/{len(data.sites)} 站")
     for name, up, down in traffic_sites:
-        lines.append(f"• {name}")
-        lines += pack([f"上传:{compact(up)}", f"下载:{compact(down)}"], sep=" ")
+        detail = f"↑{compact(up)} ↓{compact(down)}"
+        row = f"• {name} {detail}"
+        if cell_width(row) <= TRAFFIC_WIDTH:
+            lines.append(row)
+        else:
+            lines.append(f"• {name}")
+            lines.append(f"   {detail}")
 
     lines.append("")
     lines += status_lines(data)

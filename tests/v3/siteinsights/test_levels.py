@@ -204,11 +204,19 @@ def _level_info(instance, monkeypatch, storage, *, levels_result, seed_result):
     )
     calls = {"rules": 0, "seed": 0}
 
-    def rules(_host, levels_url="", userid="", username=""):
+    def rules(_host, levels_url="", userid="", username="", **_kwargs):
         calls["rules"] += 1
         return levels_result
 
-    def seed(_host, adapter=None, userid="", username="", today=None, need_bonus=False):
+    def seed(
+        _host,
+        adapter=None,
+        userid="",
+        username="",
+        today=None,
+        need_bonus=False,
+        **_kwargs,
+    ):
         calls["seed"] += 1
         return {
             "seed_points": seed_result[0],
@@ -233,7 +241,7 @@ def _level_info(instance, monkeypatch, storage, *, levels_result, seed_result):
 
 def test_level_endpoint_caches_rules_and_reads_seed_points(monkeypatch):
     instance = plugin.SiteInsights()
-    instance.init_plugin({})
+    instance.init_plugin({"enabled": True})
     storage = {}
     entries = [
         LevelEntry(
@@ -267,10 +275,16 @@ def test_level_endpoint_caches_rules_and_reads_seed_points(monkeypatch):
     assert calls == {"rules": 1, "seed": 1}
     second = instance.level(None, 1)
     assert second.parsed and second.current_index == 1
-    assert calls == {"rules": 1, "seed": 2}
+    assert calls == {"rules": 1, "seed": 1}
+    assert storage["levels-info"]["1"]["data"]["parsed"] is True
     refreshed = instance.level(None, 1, refresh=True)
-    assert refreshed.parsed and calls == {"rules": 2, "seed": 3}
+    assert refreshed.parsed and calls == {"rules": 2, "seed": 2}
     assert "one.invalid" in storage["levels-rules"]["1"]["domain"]
+    instance._preload_level("1")
+    assert calls == {"rules": 3, "seed": 3}
+    cached = instance.level(None, 1)
+    assert cached.parsed and cached.current_index == 1
+    assert calls == {"rules": 3, "seed": 3}
 
 
 def test_level_endpoint_fallback_keeps_current_level_and_source(monkeypatch):

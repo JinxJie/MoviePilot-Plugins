@@ -192,6 +192,8 @@ export const defaults = {
   retention: false,
   retention_notify: false,
   retention_notify_days: 20,
+  refresh_interval_minutes: 10,
+  use_system_proxy: false,
   retention_community: false,
   retention_time: '09:00',
   retention_rules: {} as Record<string, RetentionRule>,

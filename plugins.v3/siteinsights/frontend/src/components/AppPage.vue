@@ -35,6 +35,11 @@ import {
 import Trend from './Trend.vue';
 import SharePanel from './SharePanel.vue';
 import SiteStatus from './SiteStatus.vue';
+import InsightCard from './InsightCard.vue';
+import InsightDialog from './InsightDialog.vue';
+import LimitRules from './LimitRules.vue';
+import LimitRulesDialog from './LimitRulesDialog.vue';
+import SiteRuleExcerpts from './SiteRuleExcerpts.vue';
 import RetentionDetail from './RetentionDetail.vue';
 import Masthead from './Masthead.vue';
 import Analysis from './Analysis.vue';
@@ -79,6 +84,8 @@ const rankBy = ref<Metric>('up'),
   rankDialog = ref(false),
   shareDialog = ref(false),
   statusDialog = ref(false),
+  insightDialog = ref(false),
+  limitDialog = ref(false),
   levelId = ref(''),
   period = ref(7),
   start = ref(''),
@@ -223,6 +230,8 @@ function navigate(tab: string, id = '') {
   rankDialog.value = false;
   shareDialog.value = false;
   statusDialog.value = false;
+  insightDialog.value = false;
+  limitDialog.value = false;
   levelId.value = '';
   editing.value = false;
   top();
@@ -259,7 +268,6 @@ async function save(next: Config) {
       throw Error();
     if (epoch !== generation) return;
     editing.value = false;
-    data.value = { today: '', sites: [] };
     config.value = next;
     requestRefresh();
     top();
@@ -278,7 +286,13 @@ function favorite(id: string) {
 }
 const detail = ref<InstanceType<typeof RetentionDetail>>();
 const dialogOpen = computed(
-  () => rankDialog.value || shareDialog.value || statusDialog.value || !!levelId.value,
+  () =>
+    rankDialog.value ||
+    shareDialog.value ||
+    statusDialog.value ||
+    insightDialog.value ||
+    limitDialog.value ||
+    !!levelId.value,
 );
 watch(dialogOpen, (open) => root.value?.classList.toggle('si-dialog-open', open));
 const requestRefresh = useDayRefresh(
@@ -320,6 +334,8 @@ onDeactivated(() => {
   rankDialog.value = false;
   shareDialog.value = false;
   statusDialog.value = false;
+  insightDialog.value = false;
+  limitDialog.value = false;
   levelId.value = '';
   if (loading.value || saving.value || detail.value?.working) requestRefresh();
   loading.value = false;
@@ -331,6 +347,8 @@ onBeforeUnmount(() => {
   rankDialog.value = false;
   shareDialog.value = false;
   statusDialog.value = false;
+  insightDialog.value = false;
+  limitDialog.value = false;
   levelId.value = '';
   root.value?.classList.remove('si-dialog-open');
 });
@@ -558,21 +576,27 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
               </p>
               <p v-if="!history.length" class="si-muted">所选日期没有记录</p>
             </section>
-            <section v-if="insight || issues.length" class="si-card">
-              <h2 class="si-heading">数据洞察</h2>
-              <p v-if="insight">{{ insight }}</p>
-              <SiteRow
-                v-for="s in issues"
-                :key="s.id"
-                :name="s.name"
-                class="si-line"
-                :disabled="!!site"
-                @open="open(s.id)"
-              >
-                <span class="si-site-label"><SiteIcon :site="s" small />{{ s.name }}</span
-                ><span class="si-warn">{{ s.alerts.join(' · ') }}</span>
-              </SiteRow>
-            </section>
+            <InsightCard
+              v-if="!site && (insight || issues.length)"
+              :insight="insight"
+              :issues="issues"
+              @open="open"
+              @more="insightDialog = true"
+            />
+            <LimitRules
+              v-if="!site"
+              :api="api"
+              :plugin-id="pluginId"
+              :version="last || today"
+              @more="limitDialog = true"
+            />
+            <SiteRuleExcerpts
+              v-if="site"
+              :api="api"
+              :plugin-id="pluginId"
+              :site-id="site.id"
+              :version="last || today"
+            />
             <div class="si-muted">
               流量按站点记账，做种体积按站相加，可能包含重复文件。综合分享率按有效站点总上传与总下载计算。
             </div>
@@ -638,6 +662,20 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
       @level="openLevel"
       @refresh="requestRefresh"
       @close="statusDialog = false"
+    />
+    <InsightDialog
+      v-if="insightDialog && !site"
+      :insight="insight"
+      :issues="issues"
+      @open="open"
+      @close="insightDialog = false"
+    />
+    <LimitRulesDialog
+      v-if="limitDialog && !site"
+      :api="api"
+      :plugin-id="pluginId"
+      :version="last || today"
+      @close="limitDialog = false"
     />
     <LevelDialog
       v-if="levelSite && today"

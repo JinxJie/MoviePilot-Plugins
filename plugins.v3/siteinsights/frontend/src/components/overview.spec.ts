@@ -140,7 +140,8 @@ describe('站点总览', () => {
     });
     try {
       expect(w.findAll('.status-actions button').map((b) => b.text())).not.toContain('下一页');
-      expect(w.findAll('.status-row:not(.status-head)')).toHaveLength(6);
+      expect(w.findAll('.status-row:not(.status-head)')).toHaveLength(7);
+      expect(w.get('.status-list').classes()).toContain('status-list-scroll');
       await w.get('.si-row > button').trigger('click');
       expect(w.emitted('more')).toHaveLength(1);
     } finally {
@@ -338,7 +339,7 @@ describe('站点总览', () => {
     });
     try {
       await flushPromises();
-      expect(w.findAll('.status-row:not(.status-head)')).toHaveLength(6);
+      expect(w.findAll('.status-row:not(.status-head)')).toHaveLength(12);
       const all = w.findAll('.status-actions button').find((b) => b.text() === '核验全部站点')!;
       await all.trigger('click');
       await flushPromises();

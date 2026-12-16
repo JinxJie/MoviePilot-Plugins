@@ -90,7 +90,7 @@ describe('站点状态保号概览', () => {
       '未配置1',
       '已停用1',
     ]);
-    expect(names()).toEqual(['G', 'D', 'C', 'F', 'B', 'A']);
+    expect(names()).toEqual(['G', 'D', 'C', 'F', 'B', 'A', 'E', 'I', 'H', 'J']);
     const labels = wrapper.findAll('.status-actions button').map((b) => b.text());
     expect(labels).not.toContain('上一页');
     expect(labels).not.toContain('下一页');

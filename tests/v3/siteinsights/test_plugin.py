@@ -167,7 +167,7 @@ def test_reports_only_include_selected_interval():
     )
     day = date(2026, 12, 13)
     result = report(data, day, day, 3)
-    assert "100.00B" in result and "10.00B" in result and "500.00B" not in result
+    assert "100.0B" in result and "10.0B" in result and "500.0B" not in result
     assert "—" in report(data, day - timedelta(days=1), day - timedelta(days=1), 3)
 
 
@@ -235,6 +235,7 @@ def test_api_models_and_admin(monkeypatch):
         "/directory",
         "/attendance",
         "/check-cron",
+        "/limit-rules",
         "/refresh",
         "/refresh-login",
         "/refresh-rules",

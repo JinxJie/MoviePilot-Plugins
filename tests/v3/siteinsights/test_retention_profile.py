@@ -501,7 +501,7 @@ def test_refresh_login_rejects_account_change_and_keeps_old_dates(monkeypatch):
     monkeypatch.setattr(
         plugin,
         "read_last_login",
-        lambda *_: profile.ProfileResult(
+        lambda *_args, **_kwargs: profile.ProfileResult(
             day=date(2026, 12, 10), message=profile.MESSAGE_OK
         ),
     )
@@ -544,7 +544,9 @@ def test_refresh_login_normalizes_optional_host_site_and_fails_safe(monkeypatch)
     monkeypatch.setattr(
         plugin,
         "read_last_login",
-        lambda *_: profile.ProfileResult(message=profile.MESSAGE_NO_DATE),
+        lambda *_args, **_kwargs: profile.ProfileResult(
+            message=profile.MESSAGE_NO_DATE
+        ),
     )
     response = instance.refresh_login(None, ProfileRefreshRequest(site_id="1"))
     assert not response.saved and response.message == profile.MESSAGE_NO_DATE

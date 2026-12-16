@@ -6,6 +6,7 @@ from pathlib import Path
 from threading import Lock, Thread
 from time import monotonic
 from typing import TYPE_CHECKING, Annotated, Any
+from urllib.parse import urlsplit
 
 from app.api.dependencies.auth import get_current_active_superuser
 from app.db.oper.site import SiteOper
@@ -19,6 +20,7 @@ from apscheduler.triggers.cron import CronTrigger
 from fastapi import Depends, Query
 from sqlalchemy.exc import SQLAlchemyError
 
+from .api_sites import read_api_user
 from .attendance import Attendance, AttendanceChecks
 from .clock import checked_on, plugin_now
 from .levels import (
@@ -30,15 +32,19 @@ from .levels import (
     latest_account,
     level_progress,
     match_current,
+    preset_level_order,
     read_level_profile,
     read_level_rules,
 )
-from .official import read_official, read_with_reason
+from .limit_rules import parse_limit_quotes
+from .official import Official, read_official, read_with_reason
 from .policy import RuleCache, assess, save_profile
 from .reports import alert_lines, previous, report_title, retention_notice, zero_notice
 from .reports import report as report
 from .reports import traffic as traffic
 from .retention import (
+    LimitRuleEntry,
+    LimitRules,
     ProfileInfo,
     ProfileRefresh,
     ProfileRefreshRequest,
@@ -80,8 +86,8 @@ else:
 Admin = Annotated[Any, Depends(get_current_active_superuser)]
 
 # 自动打开刷新节流窗口（秒）与刷新并发数。
-AUTO_REFRESH_INTERVAL = 300
 REFRESH_WORKERS = 3
+LEVEL_INFO_TTL_HOURS = 24
 
 
 class SiteInsights(_PluginBase):
@@ -90,7 +96,7 @@ class SiteInsights(_PluginBase):
         "汇总 PT 站点流量、做种与分享率，查看趋势、贡献排行、定期报告和保号提醒。"
     )
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/siteinsights.png?h=6264376a"
-    plugin_version = "3.0.6"
+    plugin_version = "3.0.7"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "siteinsights_"
@@ -107,7 +113,7 @@ class SiteInsights(_PluginBase):
         self._refresh_lock = getattr(self, "_refresh_lock", Lock())
         self._refresh_state = RefreshStatus()
         self._reading_rules: set[str] = set()
-        self._checks = AttendanceChecks()
+        self._checks = getattr(self, "_checks", AttendanceChecks())
         self._profile_cache: dict[
             str, tuple[tuple[str, str, str], float, ProfileInfo]
         ] = getattr(self, "_profile_cache", {})
@@ -185,6 +191,7 @@ class SiteInsights(_PluginBase):
                 ("directory", self.directory, "站点统计范围", Directory),
                 ("preferences", self.preferences, "统计设置", Preferences),
                 ("check-cron", self.check_cron, "校验定时表达式", CronCheck),
+                ("limit-rules", self.limit_rules, "站点规则自动摘录", LimitRules),
                 ("refresh", self.refresh_status, "站点数据刷新状态", RefreshStatus),
             ]
         ] + [
@@ -230,7 +237,7 @@ class SiteInsights(_PluginBase):
         try:
             site = SiteOper().get(site_id)
             if site and site.is_active and site.domain:
-                self._checks.check(site, result, refresh)
+                self._checks.check(site, result, refresh, self._cfg.use_system_proxy)
             else:
                 result.state, result.message = "unreachable", "站点不可用或已停用"
         except (SQLAlchemyError, RuntimeError, AttributeError, TypeError, ValueError):
@@ -421,6 +428,32 @@ class SiteInsights(_PluginBase):
         finally:
             lock.release()
 
+    def _level_orders(self) -> dict[str, list[list[str]]]:
+        raw = self.get_data(key="levels-rules")
+        if not isinstance(raw, dict):
+            return {}
+        orders: dict[str, list[list[str]]] = {}
+        for site_id, record in raw.items():
+            if not isinstance(record, dict) or record.get("version") != CACHE_VERSION:
+                continue
+            items = record.get("levels")
+            if not isinstance(items, list):
+                continue
+            order: list[list[str]] = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                names = [str(item.get("name") or "")]
+                aliases = item.get("name_aka") or []
+                if isinstance(aliases, list):
+                    names.extend(str(alias) for alias in aliases if alias)
+                cleaned = [name for name in dict.fromkeys(names) if name]
+                if cleaned:
+                    order.append(cleaned)
+            if order:
+                orders[str(site_id)] = order
+        return orders
+
     def _apply_retention(
         self, data: Snapshot, cfg: Preferences
     ) -> dict[str, dict[str, str]]:
@@ -431,14 +464,20 @@ class SiteInsights(_PluginBase):
         )
         today = date.fromisoformat(data.today)
         policies = self._rule_records()
+        level_orders = self._level_orders()
         for site in data.sites:
             entry = dates.get(site._account)
+            order = level_orders.get(site.id)
+            if order is None:
+                domain = site._domain or (urlsplit(site.url).hostname or "")
+                order = preset_level_order(domain)
             site.retention = assess(
                 site,
                 today,
                 cfg,
                 entry if isinstance(entry, dict) else {},
                 RuleCache.load(policies.get(site._policy_key)),
+                level_order=order,
             )
         return dates
 
@@ -499,6 +538,9 @@ class SiteInsights(_PluginBase):
                     or fingerprint(site.id, host.domain.lower()) != key
                 ):
                     return Saved(message="站点已变更，请刷新后重试。")
+                proxy_kwargs = (
+                    {"use_system_proxy": True} if cfg.use_system_proxy else {}
+                )
                 if rules_url:
                     rules, reason = read_with_reason(
                         host,
@@ -506,9 +548,12 @@ class SiteInsights(_PluginBase):
                         rules_url=rules_url,
                         userid=site._userid,
                         username=site._username,
+                        **proxy_kwargs,
                     )
                 else:
-                    rules, reason = read_with_reason(host, read_official)
+                    rules, reason = read_with_reason(
+                        host, read_official, **proxy_kwargs
+                    )
             except (
                 SQLAlchemyError,
                 RuntimeError,
@@ -526,6 +571,12 @@ class SiteInsights(_PluginBase):
                 records = self._rule_records()
                 records[key] = cache.model_dump(mode="json")
                 self.save_data(key="retention-rules", value=records)
+                self._save_limit_sources(
+                    site,
+                    rules,
+                    today,
+                    str(getattr(host, "domain", "") or "").lower(),
+                )
             if rules is None:
                 if reason and not cfg.privacy:
                     return Saved(message=f"{reason}。已有记录将保留。")
@@ -539,6 +590,58 @@ class SiteInsights(_PluginBase):
         finally:
             with self._retention_lock:
                 pending.discard(key)
+
+    def _save_limit_sources(
+        self,
+        site: Site,
+        rules: Official | None,
+        today: date,
+        domain: str = "",
+    ) -> None:
+        if rules is None:
+            return
+        stored = self.get_data(key="limit-rules")
+        entries = dict(stored) if isinstance(stored, dict) else {}
+        if rules.limit_sources:
+            quotes = [
+                quote
+                for source in rules.limit_sources
+                for quote in source.quotes
+                if quote
+            ]
+            entries[str(site.id)] = {
+                "site_id": str(site.id),
+                "site_name": site.name,
+                "domain": domain.removeprefix("www."),
+                "verified_at": today.isoformat(),
+                "sources": [
+                    source.model_dump(mode="json") for source in rules.limit_sources
+                ],
+                "parsed": parse_limit_quotes(quotes),
+            }
+        else:
+            entries.pop(str(site.id), None)
+        self.save_data(key="limit-rules", value=entries)
+
+    def limit_rules(self, _: Admin) -> LimitRules:
+        """返回从站点规则/FAQ/Wiki 自动摘录的盒子与限速条款。"""
+        if self._stopped or self._cfg.privacy:
+            return LimitRules()
+        raw = self.get_data(key="limit-rules")
+        if not isinstance(raw, dict):
+            return LimitRules()
+        entries: list[LimitRuleEntry] = []
+        for item in raw.values():
+            if not isinstance(item, dict):
+                continue
+            try:
+                entry = LimitRuleEntry.model_validate(item)
+            except (ValueError, TypeError):
+                continue
+            if entry.sources:
+                entries.append(entry)
+        entries.sort(key=lambda entry: entry.site_name or entry.site_id)
+        return LimitRules(entries=entries)
 
     def _read_site_profile(
         self, site_id: str, userid: str, username: str, today: date
@@ -556,17 +659,55 @@ class SiteInsights(_PluginBase):
             return ProfileResult(message=MESSAGE_UNAVAILABLE)
         if not host_site or not host_site.is_active or not host_site.domain:
             return ProfileResult(message=MESSAGE_UNAVAILABLE)
+        use_system_proxy = self._cfg.use_system_proxy
+        api = read_api_user(host_site, use_system_proxy)
+        has_cookie = bool(str(getattr(host_site, "cookie", "") or "").strip())
+        if api is not None:
+            if api.last_active:
+                try:
+                    day = date.fromisoformat(api.last_active[:10])
+                except ValueError:
+                    day = None
+                if day is not None:
+                    return ProfileResult(
+                        day=day,
+                        at=api.last_active,
+                        message=api.profile_message or "已读取站点 API 最近活跃时间。",
+                    )
+            if not has_cookie:
+                return ProfileResult(
+                    message=api.error
+                    or api.profile_message
+                    or "站点 API 未提供最近活跃时间。"
+                )
         adapter = self._cfg.site_adapters.get(str(site_id))
+        proxy_kwargs = {"use_system_proxy": True} if use_system_proxy else {}
         if adapter is not None:
-            return read_last_login(
+            result = read_last_login(
                 host_site,
                 userid,
                 username,
                 today,
                 profile_template=adapter.profile_url,
                 adapter=adapter,
+                **proxy_kwargs,
             )
-        return read_last_login(host_site, userid, username, today)
+        else:
+            result = read_last_login(
+                host_site,
+                userid,
+                username,
+                today,
+                **proxy_kwargs,
+            )
+        if result.day is not None:
+            return result
+        if api is not None:
+            if api.error:
+                return ProfileResult(message=api.error)
+            if api.profile_message:
+                return ProfileResult(message=api.profile_message)
+        return result
 
     def level(
         self,
@@ -574,7 +715,10 @@ class SiteInsights(_PluginBase):
         site_id: Annotated[int, Query(gt=0, le=2**63 - 1)],
         refresh: bool = False,
     ) -> LevelInfo:
-        """按需读取站点等级规则与个人中心做种积分，规则按站点缓存。"""
+        """优先返回刷新时预加载的等级信息，强制刷新时重新读取。"""
+        return self._load_level(site_id, refresh)
+
+    def _load_level(self, site_id: int, refresh: bool) -> LevelInfo:
         now = plugin_now()
         result = LevelInfo(site_id=str(site_id))
         cfg = self._cfg
@@ -590,6 +734,11 @@ class SiteInsights(_PluginBase):
         if cfg.privacy:
             result.message = "隐私模式下不显示等级信息。"
             return result
+        if not refresh:
+            cached = self._cached_level(result.site_id, now)
+            if cached is not None:
+                cached.site_name = site.name
+                return cached
         try:
             host = SiteOper().get(site_id)
         except (
@@ -649,7 +798,11 @@ class SiteInsights(_PluginBase):
                 loaded = True
         if not loaded:
             levels, source_title, source_url, error = read_level_rules(
-                host, levels_url, userid, username
+                host,
+                levels_url,
+                userid,
+                username,
+                **({"use_system_proxy": True} if cfg.use_system_proxy else {}),
             )
             fetched_at = now.isoformat(timespec="seconds")
             if levels:
@@ -709,7 +862,14 @@ class SiteInsights(_PluginBase):
         result.parsed = bool(levels)
         if not levels:
             if not result.message:
-                result.message = "未解析到本站等级规则，请查看站点原文。"
+                if (
+                    not str(getattr(host, "cookie", "") or "").strip()
+                    and str(getattr(host, "apikey", "") or "").strip()
+                ):
+                    result.message = "该站使用 API Key，暂未配置等级规则预设。"
+                else:
+                    result.message = "未解析到本站等级规则，请查看站点原文。"
+            self._save_level(result)
             return result
         current = site.level or ""
         profile: dict[str, Any] = {}
@@ -721,6 +881,7 @@ class SiteInsights(_PluginBase):
                 username=username,
                 today=now.date(),
                 need_bonus=True,
+                **({"use_system_proxy": True} if cfg.use_system_proxy else {}),
             )
             if profile.get("level_name") and (
                 adapter is not None and adapter.level_name_xpath or not current
@@ -761,7 +922,55 @@ class SiteInsights(_PluginBase):
         result.progress = level_progress(
             levels, result.current_index, values, now.date()
         )
+        self._save_level(result)
         return result
+
+    def _cached_level(self, site_id: str, now: datetime) -> LevelInfo | None:
+        stored = self.get_data(key="levels-info")
+        if not isinstance(stored, dict):
+            return None
+        record = stored.get(site_id)
+        if not isinstance(record, dict):
+            return None
+        try:
+            saved = LevelInfo.model_validate(record.get("data"))
+            saved_at = datetime.fromisoformat(str(record.get("saved_at") or ""))
+        except (ValueError, TypeError):
+            return None
+        if saved_at.tzinfo is None:
+            saved_at = saved_at.replace(tzinfo=now.tzinfo)
+        age = now - saved_at
+        if age < timedelta(0) or age > timedelta(hours=LEVEL_INFO_TTL_HOURS):
+            return None
+        return saved
+
+    def _save_level(self, result: LevelInfo) -> None:
+        if not result.site_id:
+            return
+        stored = self.get_data(key="levels-info")
+        cache = dict(stored) if isinstance(stored, dict) else {}
+        cache[result.site_id] = {
+            "saved_at": plugin_now().isoformat(timespec="seconds"),
+            "data": result.model_dump(mode="json"),
+        }
+        self.save_data(key="levels-info", value=cache)
+
+    def _preload_level(self, site_id: str) -> None:
+        cfg = self._cfg
+        if self._stopped or cfg.privacy or not (cfg.enabled or cfg.retention):
+            return
+        try:
+            self._load_level(int(site_id), True)
+        except (
+            SQLAlchemyError,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            OSError,
+            OverflowError,
+        ):
+            pass
 
     def profile(
         self,
@@ -919,7 +1128,7 @@ class SiteInsights(_PluginBase):
                     previous = None
                 if previous is not None and previous.tzinfo is not None:
                     age = (now - previous).total_seconds()
-                    if 0 <= age < AUTO_REFRESH_INTERVAL:
+                    if 0 <= age < max(1, cfg.refresh_interval_minutes) * 60:
                         return RefreshStatus(message="数据刚刚已刷新。")
             ids = self._refresh_targets(cfg, body.site_id)
             if not ids:
@@ -933,7 +1142,8 @@ class SiteInsights(_PluginBase):
                 started_at=now.isoformat(timespec="seconds"),
                 message="正在刷新站点数据…",
             )
-            if not body.force and body.site_id is None:
+            if body.site_id is None:
+                # 任意全量刷新（含手动）都刷新自动节流时间，避免紧接着重复自动刷新。
                 self.save_data(
                     key="refresh-state",
                     value={"auto_at": now.isoformat(timespec="seconds")},
@@ -1137,7 +1347,7 @@ class SiteInsights(_PluginBase):
             host = SiteOper().get(int(site_id))
             if host and host.is_active and host.domain:
                 attendance = Attendance(site_id=str(site_id), today=today.isoformat())
-                self._checks.check(host, attendance, True)
+                self._checks.check(host, attendance, True, cfg.use_system_proxy)
         except (
             SQLAlchemyError,
             RuntimeError,
@@ -1161,6 +1371,8 @@ class SiteInsights(_PluginBase):
                 OverflowError,
             ):
                 pass
+        if host_refresh:
+            self._preload_level(site_id)
         return ok
 
     def _refresh_sites_sync(

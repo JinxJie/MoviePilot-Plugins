@@ -9,7 +9,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from .official import Official
+from .official import Evidence, Official
 
 
 class Rule(BaseModel):
@@ -44,6 +44,30 @@ def suggestion(domain: str) -> Suggestion | None:
 class Saved(BaseModel):
     saved: bool = False
     message: str
+
+
+class LimitRuleFields(BaseModel):
+    box: str = ""
+    user: str = ""
+    vip: str = ""
+    limit72h: str = ""
+    upload: str = ""
+    home: str = ""
+    box_upload: str = ""
+    note: str = ""
+
+
+class LimitRuleEntry(BaseModel):
+    site_id: str = ""
+    site_name: str = ""
+    domain: str = ""
+    verified_at: str = ""
+    sources: list[Evidence] = []
+    parsed: LimitRuleFields = LimitRuleFields()
+
+
+class LimitRules(BaseModel):
+    entries: list[LimitRuleEntry] = []
 
 
 class ProfileRefreshRequest(BaseModel):

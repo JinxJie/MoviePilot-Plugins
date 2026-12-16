@@ -14,6 +14,8 @@ from app.sdk.network import RequestUtils, SiteUtils
 from lxml import etree
 from pydantic import BaseModel
 
+from .api_sites import read_api_user
+from .proxy import proxy_for
 from .statistics import homepage
 
 
@@ -244,13 +246,15 @@ def _get_page(client: Any, url: str) -> tuple[str, str, int]:
     return "", "", 0
 
 
-def read_homepage_detail(site: Any, url: str, today: str = "") -> AttendanceRead:
+def read_homepage_detail(
+    site: Any, url: str, today: str = "", use_system_proxy: bool = False
+) -> AttendanceRead:
     """只读访问首页与同站签到页，返回签到状态及可读原因。"""
     with closing(
         RequestUtils(
             cookies=site.cookie,
             ua=site.ua or settings.SITE_USER_AGENT,
-            proxies=settings.PROXY if site.proxy else None,
+            proxies=proxy_for(site, use_system_proxy),
             timeout=10,
             verify=True,
             accept_type="text/html",
@@ -318,8 +322,10 @@ def read_homepage_detail(site: Any, url: str, today: str = "") -> AttendanceRead
         )
 
 
-def read_homepage(site: Any, url: str, today: str = "") -> bool | None:
-    return read_homepage_detail(site, url, today).signed
+def read_homepage(
+    site: Any, url: str, today: str = "", use_system_proxy: bool = False
+) -> bool | None:
+    return read_homepage_detail(site, url, today, use_system_proxy).signed
 
 
 class AttendanceChecks:
@@ -331,7 +337,42 @@ class AttendanceChecks:
             str, tuple[tuple[str, str, bytes], float, AttendanceRead]
         ] = {}
 
-    def check(self, site: Any, result: Attendance, refresh: bool) -> None:
+    @staticmethod
+    def _api_outcome(api: Any, domain: str, today: str) -> AttendanceRead | None:
+        if api.error:
+            return None
+        if api.signed_today is not None:
+            return AttendanceRead(
+                signed=api.signed_today,
+                state="signed" if api.signed_today else "unsigned",
+                message=api.sign_message
+                or (
+                    "站点 API 显示今日已签到"
+                    if api.signed_today
+                    else "站点 API 显示今日未签到"
+                ),
+            )
+        if domain == "colapt.com" and api.last_active:
+            if api.last_active[:10] == today:
+                return AttendanceRead(
+                    signed=True,
+                    state="signed",
+                    message="可乐PT 登录自动签到，最近活跃为今天",
+                )
+            return AttendanceRead(
+                signed=False,
+                state="unsigned",
+                message="可乐PT 最近活跃不是今天，今日未签到",
+            )
+        return None
+
+    def check(
+        self,
+        site: Any,
+        result: Attendance,
+        refresh: bool,
+        use_system_proxy: bool = False,
+    ) -> None:
         url = homepage(site.url)
         if url.startswith("http://"):
             # 站点配置仍为 HTTP 时只读核验尝试同主机 HTTPS，Cookie 不经过明文连接。
@@ -339,11 +380,19 @@ class AttendanceChecks:
         if not url.startswith("https://"):
             result.state, result.message = "unreachable", "站点地址无效或需要 HTTPS"
             return
-        if not (site.cookie or "").strip():
+        cookie = str(getattr(site, "cookie", "") or "").strip()
+        apikey = str(getattr(site, "apikey", "") or "").strip()
+        if not cookie and not apikey:
             result.state, result.message = "no_cookie", "站点未配置 Cookie"
             return
-        key = (result.today, url, sha256(site.cookie.encode()).digest())
+        key = (
+            result.today,
+            url,
+            sha256(f"{cookie}\0{apikey}".encode()).digest(),
+            use_system_proxy,
+        )
         started = monotonic()
+        domain = (urlsplit(url).hostname or "").lower().removeprefix("www.")
         with self._locks.setdefault(result.site_id, Lock()):
             cached = self._cache.get(result.site_id)
             if cached and cached[0] == key:
@@ -353,12 +402,46 @@ class AttendanceChecks:
                     result.signed_today = outcome.signed
                     result.state, result.message = outcome.state, outcome.message
                     return
-            try:
-                outcome = read_homepage_detail(site, url, result.today)
-            except (OSError, ValueError, TypeError, RuntimeError, etree.LxmlError):
-                outcome = AttendanceRead(
-                    state="unreachable", message="站点访问失败或超时"
-                )
+            api = read_api_user(site, use_system_proxy) if apikey else None
+            outcome: AttendanceRead | None = (
+                self._api_outcome(api, domain, result.today)
+                if api is not None
+                else None
+            )
+            if outcome is None:
+                if api is not None and api.error and not cookie:
+                    outcome = AttendanceRead(state="api_error", message=api.error)
+                elif api is not None and api.ok and not cookie:
+                    outcome = AttendanceRead(
+                        state="unsupported",
+                        message=api.sign_message or "站点 API Key 未提供签到状态",
+                    )
+                else:
+                    try:
+                        web = read_homepage_detail(
+                            site, url, result.today, use_system_proxy
+                        )
+                    except (
+                        OSError,
+                        ValueError,
+                        TypeError,
+                        RuntimeError,
+                        etree.LxmlError,
+                    ):
+                        web = AttendanceRead(
+                            state="unreachable", message="站点访问失败或超时"
+                        )
+                    if web.signed is not None:
+                        outcome = web
+                    elif api is not None and api.error:
+                        outcome = AttendanceRead(state="api_error", message=api.error)
+                    elif api is not None and api.ok:
+                        outcome = AttendanceRead(
+                            state="unsupported",
+                            message=api.sign_message or "站点 API Key 未提供签到状态",
+                        )
+                    else:
+                        outcome = web
             result.signed_today = outcome.signed
             result.state, result.message = outcome.state, outcome.message
             self._cache[result.site_id] = (key, monotonic(), outcome)

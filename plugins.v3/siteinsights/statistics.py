@@ -33,6 +33,8 @@ class Preferences(BaseModel):
     )
     retention_rules: dict[str, Rule] = {}
     enabled: bool = False
+    refresh_interval_minutes: int = Field(default=10, ge=1, le=1440)
+    use_system_proxy: bool = False
     excluded: list[str] = []
     privacy: bool = False
     hide_username: bool = False
@@ -132,6 +134,7 @@ class Site(Entry):
     _zero_since: str = PrivateAttr(default="")
     _retention_level: str = PrivateAttr(default="")
     _community_levels: list[str] = PrivateAttr(default_factory=list)
+    _domain: str = PrivateAttr(default="")
     username: str = ""
     level: str = ""
     joined: str = ""
@@ -497,6 +500,7 @@ def collect_site(
         AttributeError,
     ):
         return Site(**entry.model_dump(), alerts=["读取站点快照失败"])
+    site._domain = str(target.domain or "").lower()
     if cfg.retention:
         site._policy_key = fingerprint(site.id, target.domain.lower())
     if site._userid:
@@ -527,6 +531,7 @@ def collect(cfg: Preferences, days: int = 365, now: datetime | None = None) -> S
             AttributeError,
         ):
             site = Site(**entry.model_dump(), alerts=["读取站点快照失败"])
+        site._domain = str(domain or "").lower()
         if cfg.retention:
             site._policy_key = fingerprint(site.id, domain.lower())
         if site._userid:

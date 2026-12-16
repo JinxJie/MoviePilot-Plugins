@@ -78,7 +78,7 @@ const filtered = computed(() => {
     })
     .sort(urgentFirst);
 });
-const visible = computed(() => (dialog.value ? filtered.value : filtered.value.slice(0, 6)));
+const visible = computed(() => filtered.value);
 const foreground = useForeground();
 const active = computed(() => foreground.value && !props.busy && !props.paused);
 const recheck = ref(0);
@@ -108,6 +108,7 @@ const signLabels: Record<string, string> = {
   no_cookie: '未配置',
   unsupported: '不支持',
   unreachable: '访问失败',
+  api_error: 'API 异常',
 };
 watch(counts, (states) => {
   if (!states.size) filter.value = 'all';
@@ -212,6 +213,9 @@ watch(
 );
 function profileReason(message?: string) {
   if (!message) return '读取失败';
+  if (/过期/.test(message)) return 'Key 过期';
+  if (/未提供/.test(message)) return '接口无数据';
+  if (/API Key/.test(message)) return 'Key 异常';
   if (/失效/.test(message)) return '登录失效';
   if (/cookie/i.test(message)) return '未配置';
   if (/https/i.test(message)) return '需 HTTPS';
@@ -378,7 +382,7 @@ const rows = computed(() =>
     </div>
     <p v-if="refreshNote" role="status" class="si-muted status-note">{{ refreshNote }}</p>
     <p v-if="!visible.length" class="si-muted">没有符合条件的站点</p>
-    <div v-else class="status-list" :class="{ 'status-list-scroll': dialog }">
+    <div v-else class="status-list status-list-scroll">
       <div class="status-row status-head" aria-hidden="true">
         <span>站点名称</span><span>最近动向</span><span>今日签到</span
         ><span>{{ counts.size ? (privacy ? '保号' : '等级 / 保号') : '账号等级' }}</span
@@ -537,9 +541,21 @@ const rows = computed(() =>
   min-height: 0;
   overflow: auto;
   scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--muted) 45%, transparent) transparent;
   padding-right: 4px;
 }
-.si-status-dialog .status-head {
+.status-list-scroll::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+.status-list-scroll::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--muted) 42%, transparent);
+}
+.si-status:not(.si-status-dialog) .status-list-scroll {
+  max-height: 430px;
+}
+.status-head {
   position: sticky;
   top: 0;
   z-index: 2;

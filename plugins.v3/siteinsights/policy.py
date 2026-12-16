@@ -1,5 +1,6 @@
 """按站点缓存官方规则，按账号和当天的有效快照判断保号条件。"""
 
+import re
 from datetime import date, datetime, timedelta
 from typing import Self
 
@@ -134,19 +135,122 @@ def save_profile(
     return True
 
 
-def _qualifies(level: str, minimum: str, levels: list[str]) -> bool:
+_STANDARD_LEVELS = (
+    "peasant",
+    "user",
+    "power user",
+    "elite user",
+    "crazy user",
+    "insane user",
+    "veteran user",
+    "extreme user",
+    "ultimate user",
+    "nexus master",
+)
+
+
+def _level_parts(text: str) -> set[str]:
+    parts: set[str] = set()
+    if not text:
+        return parts
+    parts.add(text)
+    parts.add(re.sub(r"[\s()（）_\-]", "", text))
+    latin = " ".join(re.findall(r"[a-z][a-z0-9 ]*", text)).strip()
+    if latin:
+        parts.add(re.sub(r"\s+", " ", latin))
+        parts.add(re.sub(r"[^a-z0-9]", "", latin))
+    cjk = "".join(re.findall(r"[\u4e00-\u9fff]+", text))
+    if cjk:
+        parts.add(cjk)
+    return {part for part in parts if part}
+
+
+def _level_matches(value: str, candidate: str) -> bool:
+    left = normalized(value)
+    right = normalized(candidate)
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    return bool(_level_parts(left) & _level_parts(right))
+
+
+def _level_rank(value: str, order: list[list[str]] | None) -> int | None:
+    target = normalized(value)
+    if not target or not order:
+        return None
+    for index, names in enumerate(order):
+        if any(_level_matches(target, name) for name in names if name):
+            return index
+    return None
+
+
+def _exempt_conflict(official: Official, level_order: list[list[str]] | None) -> bool:
+    if not official.conflict:
+        return False
+    fields = official.conflict_fields or []
+    if fields and not any(field in ("exempt_min_level", "levels") for field in fields):
+        return False
+    candidates = official.exempt_levels or (
+        [official.exempt_min_level] if official.exempt_min_level else []
+    )
+    if len(candidates) < 2:
+        return True
+    ranks: set[int | None] = set()
+    listed = [normalized(value) for value in official.levels]
+    for candidate in candidates:
+        rank = _level_rank(candidate, level_order)
+        if rank is None and len(listed) == len(set(listed)):
+            for index, value in enumerate(listed):
+                if _level_matches(candidate, value):
+                    rank = index
+                    break
+        if rank is None:
+            target = normalized(candidate)
+            if target in _STANDARD_LEVELS:
+                rank = _STANDARD_LEVELS.index(target)
+        ranks.add(rank)
+    return not (len(ranks) == 1 and None not in ranks)
+
+
+def _qualifies(
+    level: str,
+    minimum: str,
+    levels: list[str],
+    level_order: list[list[str]] | None = None,
+) -> bool:
     target = normalized(minimum)
     if not level or not target:
         return False
     if level == target:
         return True
     order = [normalized(v) for v in levels]
-    return (
-        len(order) == len(set(order))
-        and level in order
-        and target in order
-        and order.index(level) > order.index(target)
-    )
+    if len(order) == len(set(order)) and order:
+        left = next(
+            (
+                index
+                for index, value in enumerate(order)
+                if _level_matches(level, value)
+            ),
+            None,
+        )
+        right = next(
+            (
+                index
+                for index, value in enumerate(order)
+                if _level_matches(target, value)
+            ),
+            None,
+        )
+        if left is not None and right is not None:
+            return left >= right
+    left = _level_rank(level, level_order)
+    right = _level_rank(target, level_order)
+    if left is not None and right is not None:
+        return left >= right
+    if level in _STANDARD_LEVELS and target in _STANDARD_LEVELS:
+        return _STANDARD_LEVELS.index(level) >= _STANDARD_LEVELS.index(target)
+    return False
 
 
 def _zero_warning(site: Site, days: int | None, today: date) -> tuple[str, str]:
@@ -166,7 +270,13 @@ def _zero_warning(site: Site, days: int | None, today: date) -> tuple[str, str]:
 
 
 def assess(
-    site: Site, today: date, cfg: Preferences, record: dict[str, str], cache: RuleCache
+    site: Site,
+    today: date,
+    cfg: Preferences,
+    record: dict[str, str],
+    cache: RuleCache,
+    *,
+    level_order: list[list[str]] | None = None,
 ) -> Status:
     threshold = cfg.retention_notify_days
     rule = cfg.retention_rules.get(site.id) or Rule()
@@ -193,13 +303,26 @@ def assess(
         )
         if stale:
             notes.append("站规未及时核验，暂不自动判定已保号。")
-        if official.conflict:
+        conflict = _exempt_conflict(official, level_order)
+        if conflict:
             notes.append("站规存在冲突，暂不自动判定已保号，请核对原文。")
-        if not (stale or official.conflict or custom):
-            if _qualifies(level, official.exempt_min_level, official.levels):
+        elif official.conflict and any(
+            field not in ("exempt_min_level", "levels")
+            for field in (official.conflict_fields or ["unknown"])
+        ):
+            notes.append("站规其他条款存在冲突，请核对原文。")
+        if not (stale or conflict or custom):
+            if _qualifies(
+                level, official.exempt_min_level, official.levels, level_order
+            ):
                 exempt = [level]
             elif level and not official.levels and official.exempt_min_level:
-                notes.append("缺少等级顺序，只匹配明确的保留等级。")
+                resolved = (
+                    _level_rank(level, level_order) is not None
+                    or level in _STANDARD_LEVELS
+                )
+                if not resolved:
+                    notes.append("缺少等级顺序，只匹配明确的保留等级。")
     elif (
         cfg.retention_community and not rule.no_community and not exempt and not custom
     ):

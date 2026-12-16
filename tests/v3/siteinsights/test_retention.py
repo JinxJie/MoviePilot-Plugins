@@ -43,6 +43,8 @@ def test_references_are_suggestions_only():
     for settings in (
         {"retention_notify_days": 0},
         {"retention_notify_days": 3651},
+        {"refresh_interval_minutes": 0},
+        {"refresh_interval_minutes": 1441},
         {"retention_time": "24:00"},
         {"retention_rules": {"1": {"enabled": "maybe"}}},
     ):
@@ -52,6 +54,7 @@ def test_references_are_suggestions_only():
     legacy = Preferences(retention_rules={"1": {"days": 30, "periods": {"VIP": 9}}})
     assert not hasattr(legacy.retention_rules["1"], "days")
     assert Preferences().retention_notify_days == 20
+    assert Preferences().refresh_interval_minutes == 10
 
 
 @pytest.mark.parametrize(
@@ -354,6 +357,10 @@ def refresh_env(monkeypatch):
 
     monkeypatch.setattr(type(instance), "_read_site_profile", read_profile)
     monkeypatch.setattr(instance, "_refresh_host_userdata", host_refresh)
+    instance._preloads = []
+    monkeypatch.setattr(
+        instance, "_preload_level", lambda sid: instance._preloads.append(str(sid))
+    )
     return instance, storage, log
 
 
@@ -381,6 +388,7 @@ def test_refresh_all_sites_reads_profile_before_host_refresh(monkeypatch):
         kinds = [kind for site_id, kind in log if site_id == sid]
         assert kinds == ["profile", "host"]
         assert storage["retention-dates"][f"acct{sid}"]["profile"] == last_day()
+    assert sorted(instance._preloads) == ["1", "2", "3"]
     assert instance.refresh_status(None) == status
 
 
@@ -401,6 +409,27 @@ def test_refresh_auto_throttle_and_force(monkeypatch):
     assert third.started and third.running and third.total == 3
     wait_refresh(instance)
     assert [kind for _, kind in log].count("host") == 6
+    fourth = instance.start_refresh(RefreshRequest(force=False))
+    assert not fourth.started and fourth.message == "数据刚刚已刷新。"
+
+
+def test_refresh_auto_throttle_uses_configured_interval(monkeypatch):
+    instance, _, _ = refresh_env(monkeypatch)
+    clock = [fixed_now()]
+    monkeypatch.setattr(plugin, "plugin_now", lambda: clock[0])
+    instance.init_plugin(
+        {"enabled": True, "retention": True, "refresh_interval_minutes": 10}
+    )
+    first = instance.start_refresh(RefreshRequest(force=False))
+    assert first.started
+    wait_refresh(instance)
+    clock[0] = clock[0] + timedelta(minutes=5)
+    second = instance.start_refresh(RefreshRequest(force=False))
+    assert not second.started and second.message == "数据刚刚已刷新。"
+    clock[0] = clock[0] + timedelta(minutes=5, seconds=1)
+    third = instance.start_refresh(RefreshRequest(force=False))
+    assert third.started and third.running
+    wait_refresh(instance)
 
 
 def test_refresh_single_site(monkeypatch):

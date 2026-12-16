@@ -13,6 +13,9 @@ from app.sdk.network import RequestUtils
 from lxml import etree
 from pydantic import BaseModel
 
+from .proxy import proxy_for
+from .site_presets import get_preset, normalize_domain
+
 
 class Evidence(BaseModel):
     title: str = ""
@@ -23,12 +26,15 @@ class Evidence(BaseModel):
 class Official(BaseModel):
     normal_days: int | None = None
     exempt_min_level: str = ""
+    exempt_levels: list[str] = []
     levels: list[str] = []
     zero_days: int | None = None
     action: str = ""
     browser_only: bool = False
     conflict: bool = False
+    conflict_fields: list[str] = []
     sources: list[Evidence] = []
+    limit_sources: list[Evidence] = []
 
 
 class _Issue(StrEnum):
@@ -44,12 +50,13 @@ class _Issue(StrEnum):
 _TITLES = ("保号公告", "站规", "FAQ", "用户等级")
 _BAD_SITE = "站点缺少有效的 HTTPS 地址"
 _NO_LOGIN = "缺少站点登录信息"
+_API_KEY_NO_COOKIE = "API Key 站点未配置网页 Cookie"
 _NO_TERMS = "未识别到有效保号条款"
 _READ_ERROR = "站规核验异常"
 _READ_EXCEPTIONS = (OSError, ValueError, TypeError, RuntimeError, etree.LxmlError)
 _SAFE_REASONS = frozenset(
     f"{title}读取失败（{issue}）" for title in ("首页", *_TITLES) for issue in _Issue
-) | {_BAD_SITE, _NO_LOGIN, _NO_TERMS, _READ_ERROR}
+) | {_BAD_SITE, _NO_LOGIN, _API_KEY_NO_COOKIE, _NO_TERMS, _READ_ERROR}
 _reason: ContextVar[str | None] = ContextVar("official_failure", default=None)
 
 
@@ -304,43 +311,72 @@ def _unwrap_templates(html: str) -> str:
 def _get(client: RequestUtils, url: str) -> tuple[Any, _Issue | None]:
     from .retention_profile import _clean_root
 
+    current = url
+    seen = {current}
     try:
-        res = client.get_res(url=url, allow_redirects=False)
-        if res is None:
-            return None, _Issue.NETWORK
-        if res.status_code == 403:
-            return None, _Issue.FORBIDDEN
-        if res.status_code == 404:
-            return None, _Issue.MISSING
-        if res.status_code == 401:
-            return None, _Issue.LOGIN
-        if 300 <= res.status_code < 400 or getattr(res, "url", url) != url:
-            target = getattr(res, "headers", {}).get("Location", "")
-            if re.search(
-                r"(?:^|/)(?:login|signin)(?:\.php)?/?$",
-                urlsplit(target).path,
-                re.IGNORECASE,
-            ):
+        for _ in range(4):
+            res = client.get_res(url=current, allow_redirects=False)
+            if res is None:
+                return None, _Issue.NETWORK
+            status = getattr(res, "status_code", None)
+            if status == 403:
+                return None, _Issue.FORBIDDEN
+            if status == 404:
+                return None, _Issue.MISSING
+            if status == 401:
                 return None, _Issue.LOGIN
-            return None, _Issue.REDIRECT
-        if res.status_code != 200:
-            return None, _Issue.HTTP
-        mime = (
-            getattr(res, "headers", {}).get("Content-Type", "text/html").split(";")[0]
-        )
-        if mime.strip().lower() not in ("text/html", "application/xhtml+xml"):
-            return None, _Issue.PAGE
-        html = RequestUtils.get_decoded_html_content(res)
-        if not isinstance(html, str) or len(html) > 2_000_000:
-            return None, _Issue.PAGE
-        root = _clean_root(_unwrap_templates(html))
-        if root is None:
-            return None, _Issue.PAGE
-        if root.xpath('//input[translate(@type,"PASSWORD","password")="password"]'):
-            return None, _Issue.LOGIN
-        for node in root.xpath("//head|//form|//noscript|//iframe|//footer|//textarea"):
-            node.getparent().remove(node)
-        return root, None
+            if 300 <= (status or 0) < 400 or getattr(res, "url", current) != current:
+                headers = getattr(res, "headers", {}) or {}
+                raw_target = (
+                    headers.get("Location", "") if hasattr(headers, "get") else ""
+                )
+                target = str(raw_target or "").strip()
+                if re.search(
+                    r"(?:^|/)(?:login|signin)(?:\.php)?/?$",
+                    urlsplit(target).path,
+                    re.IGNORECASE,
+                ):
+                    return None, _Issue.LOGIN
+                if not target:
+                    return None, _Issue.REDIRECT
+                try:
+                    following = urljoin(current, target).split("#", 1)[0]
+                    following_parts = urlsplit(following)
+                    current_parts = urlsplit(current)
+                except ValueError:
+                    return None, _Issue.REDIRECT
+                if (
+                    following_parts.scheme != "https"
+                    or following_parts.netloc.lower() != current_parts.netloc.lower()
+                    or following in seen
+                ):
+                    return None, _Issue.REDIRECT
+                seen.add(following)
+                current = following
+                continue
+            if status != 200:
+                return None, _Issue.HTTP
+            mime = (
+                getattr(res, "headers", {})
+                .get("Content-Type", "text/html")
+                .split(";")[0]
+            )
+            if mime.strip().lower() not in ("text/html", "application/xhtml+xml"):
+                return None, _Issue.PAGE
+            html = RequestUtils.get_decoded_html_content(res)
+            if not isinstance(html, str) or len(html) > 2_000_000:
+                return None, _Issue.PAGE
+            root = _clean_root(_unwrap_templates(html))
+            if root is None:
+                return None, _Issue.PAGE
+            if root.xpath('//input[translate(@type,"PASSWORD","password")="password"]'):
+                return None, _Issue.LOGIN
+            for node in root.xpath(
+                "//head|//form|//noscript|//iframe|//footer|//textarea"
+            ):
+                node.getparent().remove(node)
+            return root, None
+        return None, _Issue.REDIRECT
     except _READ_EXCEPTIONS as error:
         return None, _Issue.NETWORK if isinstance(error, OSError) else _Issue.PAGE
 
@@ -350,7 +386,29 @@ _ABSENT = re.compile(
     rf"(?:未曾?|没有|沒有|不|无|無|非)\s*(?:再|曾经)?(?:{_LOGIN}|活[跃躍动動])"
 )
 _DAY = re.compile(r"(?<![\d.])([1-9]\d{0,3})\s*[天日]")
-_PARK = re.compile(r"封存|停放|停泊|挂起|掛起|休眠|parked", re.IGNORECASE)
+_BOX_RE = re.compile(
+    r"盒子|黑盒|白盒|SeedBox|家宽|发种|倍上传|倍下载|倍种子|倍体积|倍分享",
+    re.IGNORECASE,
+)
+_LIMIT_RE = re.compile(
+    r"MB/S|MB/s|MiB/s|KB/s|KBps|M/s|\d+(?:\.\d+)?\s*(?:MB|MiB|KB)\s*/?\s*s?|"
+    r"不得超过|不超过|限速|流控|上限|限制为|\d+\s*倍|72\s*(?:小时|h)",
+    re.IGNORECASE,
+)
+_LIMIT_NOISE = re.compile(
+    r"为什么|如何|怎么|是否|可以么|吗[？?]|[？?]$|端口|ISP|tracker|客户端|"
+    r"图片大小|头像|像素|带宽|上传者必须保证|做种时间|确保申请|下载者|SLR|"
+    r"种子下载速度控制|恶意限速做种|限制上传速度$|盒子备案$|盒子规则[:：]?$|"
+    r"关于盒子.{0,12}如下\s*[:：]?$|分享率|邀请|魔力|积分|论坛|促销|爆米花|"
+    r"不要马上|种子标题|申诉|考核|保种|H&R|HR种子|page created|db queries|Redis|"
+    r"Running PHP|发种大赛|用户数目|理论上限|实践理论|小于\s*\d+\s*MB|"
+    r"允许发布|单曲专辑|高清相关软件|文档|总体积小于|体积小于|(?:下载|上传)：\s*0",
+    re.IGNORECASE,
+)
+_PARK = re.compile(
+    r"封存|停放|停泊|挂起|掛起|休眠|(?<![A-Za-z])park(?:ed|ing)?(?![A-Za-z])",
+    re.IGNORECASE,
+)
 _LEVEL = r"(?:[A-Za-z][A-Za-z-]{0,14}(?: [A-Za-z][A-Za-z-]{0,14}){0,2}|[\u4e00-\u9fff]{2,10}?)"
 _THRESHOLD = re.compile(
     rf"(?:等级为|等级达到|等级|达到)?({_LEVEL})\s*(?:[（(][\u4e00-\u9fff]{{1,8}}[）)])?\s*"
@@ -477,6 +535,8 @@ def _extract(root: Any, source: Evidence, result: Official) -> None:
             continue
         source.quotes.append(quote)
         for field, value in facts.items():
+            if field == "exempt_min_level" and value not in result.exempt_levels:
+                result.exempt_levels.append(value)
             old = getattr(result, field)
             if not old:
                 setattr(result, field, value)
@@ -495,12 +555,60 @@ def _extract(root: Any, source: Evidence, result: Official) -> None:
                 # 等级名大小写、处置措辞与不同人群的零流量期限不视为条款冲突。
                 if not same and field not in ("action", "zero_days"):
                     result.conflict = True
+                    if field not in result.conflict_fields:
+                        result.conflict_fields.append(field)
                 if field.endswith("_days"):
                     setattr(result, field, min(old, value))
         if len(source.quotes) == 12:
             break
     if source.quotes:
         result.sources.append(source)
+
+
+def _extract_limits(root: Any, source: Evidence, result: Official) -> None:
+    candidates: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for line in re.split(r"[\r\n]+|(?<=[。；;！？])", "".join(root.itertext())):
+        quote = " ".join(line.split())
+        if (
+            len(quote) < 8
+            or len(quote) > 180
+            or quote.endswith(("：", ":"))
+            or _PRIVATE.search(quote)
+            or _LIMIT_NOISE.search(quote)
+        ):
+            continue
+        box = bool(_BOX_RE.search(quote))
+        limit = bool(_LIMIT_RE.search(quote))
+        if not (box or limit) or quote in seen:
+            continue
+        seen.add(quote)
+        score = 0
+        if re.search(
+            r"\d+(?:\.\d+)?\s*(?:MB|MiB|KB)\s*/?\s*s?|\d+\s*倍|72\s*(?:小时|h)",
+            quote,
+            re.IGNORECASE,
+        ):
+            score += 2
+        if box:
+            score += 1
+        if re.search(r"不得超过|不超过|限速|流控|上限|限制为", quote, re.IGNORECASE):
+            score += 1
+        candidates.append((score, quote))
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    quotes = [quote for _, quote in candidates[:6]]
+    if not quotes:
+        return
+    for existing in result.limit_sources:
+        if existing.url == source.url:
+            for quote in quotes:
+                if quote not in existing.quotes and len(existing.quotes) < 10:
+                    existing.quotes.append(quote)
+            return
+    if len(result.limit_sources) < 20:
+        result.limit_sources.append(
+            Evidence(title=source.title, url=source.url, quotes=quotes)
+        )
 
 
 def _rank(url: str, info: tuple[int, str, int, bool]) -> tuple[int, int, int, str]:
@@ -516,11 +624,44 @@ def _has_terms(result: Official) -> bool:
     return bool(result.normal_days or result.zero_days or result.exempt_min_level)
 
 
+def _preset_official(domain: str) -> Official | None:
+    data = get_preset(normalize_domain(domain))
+    if not isinstance(data, dict):
+        return None
+    raw = data.get("official")
+    if not isinstance(raw, dict):
+        return None
+    result = Official(
+        normal_days=raw.get("normal_days"),
+        exempt_min_level=str(raw.get("exempt_min_level") or ""),
+        exempt_levels=[str(v) for v in raw.get("exempt_levels") or [] if v],
+        zero_days=raw.get("zero_days"),
+        action=str(raw.get("action") or ""),
+    )
+    if result.exempt_min_level and result.exempt_min_level not in result.exempt_levels:
+        result.exempt_levels.insert(0, result.exempt_min_level)
+    for item in raw.get("sources") or []:
+        if not isinstance(item, dict):
+            continue
+        quotes = [str(q) for q in item.get("quotes") or [] if q]
+        if not quotes:
+            continue
+        result.sources.append(
+            Evidence(
+                title=str(item.get("title") or "账号保留规则"),
+                url=str(item.get("url") or ""),
+                quotes=quotes,
+            )
+        )
+    return result if _has_terms(result) else None
+
+
 def read_official(
     site: Any,
     rules_url: str = "",
     userid: str = "",
     username: str = "",
+    use_system_proxy: bool = False,
 ) -> Official | None:
     """只读首页、明确链接文档与可选模板页，最多六次 GET。"""
     from .site_routes import expand_template
@@ -531,13 +672,21 @@ def read_official(
         _fail(_BAD_SITE)
         return None
     if not str(getattr(site, "cookie", "") or "").strip():
-        _fail(_NO_LOGIN)
+        _fail(
+            _API_KEY_NO_COOKIE
+            if str(getattr(site, "apikey", "") or "").strip()
+            else _NO_LOGIN
+        )
         return None
+    if not rules_url:
+        preset = _preset_official(urlsplit(base).hostname or "")
+        if preset is not None:
+            return preset
     result = Official()
     reason = _NO_TERMS
     base_host = urlsplit(base).hostname or ""
     ua = site.ua or settings.SITE_USER_AGENT
-    proxies = settings.PROXY if site.proxy else None
+    proxies = proxy_for(site, use_system_proxy)
     try:
         with ExitStack() as stack:
             client = stack.enter_context(
@@ -590,11 +739,9 @@ def read_official(
                     client_for(template_url), template_url
                 )
                 if template_root is not None:
-                    _extract(
-                        template_root,
-                        Evidence(title="站规", url=template_url),
-                        result,
-                    )
+                    evidence = Evidence(title="站规", url=template_url)
+                    _extract(template_root, evidence, result)
+                    _extract_limits(template_root, evidence, result)
             home, issue = _get(client, base)
             if issue:
                 if _has_terms(result):
@@ -602,6 +749,19 @@ def read_official(
                 _fail(f"首页读取失败（{issue}）")
                 return None
             links = _links(home, base, base)
+            has_local_doc = any(
+                info[0] in (1, 2) and (urlsplit(url).hostname or "") == base_host
+                for url, info in links.items()
+            )
+            if not has_local_doc and home.xpath(
+                '//a[contains(@href,"usercp.php") or contains(@href,"login.php")'
+                ' or contains(@href,"signup.php") or contains(@href,"torrents.php")]'
+            ):
+                # 部分 NexusPHP 站点首页不直接露出规则/FAQ 链接，回退探测固定入口。
+                for path, kind in (("rules.php", 1), ("faq.php", 2)):
+                    url = urljoin(base, path)
+                    if url not in links:
+                        links[url] = (kind, "", 0, False)
             faq = next(
                 (
                     url
@@ -645,7 +805,9 @@ def read_official(
                     continue
                 done.add(url)
                 if issue is None:
-                    _extract(root, Evidence(title=_TITLES[kind], url=url), result)
+                    evidence = Evidence(title=_TITLES[kind], url=url)
+                    _extract(root, evidence, result)
+                    _extract_limits(root, evidence, result)
                     if _crawl(url, kind, base_host):
                         for found, info in _links(root, url, base).items():
                             old = links.get(found)
@@ -662,5 +824,7 @@ def read_official(
         return None
     if result.normal_days or result.zero_days or result.exempt_min_level:
         return result
-    _fail(reason)
+    _fail(
+        _API_KEY_NO_COOKIE if str(getattr(site, "apikey", "") or "").strip() else reason
+    )
     return None

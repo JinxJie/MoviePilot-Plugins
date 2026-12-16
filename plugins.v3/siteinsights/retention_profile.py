@@ -12,6 +12,7 @@ from lxml import etree
 
 from . import field_rules, site_routes
 from .clock import plugin_now
+from .proxy import proxy_for
 from .statistics import homepage
 
 MESSAGE_OK = "已读取站点个人中心的最近登录/最近动向日期。"
@@ -680,6 +681,7 @@ def read_profile_page(
     adapter: Any = None,
     need_gazelle: bool = False,
     max_requests: int = 9,
+    use_system_proxy: bool = False,
 ) -> ProfilePage:
     """读取个人中心页面并提取最近登录/最近动向日期。"""
     base = homepage(getattr(site, "url", ""))
@@ -721,7 +723,7 @@ def read_profile_page(
             RequestUtils(
                 cookies=site.cookie,
                 ua=site.ua or settings.SITE_USER_AGENT,
-                proxies=settings.PROXY if site.proxy else None,
+                proxies=proxy_for(site, use_system_proxy),
                 timeout=6,
                 verify=True,
                 accept_type="text/html",
@@ -837,6 +839,7 @@ def read_last_login(
     today: date | None = None,
     profile_template: str = "",
     adapter: Any = None,
+    use_system_proxy: bool = False,
 ) -> ProfileResult:
     """只读 GET 个人中心，失败不更新任何保号记录。"""
     page = read_profile_page(
@@ -847,5 +850,6 @@ def read_last_login(
         profile_template=profile_template,
         adapter=adapter,
         need_gazelle=False,
+        use_system_proxy=use_system_proxy,
     )
     return ProfileResult(day=page.day, message=page.message, at=page.at)

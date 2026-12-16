@@ -21,6 +21,7 @@ const emit = defineEmits<{ save: [config: Config]; close: [] }>();
 const { host } = useHostEnvironment(() => props.hostSdk);
 const form = ref(settings(props.initialConfig));
 const cronError = ref('');
+const intervalError = ref('');
 const validating = ref(false);
 const retentionSettings = ref<InstanceType<typeof RetentionSettings>>();
 const directory = ref<Entry[]>([]),
@@ -33,6 +34,7 @@ watch(
       obsolete = true;
     });
     form.value = settings(cfg);
+    intervalError.value = '';
     error.value = false;
     directory.value = [];
     try {
@@ -59,6 +61,15 @@ async function submit() {
   const current = form.value;
   const cron = current.cron.trim().replace(/\s+/g, ' ');
   cronError.value = '';
+  intervalError.value = '';
+  if (
+    !Number.isInteger(current.refresh_interval_minutes) ||
+    current.refresh_interval_minutes < 1 ||
+    current.refresh_interval_minutes > 1440
+  ) {
+    intervalError.value = '自动刷新间隔请填写 1 至 1440 的整数。';
+    return;
+  }
   if (current.enabled && current.notify) {
     validating.value = true;
     try {
@@ -178,6 +189,27 @@ const tab = ref<(typeof tabs)[number]>('外观与显示');
       <section v-show="tab === '统计范围'" data-settings-tab="scope" class="si-card">
         <h2 class="si-heading">统计范围</h2>
         <p class="si-muted">可逐站排除、分组和调整顺序。单站分享率留空时沿用全局设置。</p>
+        <label class="si-line"
+          >自动刷新间隔（分钟）<input
+            v-model.number="form.refresh_interval_minutes"
+            name="refresh_interval_minutes"
+            type="number"
+            min="1"
+            max="1440"
+            required
+        /></label>
+        <p class="si-muted">打开插件时距上次自动刷新的最小间隔，默认 10 分钟；手动刷新不受限制。</p>
+        <p v-if="intervalError" role="alert" class="si-neg">{{ intervalError }}</p>
+        <label class="si-line"
+          >使用系统代理<input
+            v-model="form.use_system_proxy"
+            name="use_system_proxy"
+            type="checkbox"
+        /></label>
+        <p class="si-muted">
+          默认关闭；开启后插件的站点页面与 API 请求统一使用 MoviePilot
+          系统代理。关闭时仅在站点管理中为该站点启用代理时使用系统代理。
+        </p>
         <p v-if="error" role="alert">站点列表读取失败，原有范围将保留。</p>
         <details v-for="(id, i) in sorted" :key="id">
           <summary>

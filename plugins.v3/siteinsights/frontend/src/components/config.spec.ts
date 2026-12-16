@@ -71,6 +71,30 @@ describe('统计报告', () => {
       w.unmount();
     }
   });
+  it('自动刷新间隔默认 10 分钟并校验范围', async () => {
+    const { w } = render();
+    try {
+      const input = w.get<HTMLInputElement>('input[name=refresh_interval_minutes]');
+      expect(input.element.value).toBe('10');
+      const proxySwitch = w.get<HTMLInputElement>('input[name=use_system_proxy]');
+      expect(proxySwitch.element.checked).toBe(false);
+      await input.setValue('0');
+      await w.get('form').trigger('submit');
+      await flushPromises();
+      expect(w.emitted('save')).toBeUndefined();
+      expect(w.text()).toContain('1 至 1440');
+      await input.setValue('15');
+      await proxySwitch.setValue(true);
+      await w.get('form').trigger('submit');
+      await flushPromises();
+      expect(w.emitted('save')?.[0][0]).toMatchObject({
+        refresh_interval_minutes: 15,
+        use_system_proxy: true,
+      });
+    } finally {
+      w.unmount();
+    }
+  });
   it('设置分组作为固定子页导航，切换不卸载配置项', async () => {
     const { w } = render();
     try {

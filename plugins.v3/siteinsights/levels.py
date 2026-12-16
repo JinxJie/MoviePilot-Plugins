@@ -5,6 +5,7 @@ import re
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
@@ -15,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from . import field_rules, official, site_routes
 from .clock import plugin_now
+from .proxy import proxy_for
 from .retention_profile import (
     MESSAGE_NO_DATE,
     MESSAGE_OK,
@@ -25,6 +27,7 @@ from .retention_profile import (
     parse_date,
     read_profile_page,
 )
+from .site_presets import get_preset, normalize_domain
 from .statistics import homepage
 
 CACHE_VERSION = 4
@@ -981,17 +984,30 @@ def _read_rules(
     levels_url: str = "",
     userid: str = "",
     username: str = "",
+    use_system_proxy: bool = False,
 ) -> tuple[list[LevelEntry], str, str, str]:
     base = homepage(getattr(host_site, "url", ""))
     if base.startswith("http://"):
         base = "https://" + base[len("http://") :]
     if not base.startswith("https://"):
         return [], "", "", "站点缺少有效的 HTTPS 地址"
+    if not levels_url:
+        preset = _preset_levels(urlsplit(base).hostname or "")
+        if preset:
+            entries, title, url = preset
+            return (
+                [entry.model_copy(deep=True) for entry in entries],
+                title,
+                url,
+                "",
+            )
     if not str(getattr(host_site, "cookie", "") or "").strip():
+        if str(getattr(host_site, "apikey", "") or "").strip():
+            return [], "", "", "该站使用 API Key，暂未配置等级规则预设"
         return [], "", "", "缺少站点登录信息"
     base_host = urlsplit(base).hostname or ""
     ua = host_site.ua or settings.SITE_USER_AGENT
-    proxies = settings.PROXY if host_site.proxy else None
+    proxies = proxy_for(host_site, use_system_proxy)
     merged: list[LevelEntry] = []
     merged_index: dict[str, int] = {}
     merged_priority: dict[str, int] = {}
@@ -1176,14 +1192,59 @@ def _read_rules(
     return [], "", "", "未解析到本站等级规则"
 
 
+@lru_cache(maxsize=8)
+def _preset_levels(
+    domain: str,
+) -> tuple[list[LevelEntry], str, str] | None:
+    data = get_preset(normalize_domain(domain))
+    if not isinstance(data, dict):
+        return None
+    raw_levels = data.get("levels")
+    if not isinstance(raw_levels, list):
+        return None
+    entries: list[LevelEntry] = []
+    for raw in raw_levels:
+        if not isinstance(raw, dict):
+            continue
+        try:
+            entry = LevelEntry.model_validate(raw)
+        except (ValueError, TypeError):
+            continue
+        _finalize_level(entry)
+        if entry.name:
+            entries.append(entry)
+    if not entries:
+        return None
+    return (
+        entries,
+        str(data.get("source_title") or "站点等级规则"),
+        str(data.get("source_url") or ""),
+    )
+
+
+def preset_levels(domain: str) -> list[LevelEntry] | None:
+    preset = _preset_levels(normalize_domain(domain))
+    if not preset:
+        return None
+    return [entry.model_copy(deep=True) for entry in preset[0]]
+
+
+def preset_level_order(domain: str) -> list[list[str]] | None:
+    entries = preset_levels(domain)
+    if not entries:
+        return None
+    return [[entry.name, *entry.name_aka] for entry in entries]
+
+
 def read_level_rules(
     host_site: Any,
     levels_url: str = "",
     userid: str = "",
     username: str = "",
+    use_system_proxy: bool = False,
 ) -> tuple[list[LevelEntry], str, str, str]:
     """读取站点 FAQ/规则/Wiki 中的等级门槛与权限，并合并多个文档。"""
-    return _read_rules(host_site, levels_url, userid, username)
+    return _read_rules(host_site, levels_url, userid, username, use_system_proxy)
 
 
 def match_current(levels: list[LevelEntry], current: str) -> int | None:
@@ -1315,6 +1376,7 @@ def _read_bonus_page(
     username: str,
     adapter: Any,
     today: date,
+    use_system_proxy: bool = False,
 ) -> float | None:
     template = field_rules.bonus_page_template(engine)
     if not template:
@@ -1329,7 +1391,7 @@ def _read_bonus_page(
             RequestUtils(
                 cookies=host_site.cookie,
                 ua=host_site.ua or settings.SITE_USER_AGENT,
-                proxies=settings.PROXY if host_site.proxy else None,
+                proxies=proxy_for(host_site, use_system_proxy),
                 timeout=6,
                 verify=True,
                 accept_type="text/html",
@@ -1377,6 +1439,7 @@ def read_level_profile(
     username: str = "",
     today: date | None = None,
     need_bonus: bool = False,
+    use_system_proxy: bool = False,
 ) -> dict[str, Any]:
     """单站按需读取等级相关字段：做种积分、等级名、加入日期与每小时魔力。"""
     now = today or plugin_now().date()
@@ -1390,6 +1453,7 @@ def read_level_profile(
         adapter=adapter,
         need_gazelle=True,
         max_requests=8 if need_bonus else 9,
+        use_system_proxy=use_system_proxy,
     )
     engine = page.engine or (
         getattr(adapter, "engine", "") if adapter is not None else ""
@@ -1443,7 +1507,14 @@ def read_level_profile(
             base = "https://" + base[len("http://") :]
         if base.startswith("https://"):
             bonus_per_hour = _read_bonus_page(
-                host_site, base, engine, userid, username, adapter, now
+                host_site,
+                base,
+                engine,
+                userid,
+                username,
+                adapter,
+                now,
+                use_system_proxy,
             )
     seeding_bonus_per_hour = None
     if gazelle.get("seeding_bonus_per_hour") is not None:
@@ -1477,6 +1548,7 @@ def read_seed_points(
     today: date | None = None,
     profile_template: str = "",
     adapter: Any = None,
+    use_system_proxy: bool = False,
 ) -> tuple[float | None, str, str]:
     """只读个人中心页面中的做种积分。"""
     base = homepage(getattr(host_site, "url", ""))
@@ -1514,7 +1586,7 @@ def read_seed_points(
             RequestUtils(
                 cookies=host_site.cookie,
                 ua=host_site.ua or settings.SITE_USER_AGENT,
-                proxies=settings.PROXY if host_site.proxy else None,
+                proxies=proxy_for(host_site, use_system_proxy),
                 timeout=8,
                 verify=True,
                 accept_type="text/html",
