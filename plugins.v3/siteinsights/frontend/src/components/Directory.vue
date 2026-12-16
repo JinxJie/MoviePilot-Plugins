@@ -4,7 +4,7 @@ import { computed, ref } from 'vue';
 import { type Site, type Config, approx, flowDay, fmt } from '../model';
 import { needsLogin, retentionLabel, retentionTone, urgentFirst } from './retention';
 const props = defineProps<{ sites: Site[]; config: Config; today: string; saving: boolean }>();
-const emit = defineEmits<{ open: [id: string]; favorite: [id: string] }>();
+const emit = defineEmits<{ open: [id: string]; favorite: [id: string]; level: [id: string] }>();
 const query = ref(''),
   filter = ref('全部'),
   sort = ref('默认'),
@@ -117,14 +117,26 @@ const rows = computed(() =>
     <article v-for="{ s, p, favorite } in rows" :key="s.id" class="si-card">
       <div class="si-row">
         <SiteIcon :site="s" />
-        <button class="si-flex si-name" @click="emit('open', s.id)">
+        <div class="si-flex si-name">
           <span
-            ><b>{{ s.name }}</b
-            ><small v-if="!config.privacy" class="si-muted">{{
-              [s.username, s.level].filter(Boolean).join(' · ')
-            }}</small></span
-          ></button
-        ><button
+            ><button type="button" class="si-name-open" @click="emit('open', s.id)">
+              <b>{{ s.name }}</b></button
+            ><small v-if="!config.privacy" class="si-muted"
+              ><template v-if="s.username">{{ s.username }}</template
+              ><template v-if="s.username && s.level"> · </template
+              ><button
+                v-if="s.level"
+                type="button"
+                class="si-level-link"
+                :aria-label="`查看 ${s.name} 等级信息`"
+                @click.stop="emit('level', s.id)"
+              >
+                {{ s.level }}
+              </button></small
+            ></span
+          >
+        </div>
+        <button
           :aria-pressed="favorite"
           :aria-label="`${favorite ? '取消收藏' : '收藏'} ${s.name}`"
           class="si-star"

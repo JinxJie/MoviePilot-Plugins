@@ -627,10 +627,38 @@
   height: 42px;
   flex: none;
 }
-.si-card button.si-name {
+.si-card button.si-name,
+.si-card .si-name {
   color: var(--text);
   text-align: left;
   font-size: 17px;
+}
+.si-name-open {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.si-level-link {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  color: var(--blue);
+  cursor: pointer;
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+}
+.si-level-link:hover,
+.si-level-link:focus-visible {
+  text-decoration-style: solid;
+}
+.si-site-row .si-level-link {
+  position: relative;
+  z-index: 2;
 }
 .si-name small {
   display: block;

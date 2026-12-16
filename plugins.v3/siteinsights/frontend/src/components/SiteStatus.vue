@@ -26,7 +26,7 @@ const props = withDefaults(
   >(),
   { mode: 'card', paused: false },
 );
-const emit = defineEmits<{ open: [id: string]; more: []; refresh: [] }>();
+const emit = defineEmits<{ open: [id: string]; level: [id: string]; more: []; refresh: [] }>();
 const dialog = computed(() => props.mode === 'dialog');
 const query = ref('');
 type Filter = Retention['state'] | 'all' | 'urgent' | 'near';
@@ -339,7 +339,17 @@ const rows = computed(() =>
           {{ pending ? '核验中' : signed == null ? '未确认' : signed ? '已签到' : '未签到' }}
         </span>
         <span class="status-level">
-          {{ privacy ? '' : site.level || '—' }}
+          <template v-if="!privacy"
+            ><button
+              v-if="site.level"
+              type="button"
+              class="si-level-link"
+              :aria-label="`查看 ${site.name} 等级信息`"
+              @click.stop="emit('level', site.id)"
+            >
+              {{ site.level }}</button
+            ><template v-else>—</template></template
+          >
           <b
             v-if="site.retention"
             :class="retentionTone(site.retention.state)"

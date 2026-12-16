@@ -51,6 +51,7 @@ onBeforeUnmount(() => {
               <slot name="subtitle">{{ subtitle }}</slot>
             </p>
           </div>
+          <span v-if="$slots.badge" class="si-modal-badge"><slot name="badge" /></span>
           <button
             ref="closeButton"
             type="button"
@@ -105,6 +106,10 @@ onBeforeUnmount(() => {
 }
 .si-modal-titles {
   min-width: 0;
+}
+.si-modal-badge {
+  flex: none;
+  margin-left: auto;
 }
 .si-modal-close {
   flex: none;

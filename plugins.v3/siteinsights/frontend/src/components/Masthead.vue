@@ -15,6 +15,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   navigate: [tab: string];
   open: [id: string];
+  level: [id: string];
   refresh: [];
   settings: [];
   close: [];
@@ -107,13 +108,20 @@ function blur(event: FocusEvent) {
         }}
       </h1>
       <div class="si-muted">
-        {{
-          site
-            ? [site.username, site.level, site.joined && `加入于 ${site.joined}`]
-                .filter(Boolean)
-                .join(' · ')
-            : `${date.format(now)} · ${sites.length} 个站点`
-        }}
+        <template v-if="site"
+          ><template v-if="site.username">{{ site.username }}</template
+          ><template v-if="site.username && site.level"> · </template
+          ><button
+            v-if="site.level"
+            type="button"
+            class="si-level-link"
+            :aria-label="`查看 ${site.name} 等级信息`"
+            @click="emit('level', site.id)"
+          >
+            {{ site.level }}</button
+          ><template v-if="site.level && site.joined"> · </template
+          ><template v-if="site.joined">加入于 {{ site.joined }}</template></template
+        ><template v-else>{{ date.format(now) }} · {{ sites.length }} 个站点</template>
       </div>
     </div>
     <div class="si-search" @focusout="blur" @keydown.esc.stop="query = ''">

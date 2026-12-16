@@ -11,7 +11,7 @@ const props = defineProps<
     busy?: boolean;
   }
 >();
-const emit = defineEmits<{ open: [id: string]; close: []; refresh: [] }>();
+const emit = defineEmits<{ open: [id: string]; level: [id: string]; close: []; refresh: [] }>();
 </script>
 <template>
   <DialogShell
@@ -33,6 +33,7 @@ const emit = defineEmits<{ open: [id: string]; close: []; refresh: [] }>();
       :privacy="props.privacy"
       :busy="props.busy"
       @open="emit('open', $event)"
+      @level="emit('level', $event)"
       @refresh="emit('refresh')"
     />
   </DialogShell>

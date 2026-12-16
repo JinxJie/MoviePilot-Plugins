@@ -230,6 +230,7 @@ def test_api_models_and_admin(monkeypatch):
     assert set(app.openapi()["paths"]) == {
         "/snapshot",
         "/profile",
+        "/level",
         "/preferences",
         "/directory",
         "/attendance",
@@ -246,6 +247,7 @@ def test_api_models_and_admin(monkeypatch):
     for path in (
         "/snapshot",
         "/profile",
+        "/level?site_id=1",
         "/preferences",
         "/directory",
         "/attendance?site_id=1",

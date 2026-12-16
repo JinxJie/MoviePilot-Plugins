@@ -20,8 +20,8 @@ def pages(monkeypatch):
 
     def fetch(url, allow_redirects):
         assert not allow_redirects
-        assert url.startswith(BASE)
-        value = routes[url.removeprefix(BASE)]
+        key = url.removeprefix(BASE) if url.startswith(BASE) else url
+        value = routes[key]
         if isinstance(value, Exception):
             raise value
         if isinstance(value, str):
@@ -309,3 +309,109 @@ def test_request_budget_and_no_level_inference(pages):
         not result.levels and not result.conflict and result.exempt_min_level == "VIP"
     )
     assert http.return_value.get_res.call_count <= 6
+
+
+def test_wiki_subdomain_account_rules_and_encoded_path(pages):
+    routes, _ = pages
+    wiki = "https://wiki.one.invalid/zh/%E6%80%BB%E5%88%99"
+    routes[""] = (
+        '<a href="https://wiki.one.invalid/zh/home">站点规则</a>'
+        f'<a href="{wiki}">站点不活跃规则</a>'
+    )
+    routes["https://wiki.one.invalid/zh/home"] = "欢迎"
+    routes[wiki] = """
+      <template slot="contents"><div>
+        1.封存账号的用户连续400天不登录将被封禁帐号；
+        2.未封存账号的用户连续30天不登录将被封禁帐号；
+        3.新注册账号7天内无流量将被系统封禁；
+        Elite User及以上等级用户封存账号后不会被删除帐号；
+        Veteran User及以上等级用户会永远保留；
+      </div></template>
+    """
+    result = official.read_official(SITE)
+    assert result is not None
+    assert (result.normal_days, result.parked_days, result.zero_days) == (30, 400, 7)
+    assert result.action == "封禁"
+    assert result.exempt_min_level == "Veteran User"
+    assert result.parked_exempt_min_level == "Elite User"
+    assert result.sources[0].url == wiki
+
+
+def test_external_wiki_crawl_uses_anonymous_client(pages):
+    routes, http = pages
+    routes[""] = '<a href="https://wiki.other.invalid">规则</a>'
+    routes["https://wiki.other.invalid"] = (
+        '<a href="/docs/rules/general-rules">总则</a>'
+        '<a href="/docs/rules/user-management/account">账号规则</a>'
+        '<a href="/login">登录</a>'
+    )
+    routes["https://wiki.other.invalid/docs/rules/user-management/account"] = (
+        "veteran及以上用户会永远保留账号。"
+    )
+    routes["https://wiki.other.invalid/docs/rules/general-rules"] = """
+        Veteran User(妙蛙花) 及以上等级用户会永远保留；
+        Elite User(成蛙) 及以上等级用户封存账号后不会被删除帐号；
+        Elite User(成蛙) 以下等级封存账号的用户连续365天不登录将被封禁帐号；
+        已保留但连续90天不登录的非活跃用户将被冻结帐号；
+        没有流量的用户（即上传、下载数据都为0）连续7天不登录，或注册满15天将被封禁账号；
+        被封禁的账号，连续180天未登陆会被物理删除帐号。
+    """
+    result = official.read_official(SITE)
+    assert result is not None
+    assert (result.normal_days, result.parked_days, result.zero_days) == (90, 365, 7)
+    assert result.exempt_min_level == "Veteran User"
+    assert result.parked_exempt_min_level == "Elite User"
+    assert not result.conflict
+    assert http.call_count == 2
+    assert http.call_args_list[0].kwargs["cookies"] == SITE.cookie
+    assert http.call_args_list[1].kwargs["cookies"] is None
+    urls = [call.kwargs["url"] for call in http.return_value.get_res.call_args_list]
+    assert "https://wiki.other.invalid/docs/rules/general-rules" in urls
+    assert "https://wiki.other.invalid/login" not in urls
+
+
+def test_inactive_wording_and_parenthetical_exemption(pages):
+    routes, _ = pages
+    routes.update(
+        {
+            "": RULES,
+            "rules.php": (
+                "超过182天不活跃的账号将被系统自动冻结，冻结的账号可自助无条件解冻或通过申诉有条件解冻；"
+                "头号玩家(Extreme User)及以上用户会永远保留账号。"
+                "被封禁的账号，连续180天不登陆会被物理删除帐号。"
+            ),
+        }
+    )
+    result = official.read_official(SITE)
+    assert result is not None
+    assert result.normal_days == 182 and result.action == "冻结"
+    assert result.exempt_min_level == "Extreme User"
+    assert result.parked_days is None
+
+
+def test_login_gated_wiki_is_optional_when_rules_exist(pages):
+    routes, _ = pages
+    routes[""] = (
+        RULES + '<a href="https://wiki.one.invalid/zh/rules/account">站点不活跃规则</a>'
+    )
+    routes["rules.php"] = "未封存账号30天不登录将被封禁。"
+    routes["https://wiki.one.invalid/zh/rules/account"] = (
+        "<input type=password>需要登录"
+    )
+    result = official.read_official(SITE)
+    assert result is not None and result.normal_days == 30
+
+
+def test_adredir_forum_topic_is_unwrapped(pages):
+    routes, http = pages
+    routes[""] = (
+        '<a href="adredir.php?id=6&url=%2Fforums.php%3Faction%3Dviewtopic%26topicid%3D16%26page%3Dp26">'
+        "规则&amp;教程</a>"
+    )
+    routes["forums.php?action=viewtopic&topicid=16"] = (
+        "5、注册7天内特别提醒：总上传量+下载量应大于0，否则将视为僵尸用户从数据库删除。"
+    )
+    result = official.read_official(SITE)
+    assert result is not None and result.zero_days == 7
+    urls = [call.kwargs["url"] for call in http.return_value.get_res.call_args_list]
+    assert BASE + "forums.php?action=viewtopic&topicid=16" in urls

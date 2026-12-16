@@ -41,6 +41,7 @@ import ConfigPage from './Config.vue';
 import RankingDialog from './RankingDialog.vue';
 import ShareDialog from './ShareDialog.vue';
 import StatusDialog from './StatusDialog.vue';
+import LevelDialog from './LevelDialog.vue';
 import '../styles.css';
 const props = defineProps<Host>();
 const emit = defineEmits<{ close: [] }>();
@@ -61,10 +62,12 @@ const rankBy = ref<Metric>('up'),
   rankDialog = ref(false),
   shareDialog = ref(false),
   statusDialog = ref(false),
+  levelId = ref(''),
   period = ref(7),
   start = ref(''),
   end = ref('');
 const site = computed(() => data.value.sites.find((s) => s.id === detailId.value));
+const levelSite = computed(() => data.value.sites.find((s) => s.id === levelId.value));
 const sites = computed(() => (site.value ? [site.value] : data.value.sites));
 const today = computed(() => data.value.today);
 const earliest = computed(() => range(today.value, 365)[0]);
@@ -159,8 +162,15 @@ function navigate(tab: string, id = '') {
   rankDialog.value = false;
   shareDialog.value = false;
   statusDialog.value = false;
+  levelId.value = '';
   editing.value = false;
   top();
+}
+function openLevel(id: string) {
+  rankDialog.value = false;
+  shareDialog.value = false;
+  statusDialog.value = false;
+  levelId.value = id;
 }
 function choose(day: string) {
   navigate('总览');
@@ -206,7 +216,9 @@ function favorite(id: string) {
   });
 }
 const detail = ref<InstanceType<typeof RetentionDetail>>();
-const dialogOpen = computed(() => rankDialog.value || shareDialog.value || statusDialog.value);
+const dialogOpen = computed(
+  () => rankDialog.value || shareDialog.value || statusDialog.value || !!levelId.value,
+);
 watch(dialogOpen, (open) => root.value?.classList.toggle('si-dialog-open', open));
 const requestRefresh = useDayRefresh(
   data,
@@ -230,6 +242,7 @@ onDeactivated(() => {
   rankDialog.value = false;
   shareDialog.value = false;
   statusDialog.value = false;
+  levelId.value = '';
   if (loading.value || saving.value || detail.value?.working) requestRefresh();
   loading.value = false;
 });
@@ -238,6 +251,7 @@ onBeforeUnmount(() => {
   rankDialog.value = false;
   shareDialog.value = false;
   statusDialog.value = false;
+  levelId.value = '';
   root.value?.classList.remove('si-dialog-open');
 });
 const history = computed(
@@ -283,6 +297,7 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
           @close="emit('close')"
           @navigate="navigate"
           @open="open"
+          @level="openLevel"
           @refresh="requestRefresh"
           @settings="
             editing = true;
@@ -416,6 +431,7 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
               :paused="statusDialog"
               :privacy="config.privacy"
               @open="open"
+              @level="openLevel"
               @more="statusDialog = true"
               @refresh="requestRefresh"
             />
@@ -484,6 +500,7 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
             :today="today"
             :saving="saving"
             @open="open"
+            @level="openLevel"
             @favorite="favorite"
           />
           <template v-else
@@ -534,8 +551,17 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
       :busy="loading || saving"
       :privacy="config.privacy"
       @open="open"
+      @level="openLevel"
       @refresh="requestRefresh"
       @close="statusDialog = false"
+    />
+    <LevelDialog
+      v-if="levelSite && today"
+      :api="api"
+      :plugin-id="pluginId"
+      :site="levelSite"
+      :today="today"
+      @close="levelId = ''"
     />
   </div>
 </template>

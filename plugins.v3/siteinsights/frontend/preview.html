@@ -182,6 +182,69 @@
             const cron = new URLSearchParams(path.split('?')[1]).get('cron') || '';
             return { valid: cron.trim().split(/\s+/).length === 5 };
           }
+          if (path.includes('/level?')) {
+            const id = new URLSearchParams(path.split('?')[1]).get('site_id');
+            const target = visible.find((s) => s.id === id) || visible[0];
+            return {
+              site_id: id,
+              site_name: target?.name || '',
+              current_level: target?.level || '',
+              current_index: 0,
+              levels: [
+                {
+                  name: 'Power User',
+                  weeks: 4,
+                  upload: null,
+                  download: 250 * gb,
+                  ratio: 2,
+                  seed_points: 33600,
+                  downgrade_ratio: 1.9,
+                  privileges: ['得到一个邀请名额', '可以直接发布种子', '可以查看 NFO 文档'],
+                  requirement: '',
+                },
+                {
+                  name: 'Elite User',
+                  weeks: 8,
+                  upload: null,
+                  download: 500 * gb,
+                  ratio: 2.5,
+                  seed_points: 67200,
+                  downgrade_ratio: 2.4,
+                  privileges: ['权限同 Power User'],
+                  requirement: '',
+                },
+                {
+                  name: 'Veteran User',
+                  weeks: 60,
+                  upload: null,
+                  download: 2 * gb * 1024,
+                  ratio: 4,
+                  seed_points: 504000,
+                  downgrade_ratio: 3.9,
+                  privileges: ['得到两个邀请名额', '可以查看其它用户的评论、帖子历史'],
+                  requirement: '',
+                },
+                {
+                  name: 'Nexus Master',
+                  weeks: 120,
+                  upload: null,
+                  download: 8 * gb * 1024,
+                  ratio: 6,
+                  seed_points: 1008000,
+                  downgrade_ratio: 5.9,
+                  privileges: ['得到五个邀请名额', 'Nexus Master 及以上用户会永远保留账号'],
+                  requirement: '',
+                },
+              ],
+              parsed: true,
+              source_title: 'FAQ',
+              source_url: 'https://example.org/faq.php',
+              fetched_at: today + 'T15:23:00+08:00',
+              seed_points: 50000,
+              seed_points_at: today,
+              message: '',
+            };
+          }
           if (path.endsWith('/directory')) return { sites: visible };
           if (path.endsWith('/preferences')) return cfg;
           return {

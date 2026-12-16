@@ -94,6 +94,31 @@ export interface Site {
   scarcity: { label: string; count: number; size: number }[];
   history: Point[];
 }
+export interface LevelEntry {
+  name: string;
+  weeks: number | null;
+  upload: number | null;
+  download: number | null;
+  ratio: number | null;
+  seed_points: number | null;
+  downgrade_ratio: number | null;
+  privileges: string[];
+  requirement: string;
+}
+export interface LevelInfo {
+  site_id: string;
+  site_name: string;
+  current_level: string;
+  current_index: number | null;
+  levels: LevelEntry[];
+  parsed: boolean;
+  source_title: string;
+  source_url: string;
+  fetched_at: string;
+  seed_points: number | null;
+  seed_points_at: string;
+  message: string;
+}
 export type Profile = { name: string; avatar: string };
 export type Snapshot = {
   today: string;

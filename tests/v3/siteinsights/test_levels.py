@@ -1,0 +1,301 @@
+from datetime import date
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from app.plugins import siteinsights as plugin
+from app.plugins.siteinsights import levels
+from app.plugins.siteinsights.levels import (
+    LevelEntry,
+    _parse_page,
+    _parse_requirement,
+    _parse_seed_points,
+    match_current,
+    read_seed_points,
+)
+from app.plugins.siteinsights.statistics import Site
+from lxml import html as LH
+
+FAQ = """
+<table>
+  <tr><td>Peasant</td><td></td><td>被降级的用户，他们有5天时间来提升分享率，否则他们会被踢。不能发表趣味盒内容；不能申请友情链接；不能上传字幕。</td></tr>
+  <tr><td>User</td><td></td><td>新用户的默认级别。只能在每周六中午12点至每周日晚上11点59分发布种子。</td></tr>
+  <tr><td>Power User</td><td></td><td>得到一个邀请名额；可以直接发布种子；可以查看NFO文档。</td></tr>
+  <tr><td>Elite User</td><td></td><td>权限同Power User</td></tr>
+  <tr><td>Veteran User</td><td></td><td>得到两个邀请名额；可以查看其它用户的评论、帖子历史。</td></tr>
+  <tr><td>Nexus Master</td><td></td><td>得到五个邀请名额。Nexus Master及以上用户会永远保留账号。</td></tr>
+  <tr><td>贵宾(VIP)</td><td></td><td>由管理员仔细斟酌后分配给他们认为对于站点某方面有特殊贡献的用户。</td></tr>
+</table>
+<table>
+  <tr><td>Peasant</td><td></td><td>当以下情况时将被自动降至本级：如果你已经下载了超过64GB，你应该有大于0.5的分享率。</td></tr>
+  <tr><td>Power User</td><td></td><td>必须注册至少4周，并且下载至少250G，分享率大于2，做种积分达到33,600。 当条件符合时将被自动提升。注意，无论何时，如果你的分享率低于1.9，你将自动降级。</td></tr>
+  <tr><td>Elite User</td><td></td><td>必须注册至少8周，并且下载至少500G，分享率大于2.5，做种积分达到67,200。如果你的分享率低于2.4，你将自动降级。</td></tr>
+  <tr><td>Veteran User</td><td></td><td>必须注册至少60周，并且下载至少2TB，分享率大于4，做种积分达到504,000。如果你的分享率低于3.9，你将自动降级。</td></tr>
+  <tr><td>Nexus Master</td><td></td><td>必须注册至少120周，并且下载至少8TB，分享率大于6，做种积分达到1,008,000。如果你的分享率低于5.9，你将自动降级。</td></tr>
+  <tr><td>贵宾(VIP)</td><td></td><td>由管理员分配。</td></tr>
+</table>
+"""
+
+RULES = """
+<div>
+  升级至<b>Power User</b><br />
+  注册时间超过4周，做种积分大于33600，下载量大于250GB，分享率大于2.0。如果你的分享率低于1.9，将被自动降级。<br /><br />
+  升级至<b>Veteran User</b><br />
+  注册时间超过60周，做种积分大于504000，下载量大于2TB，分享率大于4.0。如果你的分享率低于3.9，将被自动降级。<br />
+</div>
+"""
+
+
+def test_faq_tables_parse_thresholds_privileges_and_downgrade():
+    parsed = _parse_page(LH.fromstring(FAQ))
+    names = [level.name for level in parsed]
+    assert names == [
+        "Peasant",
+        "User",
+        "Power User",
+        "Elite User",
+        "Veteran User",
+        "Nexus Master",
+    ]
+    peasant = parsed[0]
+    assert (
+        peasant.weeks is None and peasant.ratio is None and peasant.seed_points is None
+    )
+    power = parsed[2]
+    assert (power.weeks, power.download, power.ratio, power.seed_points) == (
+        4,
+        250 * 1024**3,
+        2.0,
+        33600,
+    )
+    assert power.downgrade_ratio == 1.9
+    assert power.privileges == [
+        "得到一个邀请名额",
+        "可以直接发布种子",
+        "可以查看NFO文档",
+    ]
+    veteran = parsed[4]
+    assert veteran.weeks == 60
+    assert veteran.download == 2 * 1024**4
+    assert veteran.seed_points == 504000
+    assert veteran.downgrade_ratio == 3.9
+    assert veteran.privileges == [
+        "得到两个邀请名额",
+        "可以查看其它用户的评论、帖子历史",
+    ]
+    master = parsed[5]
+    assert master.weeks == 120 and master.seed_points == 1008000
+    assert master.ratio == 6.0 and master.downgrade_ratio == 5.9
+
+
+def test_rules_paragraphs_parse_upgrade_blocks():
+    parsed = _parse_page(LH.fromstring(RULES))
+    assert [level.name for level in parsed] == ["Power User", "Veteran User"]
+    veteran = parsed[1]
+    assert veteran.weeks == 60
+    assert veteran.download == 2 * 1024**4
+    assert veteran.seed_points == 504000
+    assert veteran.ratio == 4.0
+    assert veteran.downgrade_ratio == 3.9
+
+
+def test_requirement_variants_units_days_and_upload():
+    req = _parse_requirement(
+        "必须注册至少80周，并且上传至少13.5TB，下载至少3TB，分享率大于4.5，做种积分达到672,000。"
+    )
+    assert req is not None
+    assert req.weeks == 80
+    assert req.upload == 13.5 * 1024**4
+    assert req.download == 3 * 1024**4
+    assert req.ratio == 4.5
+    assert req.seed_points == 672000
+    days = _parse_requirement("必须注册已至少35天，分享率在1.0以上，做种积分达到 8.4万")
+    assert days is not None
+    assert days.weeks == 5 and days.seed_points == 84000 and days.ratio == 1.0
+    assert _parse_requirement("权限同Power User") is None
+    assert (
+        _parse_requirement("被降级的用户，他们有5天时间来提升分享率，否则他们会被踢。")
+        is None
+    )
+
+
+def test_match_current_normalizes_level_names():
+    entries = [
+        LevelEntry(name="Power User"),
+        LevelEntry(name="Veteran User"),
+        LevelEntry(name="Nexus Master"),
+    ]
+    assert match_current(entries, "VeteranUser") == 1
+    assert match_current(entries, "NexusMaster") == 2
+    assert match_current([LevelEntry(name="(小学)Power User")], "Power User") == 0
+    assert match_current(entries, "未知等级") is None
+
+
+def test_seed_points_parsing_from_personal_center_row():
+    page = LH.fromstring(
+        "<table><tr><td>魔力值</td><td>1,729,563.9</td></tr>"
+        "<tr><td>做种积分</td><td>834,658.8 <span>(更新时间: 2026-12-16 13:36:56)</span></td></tr></table>"
+    )
+    assert _parse_seed_points(page) == 834658.8
+    assert _parse_seed_points(LH.fromstring("<p>做种积分：1,234.5</p>")) == 1234.5
+    assert _parse_seed_points(LH.fromstring("<p>没有相关字段</p>")) is None
+
+
+def test_read_seed_points_requires_logged_in_matching_account(monkeypatch):
+    page = """
+    <a href="logout.php">退出</a>
+    <table>
+      <tr><td>用户名</td><td>alice</td></tr>
+      <tr><td>用户ID</td><td>42</td></tr>
+      <tr><td>做种积分</td><td>1,234.5</td></tr>
+    </table>
+    """
+    http = Mock()
+    monkeypatch.setattr(levels, "RequestUtils", http)
+    http.get_decoded_html_content.side_effect = lambda response: response.text
+    http.return_value.get_res.side_effect = lambda url, allow_redirects: (
+        SimpleNamespace(url=url, status_code=200, text=page, headers={})
+    )
+    host = SimpleNamespace(
+        url="https://one.invalid/", cookie="test=fake", ua="", proxy=False
+    )
+    value, at, message = read_seed_points(host, "42", "alice", date(2026, 12, 16))
+    assert value == 1234.5 and at == "2026-12-16" and not message
+    value, _, message = read_seed_points(host, "99", "alice", date(2026, 12, 16))
+    assert value is None and "账号" in message
+    http.return_value.get_res.side_effect = lambda url, allow_redirects: (
+        SimpleNamespace(
+            url=url, status_code=302, headers={"Location": "/login.php"}, text=""
+        )
+    )
+    value, _, message = read_seed_points(host, "42", "alice", date(2026, 12, 16))
+    assert value is None and "登录" in message
+
+
+def _level_info(instance, monkeypatch, storage, *, levels_result, seed_result):
+    monkeypatch.setattr(
+        plugin,
+        "collect_site",
+        lambda cfg, site_id, days, now: Site(
+            id=str(site_id),
+            name="测试站",
+            level="Veteran User",
+            username="alice",
+            joined="2025-06-23",
+        ),
+    )
+    host = SimpleNamespace(
+        id=1,
+        is_active=True,
+        domain="one.invalid",
+        url="https://one.invalid/",
+        cookie="test=fake",
+        ua="",
+        proxy=False,
+    )
+    monkeypatch.setattr(
+        plugin,
+        "SiteOper",
+        lambda: SimpleNamespace(
+            get=lambda _: host,
+            get_userdata_by_domain=lambda _: [
+                SimpleNamespace(userid="42", username="alice", err_msg=None)
+            ],
+        ),
+    )
+    calls = {"rules": 0, "seed": 0}
+
+    def rules(_host):
+        calls["rules"] += 1
+        return levels_result
+
+    def seed(_host, userid, username, today):
+        calls["seed"] += 1
+        return seed_result
+
+    monkeypatch.setattr(plugin, "read_level_rules", rules)
+    monkeypatch.setattr(plugin, "read_seed_points", seed)
+    monkeypatch.setattr(
+        instance, "get_data", lambda key, plugin_id=None: storage.get(key)
+    )
+    monkeypatch.setattr(
+        instance, "save_data", lambda key, value: storage.__setitem__(key, value)
+    )
+    return calls
+
+
+def test_level_endpoint_caches_rules_and_reads_seed_points(monkeypatch):
+    instance = plugin.SiteInsights()
+    instance.init_plugin({})
+    storage = {}
+    entries = [
+        LevelEntry(
+            name="Power User",
+            weeks=4,
+            download=250 * 1024**3,
+            ratio=2.0,
+            seed_points=33600,
+        ),
+        LevelEntry(
+            name="Veteran User",
+            weeks=60,
+            download=2 * 1024**4,
+            ratio=4.0,
+            seed_points=504000,
+            privileges=["得到两个邀请名额"],
+        ),
+    ]
+    calls = _level_info(
+        instance,
+        monkeypatch,
+        storage,
+        levels_result=(entries, "FAQ", "https://one.invalid/faq.php", ""),
+        seed_result=(834658.8, "2026-12-16", ""),
+    )
+    first = instance.level(None, 1)
+    assert first.parsed and first.current_index == 1
+    assert first.levels[1].name == "Veteran User"
+    assert first.seed_points == 834658.8
+    assert first.source_url == "https://one.invalid/faq.php"
+    assert calls == {"rules": 1, "seed": 1}
+    second = instance.level(None, 1)
+    assert second.parsed and second.current_index == 1
+    assert calls == {"rules": 1, "seed": 2}
+    refreshed = instance.level(None, 1, refresh=True)
+    assert refreshed.parsed and calls == {"rules": 2, "seed": 3}
+    assert "one.invalid" in storage["levels-rules"]["1"]["domain"]
+
+
+def test_level_endpoint_fallback_keeps_current_level_and_source(monkeypatch):
+    instance = plugin.SiteInsights()
+    instance.init_plugin({})
+    storage = {}
+    calls = _level_info(
+        instance,
+        monkeypatch,
+        storage,
+        levels_result=([], "", "https://one.invalid/faq.php", "未解析到本站等级规则"),
+        seed_result=(None, "", "未读取"),
+    )
+    result = instance.level(None, 1)
+    assert not result.parsed and result.levels == []
+    assert result.current_level == "Veteran User"
+    assert result.source_url == "https://one.invalid/faq.php"
+    assert "未解析" in result.message
+    assert calls["seed"] == 0
+
+
+def test_level_endpoint_privacy_and_excluded(monkeypatch):
+    instance = plugin.SiteInsights()
+    instance.init_plugin({"privacy": True})
+    monkeypatch.setattr(
+        plugin,
+        "collect_site",
+        lambda cfg, site_id, days, now: Site(
+            id=str(site_id), name=f"站点 {site_id}", level="", username="", joined=""
+        ),
+    )
+    result = instance.level(None, 1)
+    assert not result.parsed and "隐私模式" in result.message
+    instance.init_plugin({"excluded": ["1"]})
+    result = instance.level(None, 1)
+    assert not result.parsed and "统计范围" in result.message

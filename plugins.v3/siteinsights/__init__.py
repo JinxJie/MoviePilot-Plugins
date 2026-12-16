@@ -18,6 +18,16 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from .attendance import Attendance, AttendanceChecks
 from .clock import checked_on, plugin_now
+from .levels import (
+    CACHE_VERSION,
+    LevelEntry,
+    LevelInfo,
+    cache_fresh,
+    latest_account,
+    match_current,
+    read_level_rules,
+    read_seed_points,
+)
 from .official import read_official, read_with_reason
 from .policy import RuleCache, assess, save_profile
 from .reports import alert_lines, previous, report_title, retention_notice, zero_notice
@@ -64,7 +74,7 @@ class SiteInsights(_PluginBase):
         "汇总 PT 站点流量、做种与分享率，查看趋势、贡献排行、定期报告和保号提醒。"
     )
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/siteinsights.png?h=6264376a"
-    plugin_version = "3.0.4"
+    plugin_version = "3.0.5"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "siteinsights_"
@@ -153,6 +163,7 @@ class SiteInsights(_PluginBase):
                 ("snapshot", self.snapshot, "站点日快照", Snapshot),
                 ("attendance", self.attendance, "只读核验今日签到", Attendance),
                 ("profile", self.profile, "站点个人中心最近动向", ProfileInfo),
+                ("level", self.level, "站点等级信息", LevelInfo),
                 ("directory", self.directory, "站点统计范围", Directory),
                 ("preferences", self.preferences, "统计设置", Preferences),
                 ("check-cron", self.check_cron, "校验定时表达式", CronCheck),
@@ -502,6 +513,136 @@ class SiteInsights(_PluginBase):
         if not host_site or not host_site.is_active or not host_site.domain:
             return ProfileResult(message=MESSAGE_UNAVAILABLE)
         return read_last_login(host_site, userid, username, today)
+
+    def level(
+        self,
+        _: Admin,
+        site_id: Annotated[int, Query(gt=0, le=2**63 - 1)],
+        refresh: bool = False,
+    ) -> LevelInfo:
+        """按需读取站点等级规则与个人中心做种积分，规则按站点缓存。"""
+        now = plugin_now()
+        result = LevelInfo(site_id=str(site_id))
+        cfg = self._cfg
+        if self._stopped or result.site_id in cfg.excluded:
+            result.message = "站点不在统计范围内。"
+            return result
+        site = collect_site(cfg, site_id, 1, now)
+        if not site:
+            result.message = "站点不在统计范围内。"
+            return result
+        result.site_name = site.name
+        result.current_level = site.level or ""
+        if cfg.privacy:
+            result.message = "隐私模式下不显示等级信息。"
+            return result
+        try:
+            host = SiteOper().get(site_id)
+        except (
+            SQLAlchemyError,
+            RuntimeError,
+            AttributeError,
+            TypeError,
+            ValueError,
+            OverflowError,
+        ):
+            host = None
+        if not host or not host.is_active or not host.domain:
+            result.message = "站点不可用或已停用。"
+            return result
+        stored = self.get_data(key="levels-rules") or {}
+        cache = dict(stored) if isinstance(stored, dict) else {}
+        record = cache.get(site.id)
+        record = record if isinstance(record, dict) else None
+        if record and (
+            record.get("version") != CACHE_VERSION
+            or record.get("domain") != host.domain
+        ):
+            record = None
+        levels: list[LevelEntry] = []
+        source_title = source_url = fetched_at = ""
+        loaded = False
+        if record:
+            saved = record.get("levels") or []
+            if not refresh and cache_fresh(
+                str(record.get("fetched_at") or ""), bool(saved), now
+            ):
+                try:
+                    levels = [LevelEntry.model_validate(item) for item in saved]
+                except (ValueError, TypeError):
+                    levels = []
+                source_title = str(record.get("source_title") or "")
+                source_url = str(record.get("source_url") or "")
+                fetched_at = str(record.get("fetched_at") or "")
+                loaded = True
+        if not loaded:
+            levels, source_title, source_url, error = read_level_rules(host)
+            fetched_at = now.isoformat(timespec="seconds")
+            if levels:
+                cache[site.id] = {
+                    "version": CACHE_VERSION,
+                    "domain": host.domain,
+                    "levels": [item.model_dump(mode="json") for item in levels],
+                    "source_title": source_title,
+                    "source_url": source_url,
+                    "fetched_at": fetched_at,
+                }
+                self.save_data(key="levels-rules", value=cache)
+            elif record and record.get("levels"):
+                try:
+                    levels = [
+                        LevelEntry.model_validate(item) for item in record["levels"]
+                    ]
+                except (ValueError, TypeError):
+                    levels = []
+                source_title = str(record.get("source_title") or "")
+                source_url = str(record.get("source_url") or "")
+                fetched_at = str(record.get("fetched_at") or "")
+                result.message = "刷新失败，显示上次结果。"
+            else:
+                cache[site.id] = {
+                    "version": CACHE_VERSION,
+                    "domain": host.domain,
+                    "levels": [],
+                    "source_title": source_title,
+                    "source_url": source_url,
+                    "fetched_at": fetched_at,
+                }
+                self.save_data(key="levels-rules", value=cache)
+                result.message = error or "未解析到本站等级规则，请查看站点原文。"
+        result.levels = levels
+        result.source_title = source_title
+        result.source_url = source_url
+        result.fetched_at = fetched_at
+        result.parsed = bool(levels)
+        if not levels:
+            if not result.message:
+                result.message = "未解析到本站等级规则，请查看站点原文。"
+            return result
+        result.current_index = match_current(levels, site.level or "")
+        userid, username = site._userid, site._username
+        if not userid and not username:
+            try:
+                userid, username = latest_account(
+                    SiteOper().get_userdata_by_domain(host.domain)
+                )
+            except (
+                SQLAlchemyError,
+                RuntimeError,
+                AttributeError,
+                TypeError,
+                ValueError,
+            ):
+                userid, username = "", ""
+        if userid or username:
+            value, at, message = read_seed_points(host, userid, username, now.date())
+            result.seed_points = value
+            result.seed_points_at = at
+            if value is None and message and not result.message:
+                result.message = message
+        elif not result.message:
+            result.message = "缺少有效账号快照，无法读取做种积分。"
+        return result
 
     def profile(
         self,
