@@ -151,6 +151,58 @@ function alertTone(alert: string) {
 .insight-empty {
   margin: 0;
 }
+@container insights (min-width: 620px) {
+  .insight-list-scroll {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 9px;
+    align-content: start;
+    max-height: 302px;
+    padding: 1px 6px 1px 1px;
+  }
+  .insight-row {
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: flex-start;
+    gap: 7px;
+    min-height: 0;
+    padding: 10px 12px;
+    border: 1px solid color-mix(in srgb, var(--sep) 80%, transparent);
+    border-radius: 14px;
+    background: color-mix(in srgb, var(--track) 42%, transparent);
+    transition:
+      border-color 0.18s,
+      background 0.18s;
+  }
+  .insight-row:first-child {
+    border-top: 1px solid color-mix(in srgb, var(--sep) 80%, transparent);
+  }
+  .insight-row:hover {
+    border-color: color-mix(in srgb, var(--blue) 35%, var(--sep));
+    background: color-mix(in srgb, var(--blue) 5%, var(--track));
+  }
+  .insight-site {
+    width: 100%;
+    padding-top: 0;
+  }
+  .insight-site b {
+    font-size: 13.5px;
+  }
+  .insight-alerts {
+    justify-content: flex-start;
+    width: 100%;
+    gap: 4px;
+  }
+  .insight-chip {
+    padding: 1px 7px;
+    font-size: 11.5px;
+  }
+}
+@container insights (min-width: 960px) {
+  .insight-list-scroll {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
 @container insights (max-width: 520px) {
   .insight-head {
     flex-wrap: wrap;

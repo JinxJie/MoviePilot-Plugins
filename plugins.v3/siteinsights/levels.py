@@ -2,7 +2,7 @@
 
 import copy
 import re
-from contextlib import ExitStack, closing
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from functools import lru_cache
@@ -1144,40 +1144,16 @@ def _read_rules(
     used = 0
     tried_urls: set[str] = set()
     try:
-        with ExitStack() as stack:
-            client = stack.enter_context(
-                closing(
-                    RequestUtils(
-                        cookies=host_site.cookie,
-                        ua=ua,
-                        proxies=proxies,
-                        timeout=8,
-                        verify=True,
-                        accept_type="text/html",
-                    )
-                )
+        with closing(
+            RequestUtils(
+                cookies=host_site.cookie,
+                ua=ua,
+                proxies=proxies,
+                timeout=8,
+                verify=True,
+                accept_type="text/html",
             )
-            anon: Any = None
-
-            def client_for(url: str) -> Any:
-                nonlocal anon
-                host = urlsplit(url).hostname or ""
-                if official._same_site(host, base_host):
-                    return client
-                if anon is None:
-                    anon = stack.enter_context(
-                        closing(
-                            RequestUtils(
-                                cookies=None,
-                                ua=ua,
-                                proxies=proxies,
-                                timeout=8,
-                                verify=True,
-                                accept_type="text/html",
-                            )
-                        )
-                    )
-                return anon
+        ) as client:
 
             def probe_common() -> None:
                 nonlocal used
@@ -1209,7 +1185,7 @@ def _read_rules(
             if template_url:
                 used += 1
                 tried_urls.add(template_url)
-                root, issue = official._get(client_for(template_url), template_url)
+                root, issue = official._get(client, template_url)
                 if issue is None and root is not None:
                     merge(_parse_page(root), 0, "用户等级", template_url)
             home, issue = official._get(client, base)
@@ -1247,7 +1223,7 @@ def _read_rules(
                     done.add(url)
                     tried_urls.add(url)
                     used += 1
-                    root, issue = official._get(client_for(url), url)
+                    root, issue = official._get(client, url)
                     if issue is not None or root is None:
                         continue
                     kind = links[url][0]

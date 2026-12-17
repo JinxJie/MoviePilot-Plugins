@@ -1,6 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
-from threading import Event
+from threading import Event, Thread
 from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -557,3 +557,109 @@ def test_refresh_host_userdata_failure_paths(monkeypatch):
     assert instance._refresh_host_userdata("1") is False
     oper.update_userdata.assert_called_once()
     events.send_event.assert_not_called()
+
+
+def wait_host_inflight(instance, site_id, timeout=2.0):
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        if site_id not in instance._host_inflight:
+            return
+        sleep(0.01)
+    raise AssertionError("host refresh inflight cleanup timeout")
+
+
+def test_host_refresh_timeout_cancels_and_dedupes_inflight(monkeypatch):
+    instance = plugin.SiteInsights()
+    instance.init_plugin({})
+    monkeypatch.setattr(plugin, "HOST_REFRESH_TIMEOUT", 0.05)
+    started, release = Event(), Event()
+    calls = []
+
+    def slow(site_id, cancelled=None):
+        calls.append((site_id, cancelled))
+        started.set()
+        release.wait(2)
+        return not (cancelled is not None and cancelled.is_set())
+
+    monkeypatch.setattr(instance, "_refresh_host_userdata", slow)
+    try:
+        assert instance._host_refresh_bounded("1") is False
+        assert started.wait(2)
+        assert len(calls) == 1 and calls[0][1] is not None
+        assert calls[0][1].is_set()
+        # 上一调用仍阻塞时再次刷新同一站点，不再创建新线程。
+        assert instance._host_refresh_bounded("1") is False
+        assert len(calls) == 1
+        assert instance._host_refresh_bounded("2") is False
+        deadline = monotonic() + 2
+        while len(calls) < 2 and monotonic() < deadline:
+            sleep(0.01)
+        assert len(calls) == 2
+    finally:
+        release.set()
+        wait_host_inflight(instance, "1")
+        wait_host_inflight(instance, "2")
+
+
+def test_host_refresh_caps_inflight_threads(monkeypatch):
+    instance = plugin.SiteInsights()
+    instance.init_plugin({})
+    monkeypatch.setattr(plugin, "HOST_REFRESH_TIMEOUT", 0.05)
+    monkeypatch.setattr(plugin, "HOST_REFRESH_MAX_INFLIGHT", 1)
+    started, release = Event(), Event()
+    calls = []
+
+    def slow(site_id, cancelled=None):
+        calls.append(site_id)
+        started.set()
+        release.wait(2)
+        return False
+
+    monkeypatch.setattr(instance, "_refresh_host_userdata", slow)
+    try:
+        assert instance._host_refresh_bounded("1") is False
+        assert started.wait(2)
+        # 达到在途上限后其他站点快速失败，不继续创建阻塞线程。
+        assert instance._host_refresh_bounded("2") is False
+        assert calls == ["1"]
+    finally:
+        release.set()
+        wait_host_inflight(instance, "1")
+
+
+@pytest.mark.parametrize("action", ["stop", "reload"])
+def test_host_refresh_cancel_on_stop_or_reload(monkeypatch, action):
+    instance = plugin.SiteInsights()
+    instance.init_plugin({})
+    monkeypatch.setattr(plugin, "HOST_REFRESH_TIMEOUT", 1.0)
+    started = Event()
+    cancelled = []
+
+    def slow(site_id, cancel=None):
+        cancelled.append(cancel)
+        started.set()
+        assert cancel is not None and cancel.wait(2)
+        return False
+
+    monkeypatch.setattr(instance, "_refresh_host_userdata", slow)
+    result = {}
+    worker = Thread(
+        target=lambda: result.setdefault("ok", instance._host_refresh_bounded("1")),
+        daemon=True,
+    )
+    worker.start()
+    try:
+        assert started.wait(2)
+        if action == "stop":
+            instance.stop_service()
+        else:
+            instance.init_plugin({})
+        assert cancelled[0].is_set()
+        worker.join(2)
+        assert not worker.is_alive()
+        assert result["ok"] is False
+        wait_host_inflight(instance, "1")
+    finally:
+        if cancelled:
+            cancelled[0].set()
+        worker.join(2)

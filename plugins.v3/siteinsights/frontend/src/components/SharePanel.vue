@@ -16,16 +16,16 @@ const emit = defineEmits<{ open: [id: string]; more: [] }>();
 const flows = ['up', 'down'] as const;
 const shares = [...flows, 'size', 'seeding'] as const;
 const shareMetric = ref<(typeof shares)[number]>('up');
-function colorAt(index: number) {
-  if (props.full && index >= colors.length) {
-    return `hsl(${(index * 137.508 + 24) % 360} 62% 56%)`;
-  }
-  return colors[index] ?? 'var(--muted)';
+function colorAt(index: number, other = false) {
+  if (other && !props.compact) return 'var(--muted)';
+  if (index < colors.length) return colors[index];
+  return `hsl(${(index * 137.508 + 24) % 360} 62% 56%)`;
 }
+const COMPACT_LIMIT = 8;
 const share = computed(() => {
   const metric =
     (props.compact || props.embedded) && !isFlow(shareMetric.value) ? 'up' : shareMetric.value;
-  const limit = props.compact ? 4 : props.full ? Number.POSITIVE_INFINITY : 5;
+  const limit = props.compact ? COMPACT_LIMIT : props.full ? Number.POSITIVE_INFINITY : 5;
   const days = isFlow(metric) ? props.days : props.days.slice(-1);
   const entries = props.sites.map((site) => ({
     site,
@@ -51,7 +51,7 @@ const share = computed(() => {
       url: '',
       name: `其他 ${positive.length - limit} 站`,
       amount: positive.slice(limit).reduce((acc, e) => acc + Number(e.total), 0),
-      color: colorAt(groups.length),
+      color: colorAt(groups.length, true),
     });
   let offset = 0;
   const slices = groups.map((item) => {
@@ -318,7 +318,7 @@ const share = computed(() => {
 .si-compact .si-allocation {
   flex: 1;
   grid-template-columns: 42% minmax(0, 1fr);
-  gap: clamp(10px, 4cqi, 18px);
+  gap: 8px;
   margin-top: 8px;
 }
 .si-compact .si-donut {
@@ -332,7 +332,7 @@ const share = computed(() => {
 .si-compact .si-analysis-row {
   min-height: 32px;
   padding: 4px 0;
-  gap: 6px;
+  gap: 4px;
   font-size: 12.5px;
 }
 .si-compact .si-analysis-row .si-name {
@@ -352,15 +352,19 @@ const share = computed(() => {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.si-compact .si-dot {
+  width: 8px;
+  height: 8px;
+}
 .si-compact .si-amount {
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--muted);
   font-weight: 500;
 }
 .si-compact .si-percent {
   min-width: 0;
   color: var(--text);
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
   white-space: nowrap;
 }

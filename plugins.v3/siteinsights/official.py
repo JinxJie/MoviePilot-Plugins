@@ -2,7 +2,7 @@
 
 import re
 from collections.abc import Callable
-from contextlib import ExitStack, closing
+from contextlib import closing
 from contextvars import ContextVar
 from enum import StrEnum
 from typing import Any
@@ -749,41 +749,16 @@ def read_official(
     ua = site.ua or settings.SITE_USER_AGENT
     proxies = proxy_for(site, use_system_proxy)
     try:
-        with ExitStack() as stack:
-            client = stack.enter_context(
-                closing(
-                    RequestUtils(
-                        cookies=site.cookie,
-                        ua=ua,
-                        proxies=proxies,
-                        timeout=6,
-                        verify=True,
-                        accept_type="text/html",
-                    )
-                )
+        with closing(
+            RequestUtils(
+                cookies=site.cookie,
+                ua=ua,
+                proxies=proxies,
+                timeout=6,
+                verify=True,
+                accept_type="text/html",
             )
-            anon: Any = None
-
-            def client_for(url: str) -> Any:
-                nonlocal anon
-                host = urlsplit(url).hostname or ""
-                if _same_site(host, base_host):
-                    return client
-                if anon is None:
-                    anon = stack.enter_context(
-                        closing(
-                            RequestUtils(
-                                cookies=None,
-                                ua=ua,
-                                proxies=proxies,
-                                timeout=6,
-                                verify=True,
-                                accept_type="text/html",
-                            )
-                        )
-                    )
-                return anon
-
+        ) as client:
             template_url = (
                 expand_template(
                     rules_url,
@@ -796,9 +771,7 @@ def read_official(
                 else ""
             )
             if template_url:
-                template_root, _template_issue = _get(
-                    client_for(template_url), template_url
-                )
+                template_root, _template_issue = _get(client, template_url)
                 if template_root is not None:
                     evidence = Evidence(title="站规", url=template_url)
                     _extract(template_root, evidence, result)
@@ -834,7 +807,7 @@ def read_official(
             )
             roots: dict[str, tuple[Any, _Issue | None]] = {}
             if faq:
-                roots[faq] = _get(client_for(faq), faq)
+                roots[faq] = _get(client, faq)
                 if roots[faq][0] is not None:
                     for url, info in _links(roots[faq][0], faq, base).items():
                         old = links.get(url)
@@ -860,7 +833,7 @@ def read_official(
                     root, issue = roots[url]
                 elif budget:
                     budget -= 1
-                    root, issue = _get(client_for(url), url)
+                    root, issue = _get(client, url)
                     roots[url] = (root, issue)
                 else:
                     done.add(url)

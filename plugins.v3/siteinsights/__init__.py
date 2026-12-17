@@ -92,6 +92,7 @@ LEVEL_INFO_TTL_HOURS = 24
 PROFILE_REFRESH_MINUTES = 60
 HOST_RETRY_MINUTES = 360
 HOST_REFRESH_TIMEOUT = 15
+HOST_REFRESH_MAX_INFLIGHT = REFRESH_WORKERS
 
 
 class SiteInsights(_PluginBase):
@@ -100,7 +101,7 @@ class SiteInsights(_PluginBase):
         "汇总 PT 站点流量、做种与分享率，查看趋势、贡献排行、定期报告和保号提醒。"
     )
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/siteinsights.png?h=6264376a"
-    plugin_version = "3.0.10"
+    plugin_version = "3.0.11"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "siteinsights_"
@@ -109,6 +110,11 @@ class SiteInsights(_PluginBase):
 
     def init_plugin(self, config: dict[str, Any] | None = None) -> None:
         self._stopped = True
+        self._host_lock = getattr(self, "_host_lock", Lock())
+        self._host_inflight = getattr(self, "_host_inflight", {})
+        with self._host_lock:
+            for cancel in self._host_inflight.values():
+                cancel.set()
         self._cfg = Preferences.model_validate(config or {})
         self._generation = getattr(self, "_generation", 0) + 1
         self._lock = Lock()
@@ -130,6 +136,13 @@ class SiteInsights(_PluginBase):
 
     def stop_service(self) -> None:
         self._stopped = True
+        lock = getattr(self, "_host_lock", None)
+        inflight = getattr(self, "_host_inflight", None)
+        if lock is None or not isinstance(inflight, dict):
+            return
+        with lock:
+            for cancel in inflight.values():
+                cancel.set()
 
     @staticmethod
     def get_render_mode() -> tuple[str, str]:
@@ -1323,20 +1336,39 @@ class SiteInsights(_PluginBase):
                     )
 
     def _host_refresh_bounded(self, site_id: str) -> bool:
-        """限制宿主用户数据刷新等待时间，避免个别慢站点拖住整轮刷新。"""
+        """限制宿主用户数据刷新等待时间，避免个别慢站点拖住整轮刷新。
+
+        阻塞中的解析调用无法被强制终止：同一站点已有在途调用时直接跳过，并限制
+        在途守护线程总数；超时、插件重载或停止时置取消标记，调用返回后不再写回。
+        """
+        cancel = Event()
+        with self._host_lock:
+            if self._stopped or site_id in self._host_inflight:
+                return False
+            if len(self._host_inflight) >= HOST_REFRESH_MAX_INFLIGHT:
+                return False
+            self._host_inflight[site_id] = cancel
         result = {"ok": False}
         done = Event()
-        cancelled = Event()
 
         def run() -> None:
             try:
-                result["ok"] = self._refresh_host_userdata(site_id, cancelled)
+                result["ok"] = self._refresh_host_userdata(site_id, cancel)
             finally:
+                with self._host_lock:
+                    if self._host_inflight.get(site_id) is cancel:
+                        del self._host_inflight[site_id]
                 done.set()
 
-        Thread(target=run, daemon=True).start()
+        try:
+            Thread(target=run, name=f"siteinsights-host-{site_id}", daemon=True).start()
+        except RuntimeError:
+            with self._host_lock:
+                if self._host_inflight.get(site_id) is cancel:
+                    del self._host_inflight[site_id]
+            return False
         if not done.wait(HOST_REFRESH_TIMEOUT):
-            cancelled.set()
+            cancel.set()
             return False
         return bool(result["ok"])
 

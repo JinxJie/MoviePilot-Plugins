@@ -620,7 +620,7 @@ describe('站点总览', () => {
     }
   });
   it('流量占比在独立弹窗展示全部站点，不聚合其他站点', async () => {
-    const rows = Array.from({ length: 7 }, (_, i) => ({
+    const rows = Array.from({ length: 10 }, (_, i) => ({
       ...sites[i % 3],
       id: String(i + 1),
       name: `站点${i + 1}`,
@@ -644,11 +644,12 @@ describe('站点总览', () => {
     const w = await render(false, {}, rows);
     try {
       const panel = w.get('.si-panel');
-      expect(panel.findAll('.si-legend .si-analysis-row')).toHaveLength(5);
+      expect(panel.findAll('.si-legend .si-analysis-row')).toHaveLength(9);
+      expect(panel.text()).toContain('其他 2 站');
       await panel.get('.si-more').trigger('click');
       const dialog = w.get('[role="dialog"]');
       expect(dialog.text()).toContain('流量占比');
-      expect(dialog.findAll('.si-legend .si-analysis-row')).toHaveLength(7);
+      expect(dialog.findAll('.si-legend .si-analysis-row')).toHaveLength(10);
       expect(dialog.text()).not.toContain('其他');
       await dialog.get('button[aria-label="关闭流量占比"]').trigger('click');
       expect(w.find('[role="dialog"]').exists()).toBe(false);
