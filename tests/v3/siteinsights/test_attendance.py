@@ -251,3 +251,27 @@ def test_http_site_attendance_upgrades_to_https(monkeypatch):
     http.get_decoded_html_content.return_value = LOGIN + "<span>今日已签到</span>"
     assert instance.attendance(None, 1).signed_today is True
     get.assert_called_once_with(url="https://one.invalid/", allow_redirects=False)
+
+
+def test_signed_result_reused_across_refresh(monkeypatch):
+    instance = plugin.SiteInsights()
+    instance.init_plugin({})
+    site = SimpleNamespace(
+        is_active=True,
+        domain="one.invalid",
+        url="https://one.invalid/",
+        cookie="test=one",
+        ua="test",
+        proxy=False,
+    )
+    oper = Mock()
+    oper.get.return_value = site
+    monkeypatch.setattr(plugin, "SiteOper", lambda: oper)
+    http = Mock()
+    monkeypatch.setattr(checks, "RequestUtils", http)
+    http.return_value.get_res.return_value.status_code = 200
+    http.get_decoded_html_content.return_value = LOGIN + "<span>今日已签到</span>"
+    assert instance.attendance(None, 1).signed_today is True
+    assert http.return_value.get_res.call_count == 1
+    assert instance.attendance(None, 1, refresh=True).signed_today is True
+    assert http.return_value.get_res.call_count == 1

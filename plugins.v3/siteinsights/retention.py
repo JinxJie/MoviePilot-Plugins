@@ -63,6 +63,7 @@ class LimitRuleEntry(BaseModel):
     domain: str = ""
     verified_at: str = ""
     sources: list[Evidence] = []
+    safety_sources: list[Evidence] = []
     parsed: LimitRuleFields = LimitRuleFields()
 
 
@@ -90,6 +91,7 @@ class RefreshStatus(BaseModel):
     done: int = 0
     failed: int = 0
     site_id: str = ""
+    current: str = ""
     started_at: str = ""
     finished_at: str = ""
     message: str = ""

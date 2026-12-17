@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import SiteIcon from './SiteIcon.vue';
-import { computed, ref, watch } from 'vue';
+import { computed, provide, ref, watch } from 'vue';
 import {
   type Host,
   type Config,
@@ -12,7 +12,7 @@ import {
   periodLabel,
 } from '../model';
 import RetentionSettings from './RetentionSettings.vue';
-import { useHostEnvironment } from '../hostEnv';
+import { resolveTheme, useHostEnvironment } from '../hostEnv';
 import '../styles.css';
 const props = defineProps<
   Host & { initialConfig?: Partial<Config>; embedded?: boolean; saving?: boolean }
@@ -20,6 +20,8 @@ const props = defineProps<
 const emit = defineEmits<{ save: [config: Config]; close: [] }>();
 const { host } = useHostEnvironment(() => props.hostSdk);
 const form = ref(settings(props.initialConfig));
+const theme = computed(() => resolveTheme(form.value.theme, host.value.theme));
+provide('si-theme', theme);
 const cronError = ref('');
 const intervalError = ref('');
 const validating = ref(false);
@@ -117,7 +119,7 @@ const tab = ref<(typeof tabs)[number]>('外观与显示');
   <div
     :class="embedded ? 'si-form' : 'si-root si-standalone'"
     :data-host="host.isShell ? 'app' : 'web'"
-    :data-theme="form.theme === 'auto' ? host.theme : form.theme"
+    :data-theme="theme"
   >
     <form class="si-main si-settings" @submit.prevent="submit">
       <header class="si-settings-head">
@@ -198,7 +200,7 @@ const tab = ref<(typeof tabs)[number]>('外观与显示');
             max="1440"
             required
         /></label>
-        <p class="si-muted">打开插件时距上次自动刷新的最小间隔，默认 10 分钟；手动刷新不受限制。</p>
+        <p class="si-muted">打开插件时距上次自动刷新的最小间隔，默认 60 分钟；手动刷新不受限制。</p>
         <p v-if="intervalError" role="alert" class="si-neg">{{ intervalError }}</p>
         <label class="si-line"
           >使用系统代理<input

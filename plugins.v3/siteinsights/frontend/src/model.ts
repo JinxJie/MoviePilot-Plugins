@@ -171,6 +171,7 @@ export type RefreshStatus = {
   done: number;
   failed: number;
   site_id: string;
+  current?: string;
   started_at: string;
   finished_at: string;
   message: string;
@@ -192,7 +193,7 @@ export const defaults = {
   retention: false,
   retention_notify: false,
   retention_notify_days: 20,
-  refresh_interval_minutes: 10,
+  refresh_interval_minutes: 60,
   use_system_proxy: false,
   retention_community: false,
   retention_time: '09:00',

@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, inject, onBeforeUnmount, onMounted, ref, type ComputedRef } from 'vue';
+import { hostEnvironment, resolveTheme } from '../hostEnv';
 
 let nextId = 0;
 const titleId = `si-dialog-title-${++nextId}`;
@@ -15,10 +16,10 @@ withDefaults(
 );
 const emit = defineEmits<{ close: [] }>();
 const closeButton = ref<HTMLButtonElement>();
-const theme =
-  (typeof document === 'undefined'
-    ? null
-    : document.querySelector('.si-root[data-theme]')?.getAttribute('data-theme')) ?? 'light';
+const injectedTheme = inject<ComputedRef<'light' | 'dark'> | null>('si-theme', null);
+const theme = computed(
+  () => injectedTheme?.value ?? resolveTheme('auto', hostEnvironment.value.theme),
+);
 let previousOverflow = '';
 function onKey(event: KeyboardEvent) {
   if (event.key === 'Escape') emit('close');

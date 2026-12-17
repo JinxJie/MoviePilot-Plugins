@@ -280,11 +280,12 @@ def test_level_endpoint_caches_rules_and_reads_seed_points(monkeypatch):
     refreshed = instance.level(None, 1, refresh=True)
     assert refreshed.parsed and calls == {"rules": 2, "seed": 2}
     assert "one.invalid" in storage["levels-rules"]["1"]["domain"]
+    # 预加载复用 24 小时缓存，不重复抓取规则与做种积分。
     instance._preload_level("1")
-    assert calls == {"rules": 3, "seed": 3}
+    assert calls == {"rules": 2, "seed": 2}
     cached = instance.level(None, 1)
     assert cached.parsed and cached.current_index == 1
-    assert calls == {"rules": 3, "seed": 3}
+    assert calls == {"rules": 2, "seed": 2}
 
 
 def test_level_endpoint_fallback_keeps_current_level_and_source(monkeypatch):

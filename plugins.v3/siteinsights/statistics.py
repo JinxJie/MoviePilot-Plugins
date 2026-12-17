@@ -33,7 +33,7 @@ class Preferences(BaseModel):
     )
     retention_rules: dict[str, Rule] = {}
     enabled: bool = False
-    refresh_interval_minutes: int = Field(default=10, ge=1, le=1440)
+    refresh_interval_minutes: int = Field(default=60, ge=1, le=1440)
     use_system_proxy: bool = False
     excluded: list[str] = []
     privacy: bool = False

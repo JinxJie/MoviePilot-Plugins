@@ -35,6 +35,7 @@ class Official(BaseModel):
     conflict_fields: list[str] = []
     sources: list[Evidence] = []
     limit_sources: list[Evidence] = []
+    safety_sources: list[Evidence] = []
 
 
 class _Issue(StrEnum):
@@ -405,6 +406,25 @@ _LIMIT_NOISE = re.compile(
     r"允许发布|单曲专辑|高清相关软件|文档|总体积小于|体积小于|(?:下载|上传)：\s*0",
     re.IGNORECASE,
 )
+_SAFETY_RE = re.compile(
+    r"H\s*&\s*R|Hit\s*(?:and|&)\s*Run|下完就跑|新手考核|考核|试用期|观察期|"
+    r"客户端.{0,14}(?:白名单|允许|禁止|支持|版本|列表)|"
+    r"(?:允许|禁止|支持).{0,10}客户端|"
+    r"禁转|禁止转载|转载.{0,24}(?:禁止|不得|要求|保留|改名|修改|原目录)|"
+    r"作弊|马甲|多账号|小号|恶意注册|"
+    r"(?:账号|帳號|帐号).{0,14}(?:封禁|禁用|删除|清理|连坐)",
+    re.IGNORECASE,
+)
+_SAFETY_NOISE = re.compile(
+    r"为什么|如何|怎么|是否|可以么|吗[？?]|[？?]$|page created|db queries|Redis|"
+    r"Running PHP|发种大赛|用户数目|"
+    r"单种.{0,10}(?:上传|下载)速度|限速|流控|带宽|MB/S|MiB/s|"
+    r"盒子|黑盒|白盒|种子体积|图片大小|头像|像素|种子标题|"
+    r"不登[录陸]|未登[录陸]|封存|方面$|以上客户端|自定义端口|限制下载速度|"
+    r"DHT必须|很多BT客户端|"
+    r"^(?:H\s*&\s*R|HR)\s*[:：]?$",
+    re.IGNORECASE,
+)
 _PARK = re.compile(
     r"封存|停放|停泊|挂起|掛起|休眠|(?<![A-Za-z])park(?:ed|ing)?(?![A-Za-z])",
     re.IGNORECASE,
@@ -563,6 +583,52 @@ def _extract(root: Any, source: Evidence, result: Official) -> None:
             break
     if source.quotes:
         result.sources.append(source)
+
+
+def _extract_safety(root: Any, source: Evidence, result: Official) -> None:
+    candidates: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for line in re.split(r"[\r\n]+|(?<=[。；;！？])", "".join(root.itertext())):
+        quote = " ".join(line.split())
+        if (
+            len(quote) < 8
+            or len(quote) > 180
+            or quote.endswith(("：", ":"))
+            or _PRIVATE.search(quote)
+            or _SAFETY_NOISE.search(quote)
+        ):
+            continue
+        if not _SAFETY_RE.search(quote) or quote in seen:
+            continue
+        seen.add(quote)
+        score = 0
+        if re.search(r"H\s*&\s*R|Hit\s*(?:and|&)\s*Run|下完就跑", quote, re.IGNORECASE):
+            score += 3
+        if re.search(r"考核|试用期|观察期", quote):
+            score += 2
+        if re.search(
+            r"客户端.{0,14}(?:白名单|允许|禁止|支持|版本|列表)|(?:允许|禁止|支持).{0,10}客户端",
+            quote,
+            re.IGNORECASE,
+        ):
+            score += 2
+        if re.search(r"禁转|禁止转载|转载|作弊|马甲|多账号|小号", quote):
+            score += 1
+        candidates.append((score, quote))
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    quotes = [quote for _, quote in candidates[:6]]
+    if not quotes:
+        return
+    for existing in result.safety_sources:
+        if existing.url == source.url:
+            for quote in quotes:
+                if quote not in existing.quotes and len(existing.quotes) < 10:
+                    existing.quotes.append(quote)
+            return
+    if len(result.safety_sources) < 20:
+        result.safety_sources.append(
+            Evidence(title=source.title, url=source.url, quotes=quotes)
+        )
 
 
 def _extract_limits(root: Any, source: Evidence, result: Official) -> None:
@@ -742,6 +808,7 @@ def read_official(
                     evidence = Evidence(title="站规", url=template_url)
                     _extract(template_root, evidence, result)
                     _extract_limits(template_root, evidence, result)
+                    _extract_safety(template_root, evidence, result)
             home, issue = _get(client, base)
             if issue:
                 if _has_terms(result):
@@ -808,6 +875,7 @@ def read_official(
                     evidence = Evidence(title=_TITLES[kind], url=url)
                     _extract(root, evidence, result)
                     _extract_limits(root, evidence, result)
+                    _extract_safety(root, evidence, result)
                     if _crawl(url, kind, base_host):
                         for found, info in _links(root, url, base).items():
                             old = links.get(found)

@@ -487,3 +487,47 @@ def test_limit_quotes_collected_separately_from_retention(pages):
     quotes = " ".join(result.limit_sources[0].quotes)
     assert "盒子限速 125 MiB/s" in quotes
     assert "为什么端口" not in quotes
+
+
+def test_safety_quotes_cover_hr_assessment_clients_and_keep_credentials_out(pages):
+    routes, _ = pages
+    routes[""] = RULES
+    routes["rules.php"] = (
+        "本站全站开启 H&R，下载完成后需做种满足指定小时数，否则记录一个 HR。<br>"
+        "新手考核需在一个月内达到上传量、下载量、魔力值与做种率要求。<br>"
+        "允许使用的客户端为 qBittorrent 与 Transmission，测试版客户端禁止使用。<br>"
+        "禁止转载明显标注为禁转的资源，转载资源不得更改原目录及文件名。<br>"
+        "示例账号联系邮箱 user@example.com，cookie=SECRET_COOKIE passkey=SECRET_PASSKEY<br>"
+        "盒子限速 125 MiB/s，72小时内上传量不超过3倍种子体积。<br>"
+        "未封存账号30天不登录删除。"
+    )
+    result = official.read_official(SITE)
+    assert result is not None and result.normal_days == 30
+    assert result.limit_sources and result.safety_sources
+    safety = " ".join(
+        quote for source in result.safety_sources for quote in source.quotes
+    )
+    assert "H&R" in safety
+    assert "新手考核" in safety
+    assert "qBittorrent" in safety
+    assert "禁转" in safety
+    dumped = result.model_dump_json()
+    for secret in ("SECRET_COOKIE", "SECRET_PASSKEY", "user@example.com"):
+        assert secret not in dumped
+    assert all(
+        "SECRET" not in quote and "user@example.com" not in quote
+        for source in result.safety_sources
+        for quote in source.quotes
+    )
+    assert all(
+        "SECRET" not in quote
+        for source in result.limit_sources
+        for quote in source.quotes
+    )
+
+
+def test_failure_reason_rejects_untrusted_text():
+    assert official.safe_failure_reason("cookie=SECRET passkey=SECRET") == ""
+    assert official.safe_failure_reason("首页读取失败（响应状态异常）") == (
+        "首页读取失败（响应状态异常）"
+    )

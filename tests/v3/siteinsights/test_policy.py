@@ -286,11 +286,29 @@ def test_limit_rules_endpoint_and_cache(runtime):
     assert [entry.site_name for entry in result.entries] == ["一站"]
     assert result.entries[0].sources[0].url.endswith("rules.php")
     assert result.entries[0].parsed.limit72h == "3倍种子体积限制"
+    assert stored["safety_sources"] == []
+    read.return_value = Official(
+        normal_days=30,
+        safety_sources=[
+            Evidence(
+                title="站规",
+                url="https://one.invalid/rules.php",
+                quotes=["本站全站开启 H&R，下载完成后需做种满足指定小时数。"],
+            )
+        ],
+    )
+    assert instance.refresh_rules(None, REQUEST).saved
+    result = instance.limit_rules(None)
+    assert result.entries[0].safety_sources[0].quotes == [
+        "本站全站开启 H&R，下载完成后需做种满足指定小时数。"
+    ]
     instance.init_plugin({"retention": True, "privacy": True})
     assert instance.limit_rules(None).entries == []
 
 
-def test_default_collection_without_notifications_and_manual_refresh(runtime):
+def test_default_collection_without_notifications_and_manual_refresh(
+    runtime, monkeypatch
+):
     instance, data, read, store = runtime
     assert instance.get_state() and "retention_official" not in instance.get_form()[1]
     instance.snapshot(None)
@@ -307,7 +325,11 @@ def test_default_collection_without_notifications_and_manual_refresh(runtime):
     status = instance.snapshot(None).sites[0].retention
     assert status.official.normal_days == 60 and "读取失败" in status.policy_note
     assert "retention-dates" not in store
-    data.today = (TODAY + timedelta(days=1)).isoformat()
+    next_day = TODAY + timedelta(days=1)
+    data.today = next_day.isoformat()
+    monkeypatch.setattr(
+        plugin, "plugin_now", lambda: plugin_now().replace(year=2026, month=12, day=16)
+    )
     read.return_value = Official(normal_days=14)
     run(instance)
     status = instance.snapshot(None).sites[0].retention
@@ -374,6 +396,20 @@ def test_auto_refresh_without_account_respects_daily_cache(runtime):
     assert read.call_count == 2
     status = instance.snapshot(None).sites[0].retention
     assert status.state == "pending" and status.official.normal_days == 60
+
+
+def test_failed_rule_check_is_not_retried_same_day_unless_forced(runtime):
+    instance, _, read, _ = runtime
+    instance.init_plugin({"retention": True})
+    read.return_value = None
+    auto = RuleRefreshRequest(site_id="1", automatic=True)
+    assert not instance.refresh_rules(None, auto).saved
+    assert read.call_count == 1
+    # 同日自动刷新（含顶栏手动全量刷新）不再重复抓取规则。
+    assert not instance.refresh_rules(None, auto).saved
+    assert read.call_count == 1
+    assert not instance.refresh_rules(None, RuleRefreshRequest(site_id="1")).saved
+    assert read.call_count == 2
 
 
 def test_paused_reload_and_stop_do_not_write(runtime):

@@ -397,8 +397,9 @@ class AttendanceChecks:
             cached = self._cache.get(result.site_id)
             if cached and cached[0] == key:
                 age = started - cached[1]
-                if age <= 0 or (not refresh and age < 60):
-                    outcome = cached[2]
+                outcome = cached[2]
+                # 今日已确认签到后状态不会回退，重复刷新直接复用，减少全量刷新请求。
+                if age <= 0 or outcome.signed is True or (not refresh and age < 60):
                     result.signed_today = outcome.signed
                     result.state, result.message = outcome.state, outcome.message
                     return

@@ -88,6 +88,7 @@ Admin = Annotated[Any, Depends(get_current_active_superuser)]
 # 自动打开刷新节流窗口（秒）与刷新并发数。
 REFRESH_WORKERS = 3
 LEVEL_INFO_TTL_HOURS = 24
+PROFILE_REFRESH_MINUTES = 60
 
 
 class SiteInsights(_PluginBase):
@@ -96,7 +97,7 @@ class SiteInsights(_PluginBase):
         "汇总 PT 站点流量、做种与分享率，查看趋势、贡献排行、定期报告和保号提醒。"
     )
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/siteinsights.png?h=6264376a"
-    plugin_version = "3.0.7"
+    plugin_version = "3.0.8"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "siteinsights_"
@@ -518,12 +519,9 @@ class SiteInsights(_PluginBase):
             adapter = cfg.site_adapters.get(str(site.id))
             rules_url = adapter.rules_url if adapter else ""
             adapter_hash = adapter_fingerprint(rules_url)
-            if (
-                not force
-                and cache.attempted == today
-                and cache.adapter == adapter_hash
-                and not cache.failed
-            ):
+            # 站规与限速条款每天只读取一次（失败也不在当天重复重试），
+            # 仅手动「重新获取规则」或适配器变更时强制刷新。
+            if not force and cache.attempted == today and cache.adapter == adapter_hash:
                 return Saved(message="今日已检查站规。")
             pending.add(key)
         try:
@@ -602,7 +600,7 @@ class SiteInsights(_PluginBase):
             return
         stored = self.get_data(key="limit-rules")
         entries = dict(stored) if isinstance(stored, dict) else {}
-        if rules.limit_sources:
+        if rules.limit_sources or rules.safety_sources:
             quotes = [
                 quote
                 for source in rules.limit_sources
@@ -616,6 +614,9 @@ class SiteInsights(_PluginBase):
                 "verified_at": today.isoformat(),
                 "sources": [
                     source.model_dump(mode="json") for source in rules.limit_sources
+                ],
+                "safety_sources": [
+                    source.model_dump(mode="json") for source in rules.safety_sources
                 ],
                 "parsed": parse_limit_quotes(quotes),
             }
@@ -638,7 +639,7 @@ class SiteInsights(_PluginBase):
                 entry = LimitRuleEntry.model_validate(item)
             except (ValueError, TypeError):
                 continue
-            if entry.sources:
+            if entry.sources or entry.safety_sources:
                 entries.append(entry)
         entries.sort(key=lambda entry: entry.site_name or entry.site_id)
         return LimitRules(entries=entries)
@@ -960,7 +961,8 @@ class SiteInsights(_PluginBase):
         if self._stopped or cfg.privacy or not (cfg.enabled or cfg.retention):
             return
         try:
-            self._load_level(int(site_id), True)
+            # 等级信息按 24 小时缓存，刷新时只补缺失或过期缓存，避免每轮重抓规则与个人中心。
+            self._load_level(int(site_id), False)
         except (
             SQLAlchemyError,
             RuntimeError,
@@ -1151,6 +1153,7 @@ class SiteInsights(_PluginBase):
             Thread(
                 target=self._run_refresh,
                 args=(ids, cfg, generation),
+                kwargs={"fresh_profile": body.site_id is not None},
                 daemon=True,
             ).start()
             return self._refresh_state.model_copy(deep=True)
@@ -1175,13 +1178,42 @@ class SiteInsights(_PluginBase):
             and (site_id is None or str(site.id) == site_id)
         ]
 
-    def _run_refresh(self, ids: list[str], cfg: Preferences, generation: int) -> None:
+    def _run_refresh(
+        self,
+        ids: list[str],
+        cfg: Preferences,
+        generation: int,
+        *,
+        fresh_profile: bool = False,
+    ) -> None:
+        names: dict[str, str] = {}
+        try:
+            names = {
+                str(site.id): str(getattr(site, "name", "") or site.id)
+                for site in SiteOper().list_active()
+                if getattr(site, "id", None) is not None
+            }
+        except (
+            SQLAlchemyError,
+            RuntimeError,
+            AttributeError,
+            TypeError,
+            ValueError,
+        ):
+            names = {}
+
+        def work(site_id: str) -> bool:
+            with self._refresh_lock:
+                if generation != self._generation:
+                    return False
+                self._refresh_state.current = names.get(site_id, site_id)
+            return self._refresh_one(
+                site_id, cfg, generation, True, fresh_profile=fresh_profile
+            )
+
         try:
             with ThreadPoolExecutor(max_workers=REFRESH_WORKERS) as pool:
-                futures = {
-                    pool.submit(self._refresh_one, sid, cfg, generation, True): sid
-                    for sid in ids
-                }
+                futures = {pool.submit(work, sid): sid for sid in ids}
                 for future in as_completed(futures):
                     try:
                         ok = bool(future.result())
@@ -1203,6 +1235,7 @@ class SiteInsights(_PluginBase):
             with self._refresh_lock:
                 if generation == self._generation:
                     self._refresh_state.running = False
+                    self._refresh_state.current = ""
                     self._refresh_state.finished_at = plugin_now().isoformat(
                         timespec="seconds"
                     )
@@ -1269,12 +1302,32 @@ class SiteInsights(_PluginBase):
         ):
             return False
 
+    def _profile_recent(self, account: str, now: datetime) -> bool:
+        """个人中心最近动向在节流窗口内已读取过时跳过重复请求。"""
+        stored = self.get_data(key="retention-dates")
+        record = stored.get(account) if isinstance(stored, dict) else None
+        if not isinstance(record, dict):
+            return False
+        checked = str(record.get("profile_checked_at") or "")
+        if not checked:
+            return False
+        try:
+            parsed = datetime.fromisoformat(checked)
+        except ValueError:
+            return False
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=now.tzinfo)
+        age = (now - parsed).total_seconds()
+        return 0 <= age < PROFILE_REFRESH_MINUTES * 60
+
     def _refresh_one(
         self,
         site_id: str,
         cfg: Preferences,
         generation: int,
         host_refresh: bool,
+        *,
+        fresh_profile: bool = False,
     ) -> bool:
         if self._stopped or generation != self._generation or cfg is not self._cfg:
             return False
@@ -1298,8 +1351,15 @@ class SiteInsights(_PluginBase):
         # 站点会在任意带 Cookie 的访问后刷新「最近动向」，必须先读取个人中心再刷新宿主数据。
         if cfg.retention and site._account and site._userid and site._policy_key:
             rule = cfg.retention_rules.get(site.id)
-            if rule is None or rule.enabled:
-                # 每次刷新都重读个人中心，避免沿用当天较早的「最近动向」基线。
+            if (
+                (rule is None or rule.enabled)
+                and not fresh_profile
+                and self._profile_recent(site._account, now)
+            ):
+                # 全量刷新时，60 分钟内已读取过的个人中心直接沿用记录。
+                pass
+            elif rule is None or rule.enabled:
+                # 单站刷新或记录过期时重读个人中心，避免沿用较早的「最近动向」基线。
                 try:
                     result = self._read_site_profile(
                         site.id, site._userid, site._username, today
@@ -1386,7 +1446,9 @@ class SiteInsights(_PluginBase):
         def run(site_id: str) -> None:
             if self._stopped or generation != self._generation or cfg is not self._cfg:
                 return
-            self._refresh_one(site_id, cfg, generation, host_refresh)
+            self._refresh_one(
+                site_id, cfg, generation, host_refresh, fresh_profile=True
+            )
 
         with ThreadPoolExecutor(max_workers=REFRESH_WORKERS) as pool:
             list(pool.map(run, ids))

@@ -709,7 +709,15 @@ describe('站点总览', () => {
   it('打开插件时自动刷新全部站点，手动刷新显示进度并在完成后重载快照', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
-      let status = { started: false, running: false, total: 0, done: 0, failed: 0, message: '' };
+      let status = {
+        started: false,
+        running: false,
+        total: 0,
+        done: 0,
+        failed: 0,
+        current: '',
+        message: '',
+      };
       const post = vi.fn(async (path: string, body: { force?: boolean }) => {
         if (path.endsWith('/refresh')) {
           if (!body.force && post.mock.calls.length > 1)
@@ -720,6 +728,7 @@ describe('站点总览', () => {
             total: 2,
             done: 0,
             failed: 0,
+            current: '站点A',
             message: '正在刷新站点数据…',
           };
           return status;
@@ -746,7 +755,7 @@ describe('站点总览', () => {
       try {
         await flushPromises();
         expect(post).toHaveBeenCalledWith('plugin/Demo/refresh', { force: false });
-        expect(w.get('[role="status"]').text()).toBe('正在刷新站点数据… 0/2');
+        expect(w.get('[role="status"]').text()).toBe('正在刷新站点数据… 0/2 · 站点A');
         await vi.advanceTimersByTimeAsync(1000);
         await flushPromises();
         expect(w.find('.si-refresh-note').exists()).toBe(false);
@@ -755,7 +764,7 @@ describe('站点总览', () => {
         );
         await w.get('[aria-label="刷新全部站点数据"]').trigger('click');
         expect(post).toHaveBeenLastCalledWith('plugin/Demo/refresh', { force: true });
-        expect(w.get('.si-refresh-note').text()).toBe('正在刷新站点数据… 0/2');
+        expect(w.get('.si-refresh-note').text()).toBe('正在刷新站点数据… 0/2 · 站点A');
         await vi.advanceTimersByTimeAsync(1000);
         await flushPromises();
         expect(w.get('.si-refresh-note').text()).toBe('刷新完成：2 站');

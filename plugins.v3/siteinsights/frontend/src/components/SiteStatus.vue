@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import SiteIcon from './SiteIcon.vue';
 import SiteRow from './SiteRow.vue';
-import { computed, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useForeground } from '../dayRefresh';
 import {
   type Host,
@@ -83,7 +83,51 @@ const foreground = useForeground();
 const active = computed(() => foreground.value && !props.busy && !props.paused);
 const recheck = ref(0);
 const recheckAll = ref(false);
-const targets = computed(() => (recheckAll.value ? props.sites : visible.value));
+// 卡片内列表较长，先展示快照，再仅对滚动到可见区域的站点补读签到与最近动向。
+const lazy = typeof IntersectionObserver !== 'undefined';
+const listEl = ref<HTMLElement>();
+const observed = ref<Set<string>>(new Set());
+let observer: IntersectionObserver | undefined;
+function markObserved(id: string) {
+  if (observed.value.has(id)) return;
+  const next = new Set(observed.value);
+  next.add(id);
+  observed.value = next;
+}
+function bindObserver() {
+  observer?.disconnect();
+  observer = undefined;
+  if (!lazy || !listEl.value) return;
+  observer = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const id = (entry.target as HTMLElement).dataset.siteId;
+        if (id) markObserved(id);
+      }
+    },
+    { root: listEl.value, rootMargin: '160px 0px' },
+  );
+  for (const el of listEl.value.querySelectorAll<HTMLElement>('.status-row[data-site-id]')) {
+    observer.observe(el);
+  }
+}
+onMounted(() => {
+  void nextTick(bindObserver);
+});
+watch(
+  () => [visible.value.map((s) => s.id).join(','), dialog.value],
+  () => {
+    if (lazy) void nextTick(bindObserver);
+  },
+);
+onBeforeUnmount(() => observer?.disconnect());
+const targets = computed(() => {
+  if (recheckAll.value) return props.sites;
+  if (!lazy) return visible.value;
+  return visible.value.filter((site) => observed.value.has(site.id));
+});
+const targetIds = computed(() => new Set(targets.value.map((site) => site.id)));
 function recheckShown() {
   recheckAll.value = false;
   recheck.value += 1;
@@ -264,9 +308,10 @@ async function refreshSite(site: Site) {
 const rows = computed(() =>
   visible.value.map((site) => {
     const p = site.history.at(-1);
-    const pending = checking.value && direct.value[site.id] === undefined;
+    const targeted = targetIds.value.has(site.id);
+    const pending = targeted && checking.value && direct.value[site.id] === undefined;
     const profile = profiles.value[site.id];
-    const pendingProfile = checkingProfile.value && profile === undefined;
+    const pendingProfile = targeted && checkingProfile.value && profile === undefined;
     const fallback = site.retention?.last_at || site.retention?.last || '';
     const profileActivity = profile?.ok ? profile.last_at || profile.last_login : '';
     const activity = profileActivity || fallback;
@@ -382,7 +427,7 @@ const rows = computed(() =>
     </div>
     <p v-if="refreshNote" role="status" class="si-muted status-note">{{ refreshNote }}</p>
     <p v-if="!visible.length" class="si-muted">没有符合条件的站点</p>
-    <div v-else class="status-list status-list-scroll">
+    <div v-else ref="listEl" class="status-list status-list-scroll">
       <div class="status-row status-head" aria-hidden="true">
         <span>站点名称</span><span>最近动向</span><span>今日签到</span
         ><span>{{ counts.size ? (privacy ? '保号' : '等级 / 保号') : '账号等级' }}</span
@@ -401,6 +446,7 @@ const rows = computed(() =>
         } in rows"
         :key="site.id"
         :name="site.name"
+        :data-site-id="site.id"
         class="status-row"
         @open="emit('open', site.id)"
       >

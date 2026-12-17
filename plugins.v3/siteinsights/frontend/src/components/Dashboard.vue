@@ -13,10 +13,11 @@ import {
   tone,
   latestFlow,
 } from '../model';
-import { useHostEnvironment } from '../hostEnv';
+import { resolveTheme, useHostEnvironment } from '../hostEnv';
 import '../styles.css';
 const props = defineProps<Host & { dashboardKey?: string; refreshKey?: string | number }>();
 const { host } = useHostEnvironment(() => props.hostSdk);
+const theme = computed(() => resolveTheme(config.value.theme, host.value.theme));
 const state = ref<Snapshot>({ today: '', sites: [] }),
   config = ref(settings()),
   error = ref(false);
@@ -66,10 +67,7 @@ onDeactivated(() => {
 onBeforeUnmount(() => epoch++);
 </script>
 <template>
-  <section
-    class="si-root si-widget"
-    :data-theme="config.theme === 'auto' ? host.theme : config.theme"
-  >
+  <section class="si-root si-widget" :data-theme="theme">
     <div class="si-card">
       <div class="si-row">
         <h2 class="si-heading">站点数仓</h2>

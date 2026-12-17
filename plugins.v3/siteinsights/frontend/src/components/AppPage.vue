@@ -4,6 +4,7 @@ import SiteRow from './SiteRow.vue';
 import {
   computed,
   getCurrentInstance,
+  provide,
   ref,
   nextTick,
   watch,
@@ -12,7 +13,7 @@ import {
   onDeactivated,
 } from 'vue';
 import { useDayRefresh } from '../dayRefresh';
-import { useHostEnvironment } from '../hostEnv';
+import { resolveTheme, useHostEnvironment } from '../hostEnv';
 import {
   type Host,
   type Config,
@@ -57,6 +58,9 @@ const canClose = typeof getCurrentInstance()?.vnode.props?.onClose === 'function
 const { host } = useHostEnvironment(() => props.hostSdk);
 const root = ref<HTMLElement>();
 const config = ref(settings());
+const theme = computed(() => resolveTheme(config.value.theme, host.value.theme));
+// 弹窗通过 Teleport 挂到 body，注入同一份响应式主题，避免切屏后弹窗与页面深浅不一致。
+provide('si-theme', theme);
 const data = ref<Snapshot>({ today: '', sites: [] });
 const loading = ref(false),
   saving = ref(false),
@@ -64,14 +68,15 @@ const loading = ref(false),
   editing = ref(false);
 const refreshing = ref(false),
   refreshNote = ref(''),
-  refreshProgress = ref<{ done: number; total: number } | null>(null);
+  refreshProgress = ref<{ done: number; total: number; current?: string } | null>(null);
 let alive = true,
   firstActivation = true,
   refreshToken = 0;
 const refreshStatusText = computed(() => {
   if (refreshing.value && refreshProgress.value) {
-    const { done, total } = refreshProgress.value;
-    return total ? `正在刷新站点数据… ${done}/${total}` : '正在刷新站点数据…';
+    const { done, total, current } = refreshProgress.value;
+    if (!total) return '正在刷新站点数据…';
+    return `正在刷新站点数据… ${done}/${total}${current ? ` · ${current}` : ''}`;
   }
   if (refreshing.value) return '正在刷新站点数据…';
   return refreshNote.value;
@@ -187,12 +192,20 @@ async function runRefresh(force: boolean, auto = false) {
     const path = `plugin/${props.pluginId}/refresh`;
     let status = payload<RefreshStatus>(await props.api.post(path, { force }));
     if (status?.started || status?.running) {
-      refreshProgress.value = { done: status.done, total: status.total };
+      refreshProgress.value = {
+        done: status.done,
+        total: status.total,
+        current: status.current,
+      };
       for (let i = 0; i < 900 && alive && token === refreshToken; i++) {
         await new Promise((resolve) => window.setTimeout(resolve, 1000));
         status = payload<RefreshStatus>(await props.api.get(path));
         if (!status) break;
-        refreshProgress.value = { done: status.done, total: status.total };
+        refreshProgress.value = {
+          done: status.done,
+          total: status.total,
+          current: status.current,
+        };
         if (!status.running) break;
       }
       if (!alive || token !== refreshToken) return;
@@ -361,7 +374,7 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
   <div
     ref="root"
     class="si-root si-workspace"
-    :data-theme="config.theme === 'auto' ? (host.theme ?? 'dark') : config.theme"
+    :data-theme="theme"
     :data-host="host.isShell ? 'app' : 'web'"
   >
     <div class="si-main">

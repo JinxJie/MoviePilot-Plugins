@@ -54,7 +54,7 @@ def test_references_are_suggestions_only():
     legacy = Preferences(retention_rules={"1": {"days": 30, "periods": {"VIP": 9}}})
     assert not hasattr(legacy.retention_rules["1"], "days")
     assert Preferences().retention_notify_days == 20
-    assert Preferences().refresh_interval_minutes == 10
+    assert Preferences().refresh_interval_minutes == 60
 
 
 @pytest.mark.parametrize(
@@ -411,6 +411,35 @@ def test_refresh_auto_throttle_and_force(monkeypatch):
     assert [kind for _, kind in log].count("host") == 6
     fourth = instance.start_refresh(RefreshRequest(force=False))
     assert not fourth.started and fourth.message == "数据刚刚已刷新。"
+
+
+def test_refresh_reuses_recent_profile_within_hour(monkeypatch):
+    instance, _, log = refresh_env(monkeypatch)
+    assert instance.start_refresh(RefreshRequest(force=True)).started
+    wait_refresh(instance)
+    assert [kind for _, kind in log].count("profile") == 3
+    assert instance.start_refresh(RefreshRequest(force=True)).started
+    wait_refresh(instance)
+    assert [kind for _, kind in log].count("profile") == 3
+    assert [kind for _, kind in log].count("host") == 6
+
+
+def test_refresh_status_reports_current_site(monkeypatch):
+    instance, _, _ = refresh_env(monkeypatch)
+    started, finish = Event(), Event()
+
+    def host_refresh(site_id):
+        started.set()
+        assert finish.wait(5)
+        return True
+
+    monkeypatch.setattr(instance, "_refresh_host_userdata", host_refresh)
+    instance.start_refresh(RefreshRequest(site_id="2", force=True))
+    assert started.wait(3)
+    assert instance.refresh_status(None).current == "站点 2"
+    finish.set()
+    status = wait_refresh(instance)
+    assert status.current == ""
 
 
 def test_refresh_auto_throttle_uses_configured_interval(monkeypatch):

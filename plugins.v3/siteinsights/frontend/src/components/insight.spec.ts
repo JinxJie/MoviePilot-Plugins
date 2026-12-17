@@ -195,6 +195,13 @@ describe('数据洞察与站点限速规则卡片', () => {
               quotes: ['任意用户等级，单种上传速度超过125MB/S，系统自动封禁帐户。'],
             },
           ],
+          safety_sources: [
+            {
+              title: '站规',
+              url: 'https://audiences.me/rules.php',
+              quotes: ['本站全站开启 H&R，下载完成后需做种满足指定小时数。'],
+            },
+          ],
         },
       ],
     }));
@@ -205,6 +212,9 @@ describe('数据洞察与站点限速规则卡片', () => {
       await flushPromises();
       expect(w.text()).toContain('站点规则摘录');
       expect(w.text()).toContain('125MB/S');
+      expect(w.text()).toContain('盒子与限速条款');
+      expect(w.text()).toContain('账号安全与考核条款');
+      expect(w.text()).toContain('H&R');
       expect(w.get('.rule-source a').attributes('href')).toBe('https://audiences.me/rules.php');
     } finally {
       w.unmount();
@@ -218,7 +228,7 @@ describe('数据洞察与站点限速规则卡片', () => {
     });
     try {
       await flushPromises();
-      expect(empty.text()).toContain('暂未从站点规则中识别到盒子 / 限速条款');
+      expect(empty.text()).toContain('暂未从站点规则中识别到盒子 / 限速 / 账号安全条款');
     } finally {
       empty.unmount();
     }

@@ -4,6 +4,7 @@ import {
   onActivated,
   onBeforeUnmount,
   onDeactivated,
+  onMounted,
   readonly,
   ref,
   watch,
@@ -35,6 +36,20 @@ export interface HostEnvironment {
 function nativeBridgePresent(): boolean {
   if (typeof window === 'undefined') return false;
   return 'MoviePilotNative' in window;
+}
+
+function systemTheme(): 'light' | 'dark' | null {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return null;
+  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+/** 把用户外观偏好解析为实际主题；自动模式优先宿主主题，其次系统外观。 */
+export function resolveTheme(
+  preference: string | undefined,
+  hostTheme: 'light' | 'dark' | null,
+): 'light' | 'dark' {
+  if (preference === 'light' || preference === 'dark') return preference;
+  return hostTheme ?? systemTheme() ?? 'dark';
 }
 
 function readTheme(root: HTMLElement): 'light' | 'dark' | null {
@@ -91,6 +106,12 @@ if (typeof window !== 'undefined' && typeof MutationObserver === 'function' && d
       environment.value = readEnvironment();
     });
   }
+  // App 切到后台再回来时，部分容器不会派发属性变更或 matchMedia 事件，主动重读一次。
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) environment.value = readEnvironment();
+    });
+  }
 }
 
 /** 当前宿主环境；App 端为响应式，浏览器端固定 `isApp: false`。 */
@@ -124,7 +145,17 @@ export function useHostEnvironment(getSdk: () => HostSdk | undefined = () => und
       sdkTheme.value = null;
     }
   }
+  function resume() {
+    if (!active || (typeof document !== 'undefined' && document.hidden)) return;
+    environment.value = readEnvironment();
+    bind();
+  }
   watch(getSdk, bind, { immediate: true });
+  onMounted(() => {
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', resume);
+    }
+  });
   onActivated(() => {
     active = true;
     bind();
@@ -136,6 +167,9 @@ export function useHostEnvironment(getSdk: () => HostSdk | undefined = () => und
   onBeforeUnmount(() => {
     active = false;
     stop();
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', resume);
+    }
   });
   const host = computed(() => ({
     ...hostEnvironment.value,

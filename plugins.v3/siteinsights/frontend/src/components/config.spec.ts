@@ -71,11 +71,11 @@ describe('统计报告', () => {
       w.unmount();
     }
   });
-  it('自动刷新间隔默认 10 分钟并校验范围', async () => {
+  it('自动刷新间隔默认 60 分钟并校验范围', async () => {
     const { w } = render();
     try {
       const input = w.get<HTMLInputElement>('input[name=refresh_interval_minutes]');
-      expect(input.element.value).toBe('10');
+      expect(input.element.value).toBe('60');
       const proxySwitch = w.get<HTMLInputElement>('input[name=use_system_proxy]');
       expect(proxySwitch.element.checked).toBe(false);
       await input.setValue('0');
