@@ -256,6 +256,10 @@ const share = computed(() => {
   flex: 1;
   min-width: 0;
 }
+.si-analysis-row .si-name {
+  font-size: inherit;
+  font-weight: 500;
+}
 .si-amount {
   flex: none;
   font-size: 13px;
@@ -326,10 +330,13 @@ const share = computed(() => {
   letter-spacing: -0.03em;
 }
 .si-compact .si-analysis-row {
-  min-height: 38px;
-  padding: 6px 0;
+  min-height: 32px;
+  padding: 4px 0;
   gap: 6px;
-  font-size: 13px;
+  font-size: 12.5px;
+}
+.si-compact .si-analysis-row .si-name {
+  font-size: 12.5px;
 }
 @container (max-width:300px) {
   .si-compact .si-allocation {
@@ -346,13 +353,14 @@ const share = computed(() => {
   text-overflow: ellipsis;
 }
 .si-compact .si-amount {
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--muted);
   font-weight: 500;
 }
 .si-compact .si-percent {
   min-width: 0;
   color: var(--text);
+  font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
 }

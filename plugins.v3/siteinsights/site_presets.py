@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 _GIB = 1024**3
+_TIB = 1024**4
 
 
 def _level(name: str, **extra: Any) -> dict[str, Any]:
@@ -12,6 +13,234 @@ def _level(name: str, **extra: Any) -> dict[str, Any]:
 
 
 PRESETS: dict[str, dict[str, Any]] = {
+    "colapt.com": {
+        "source_title": "站点等级与考核规则",
+        "source_url": "https://www.colapt.com/wiki",
+        "levels": [
+            _level(
+                "迷你罐",
+                requirement="注册即是；未登录 60 天停用账号；分享率低于 0.8 降为迷你罐。",
+                privileges=[
+                    "基础权限；可在「我的等级」查看当前等级、升级缺口与升级价格。",
+                    "分享率低于 1.0 连续 3 天警告，持续低于 0.5 可能停用账号。",
+                ],
+            ),
+            _level(
+                "经典罐",
+                weeks=1,
+                upload=50 * _GIB,
+                ratio=1.0,
+                snatches=5,
+                downgrade_ratio=0.8,
+                requirement="升级价格 22,000 瓶盖 + 35 可乐；未登录 45 天降级。",
+                privileges=["达到门槛后需支付瓶盖与核子可乐解锁；保级分享率 0.8。"],
+            ),
+            _level(
+                "玻璃瓶",
+                weeks=round(30 / 7, 2),
+                upload=200 * _GIB,
+                ratio=1.2,
+                snatches=20,
+                downgrade_ratio=0.96,
+                requirement="升级价格 93,000 瓶盖 + 115 可乐；未登录 60 天降级。",
+                privileges=["达到门槛后需支付瓶盖与核子可乐解锁；保级分享率 0.96。"],
+            ),
+            _level(
+                "分享装",
+                weeks=round(90 / 7, 2),
+                upload=_TIB,
+                ratio=1.5,
+                snatches=50,
+                downgrade_ratio=1.2,
+                requirement="升级价格 272,000 瓶盖 + 300 可乐；未登录 90 天降级。",
+                privileges=["达到门槛后需支付瓶盖与核子可乐解锁；保级分享率 1.2。"],
+            ),
+            _level(
+                "家庭装",
+                weeks=round(180 / 7, 2),
+                upload=5 * _TIB,
+                ratio=2.0,
+                snatches=100,
+                downgrade_ratio=1.6,
+                requirement="升级价格 433,000 瓶盖 + 450 可乐；未登录 120 天降级。",
+                privileges=["达到门槛后需支付瓶盖与核子可乐解锁；保级分享率 1.6。"],
+            ),
+            _level(
+                "可乐收藏家",
+                weeks=round(365 / 7, 2),
+                upload=20 * _TIB,
+                ratio=2.5,
+                snatches=300,
+                downgrade_ratio=2.0,
+                requirement="升级价格 923,000 瓶盖 + 1,925 可乐；未登录 180 天降级。",
+                privileges=["达到门槛后需支付瓶盖与核子可乐解锁；保级分享率 2.0。"],
+            ),
+            _level(
+                "可乐大亨",
+                weeks=round(730 / 7, 2),
+                upload=50 * _TIB,
+                ratio=3.0,
+                snatches=1000,
+                downgrade_ratio=2.4,
+                is_kept=True,
+                requirement="升级价格 2,865,000 瓶盖 + 3,825 可乐；保号，不因长期未登录降级。",
+                privileges=["最高等级；保号不降级；保级分享率 2.4。"],
+            ),
+        ],
+        "official": {
+            "normal_days": 60,
+            "exempt_min_level": "可乐大亨",
+            "exempt_levels": ["可乐大亨"],
+            "action": "降级或停用",
+            "sources": [
+                {
+                    "title": "站点等级与考核规则",
+                    "url": "https://www.colapt.com/wiki",
+                    "quotes": [
+                        "本站共有 7 个等级，从低到高：迷你罐 → 经典罐 → 玻璃瓶 → 分享装 → 家庭装 → 可乐收藏家 → 可乐大亨。",
+                        "在当前等级连续未活跃满上面列出的天数，就降一级，并失去该级的解锁；在最低一级（迷你罐）满 60 天未活跃，账号会被停用。",
+                        "可乐大亨保号，不会因为长期未登录降级。",
+                        "只统计网页活跃：用浏览器登录或使用本站网页都算；API Key、RSS / 订阅、做种客户端都不算。",
+                        "未登录降级：迷你罐 60 天停用；经典罐 45 天；玻璃瓶 60 天；分享装 90 天；家庭装 120 天；可乐收藏家 180 天。",
+                    ],
+                }
+            ],
+        },
+    },
+    "m-team.cc": {
+        "source_title": "M-Team Wiki · 帳號相關",
+        "source_url": "https://wiki.m-team.cc/zh-tw/account-rules",
+        "levels": [
+            _level(
+                "乞丐(Peasant)",
+                requirement="分享率过低时自动降级；5 天警告期内未改善将被禁用并删除账号。",
+                privileges=["连接数与下载权限受限。"],
+            ),
+            _level(
+                "小卒(User)",
+                requirement="新用户默认级别。",
+                privileges=["可以發候選、發佈趣味盒、兌換魔力。"],
+            ),
+            _level(
+                "捕頭(Power User)",
+                weeks=4,
+                download=200 * _GIB,
+                ratio=2,
+                downgrade_ratio=1.9,
+                privileges=["同小卒(User)。"],
+            ),
+            _level(
+                "知縣(Elite User)",
+                weeks=8,
+                download=400 * _GIB,
+                ratio=3,
+                downgrade_ratio=2.9,
+                privileges=["可以發送邀請。"],
+            ),
+            _level(
+                "通判(Crazy User)",
+                weeks=12,
+                download=500 * _GIB,
+                ratio=4,
+                downgrade_ratio=3.9,
+                privileges=["同知縣(Elite User)。"],
+            ),
+            _level(
+                "知州(Insane User)",
+                weeks=16,
+                download=800 * _GIB,
+                ratio=5,
+                downgrade_ratio=4.9,
+                privileges=["同知縣(Elite User)。"],
+            ),
+            _level(
+                "府丞(Veteran User)",
+                weeks=20,
+                download=1000 * _GIB,
+                ratio=6,
+                downgrade_ratio=5.9,
+                privileges=["封存時永久保號。"],
+            ),
+            _level(
+                "府尹(Extreme User)",
+                weeks=24,
+                download=2000 * _GIB,
+                ratio=7,
+                downgrade_ratio=6.9,
+                privileges=["永久保號。"],
+            ),
+            _level(
+                "總督(Ultimate User)",
+                weeks=28,
+                download=2500 * _GIB,
+                ratio=8,
+                downgrade_ratio=7.9,
+                privileges=["同府尹(Extreme User)。"],
+            ),
+            _level(
+                "大臣(mTorrent Master)",
+                weeks=32,
+                download=3000 * _GIB,
+                ratio=9,
+                downgrade_ratio=8.9,
+                privileges=["同府尹(Extreme User)。"],
+            ),
+            _level(
+                "貴賓(VIP)",
+                requirement="捐贈或魔力兌換等管理組授予。",
+                privileges=["免除自動降級，具體權限以站點規則為準。"],
+            ),
+            _level(
+                "退休(Retiree)",
+                requirement="管理組授予。",
+                privileges=["退休工作組成員。"],
+            ),
+            _level(
+                "發佈員(Uploader)",
+                requirement="管理組授予。",
+                privileges=["發佈資源，具體權限以站點規則為準。"],
+            ),
+            _level(
+                "版主(Moderator)",
+                requirement="管理組授予。",
+                privileges=["管理組成員。"],
+            ),
+            _level(
+                "管理員(Administrator)",
+                requirement="管理組授予。",
+                privileges=["管理組成員。"],
+            ),
+            _level(
+                "維護(Sysop)",
+                requirement="管理組授予。",
+                privileges=["站點開發與維護。"],
+            ),
+            _level(
+                "主管(StaffLeader)",
+                requirement="管理組授予。",
+                privileges=["站點主管。"],
+            ),
+        ],
+        "official": {
+            "normal_days": 40,
+            "exempt_min_level": "Extreme User",
+            "exempt_levels": ["Extreme User", "府尹"],
+            "zero_days": 5,
+            "action": "删除",
+            "sources": [
+                {
+                    "title": "M-Team Wiki · 帳號相關",
+                    "url": "https://wiki.m-team.cc/zh-tw/account-rules",
+                    "quotes": [
+                        "沒有流量的用戶（即上傳／下載資料都為 0）在註冊 5 天後將被刪除帳號；",
+                        "未封存帳號的用戶連續 40 天不登入將被刪除帳號（某等級以上豁免）；",
+                        "府尹／Extreme User 及以上等級用戶會永遠保留。",
+                        "府丞／Veteran User 及以上等級用戶封存帳號（於控制面板）後不會被刪除帳號；",
+                    ],
+                }
+            ],
+        },
+    },
     "pterclub.net": {
         "source_title": "站点等级与账号保留规则",
         "source_url": "https://pterclub.net/faq.php",
@@ -496,4 +725,11 @@ def normalize_domain(domain: str) -> str:
 
 
 def get_preset(domain: str) -> dict[str, Any] | None:
-    return PRESETS.get(normalize_domain(domain))
+    normalized = normalize_domain(domain)
+    if normalized in PRESETS:
+        return PRESETS[normalized]
+    # 兼容 kp.m-team.cc 等子域名入口，按最长匹配回退到主域名预设。
+    for key in sorted(PRESETS, key=len, reverse=True):
+        if normalized.endswith("." + key):
+            return PRESETS[key]
+    return None

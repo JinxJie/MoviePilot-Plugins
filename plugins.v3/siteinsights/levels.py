@@ -14,7 +14,7 @@ from app.sdk.network import RequestUtils
 from lxml import etree
 from pydantic import BaseModel, Field
 
-from . import field_rules, official, site_routes
+from . import field_rules, official, site_routes, tnode
 from .clock import plugin_now
 from .proxy import proxy_for
 from .retention_profile import (
@@ -979,6 +979,77 @@ def _page_priority(kind: int) -> int:
     return 1 if kind in (2, 3) else 2
 
 
+_TNODE_LEVEL_HEAD = re.compile(
+    r"升级为\s*([^\s：:]+)\s*[：:]\s*(.*?)(?=升级为\s*[^\s：:]+|$)", re.DOTALL
+)
+
+
+def _parse_tnode_levels(sections: list[dict[str, str]]) -> list[LevelEntry]:
+    for section in sections:
+        title = str(section.get("title") or "")
+        content = str(section.get("content") or "")
+        if "等级" not in title and "升级为" not in content:
+            continue
+        text = re.sub(r"<[^>]+>", "", content).replace("\r", "")
+        entries: list[LevelEntry] = []
+        if "走火入魔" in text:
+            entries.append(
+                LevelEntry(
+                    name="走火入魔",
+                    requirement=(
+                        "下载量 50–100 GiB 分享率低于 0.6、100–200 GiB 低于 0.7、"
+                        "200 GiB 以上低于 0.9 自动降级；30 天内未改善分享率将被封禁。"
+                    ),
+                )
+            )
+        for match in _TNODE_LEVEL_HEAD.finditer(text):
+            name = match.group(1).strip()
+            body = match.group(2).strip()
+            weeks = download = ratio = downgrade = None
+            week_match = re.search(r"注册时间大于\s*(\d+)\s*周", body)
+            if week_match:
+                weeks = float(week_match.group(1))
+            down_match = re.search(
+                r"下载量大于\s*(\d+(?:\.\d+)?)\s*(TiB|GiB|MiB|TB|GB|MB)",
+                body,
+                re.IGNORECASE,
+            )
+            if down_match:
+                value = float(down_match.group(1))
+                unit = down_match.group(2).lower()
+                factor = {
+                    "tib": 1024**4,
+                    "tb": 1024**4,
+                    "gib": 1024**3,
+                    "gb": 1024**3,
+                    "mib": 1024**2,
+                    "mb": 1024**2,
+                }[unit]
+                download = value * factor
+            ratio_match = re.search(r"分享率大于\s*(\d+(?:\.\d+)?)", body)
+            if ratio_match:
+                ratio = float(ratio_match.group(1))
+            downgrade_match = re.search(r"分享率低于\s*(\d+(?:\.\d+)?)", body)
+            if downgrade_match:
+                downgrade = float(downgrade_match.group(1))
+            requirement = re.sub(r"^[+*>\-\s]+", "", " ".join(body.split()))[:180]
+            if name == "筑基" and not (weeks or download or ratio):
+                requirement = requirement or "欢迎进入朱雀。"
+            entries.append(
+                LevelEntry(
+                    name=name,
+                    weeks=weeks,
+                    download=download,
+                    ratio=ratio,
+                    downgrade_ratio=downgrade,
+                    requirement=requirement,
+                )
+            )
+        if entries:
+            return entries
+    return []
+
+
 def _read_rules(
     host_site: Any,
     levels_url: str = "",
@@ -1001,9 +1072,20 @@ def _read_rules(
                 url,
                 "",
             )
+    if tnode.is_tnode(host_site):
+        sections, error = tnode.read_rules(host_site, use_system_proxy)
+        entries = _parse_tnode_levels(sections)
+        if entries:
+            return entries, "等级及分享率规则", base.rstrip("/") + "/rules", ""
+        return [], "", "", error or "未解析到本站等级规则"
     if not str(getattr(host_site, "cookie", "") or "").strip():
         if str(getattr(host_site, "apikey", "") or "").strip():
-            return [], "", "", "该站使用 API Key，暂未配置等级规则预设"
+            return (
+                [],
+                "",
+                "",
+                "该站使用 API Key，等级规则 Wiki 需网页登录，暂未内置等级预设。",
+            )
         return [], "", "", "缺少站点登录信息"
     base_host = urlsplit(base).hostname or ""
     ua = host_site.ua or settings.SITE_USER_AGENT

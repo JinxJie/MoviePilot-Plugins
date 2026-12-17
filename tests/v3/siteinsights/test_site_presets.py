@@ -24,13 +24,30 @@ def host(domain: str) -> SimpleNamespace:
     )
 
 
+def api_host(url: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        url=url, cookie="", apikey="api-key", ua="agent", proxy=False
+    )
+
+
 def test_presets_parse_levels_and_match_site_level_names():
     cats = levels.preset_levels("pterclub.net")
     frogs = levels.preset_levels("www.qingwapt.com")
     fans = levels.preset_levels("discfan.net")
+    mteam = levels.preset_levels("kp.m-team.cc")
+    cola = levels.preset_levels("www.colapt.com")
     assert cats and len(cats) == 17
     assert frogs and len(frogs) == 17
     assert fans and len(fans) == 16
+    assert mteam and len(mteam) == 17
+    assert levels.match_current(mteam, "Ultimate User") == 8
+    assert levels.match_current(mteam, "總督") == 8
+    assert levels.match_current(mteam, "府尹") == 7
+    assert cola and len(cola) == 7
+    assert levels.match_current(cola, "迷你罐") == 0
+    assert levels.match_current(cola, "经典罐") == 1
+    assert levels.match_current(cola, "可乐大亨") == 6
+    assert cola[1].upload == 50 * 1024**3 and cola[1].snatches == 5
     assert levels.match_current(cats, "伯曼猫 USER") == 1
     assert levels.match_current(cats, "四川简州猫 NEXUS MASTER") == 9
     assert levels.match_current(frogs, "User") == 1
@@ -39,6 +56,16 @@ def test_presets_parse_levels_and_match_site_level_names():
     assert levels.match_current(fans, "化神") == 6
     entries, title, url, error = levels.read_level_rules(host("pterclub.net"))
     assert len(entries) == 17 and title and url and not error
+    # 馒头使用 API Key、无网页 Cookie，仍能读取内置等级预设。
+    entries, title, url, error = levels.read_level_rules(
+        api_host("https://kp.m-team.cc/")
+    )
+    assert len(entries) == 17 and "M-Team" in title and url and not error
+    # 可乐PT 同样使用 API Key，读取内置等级预设。
+    entries, title, url, error = levels.read_level_rules(
+        api_host("https://www.colapt.com/")
+    )
+    assert len(entries) == 7 and "等级" in title and url and not error
 
 
 def test_presets_provide_official_retention_rules_without_network():
@@ -46,9 +73,16 @@ def test_presets_provide_official_retention_rules_without_network():
         "pterclub.net": ("Nexus Master", 60, 7, "禁用"),
         "qingwapt.com": ("Veteran User", 90, 7, "封禁"),
         "discfan.net": ("Veteran User", 150, 7, "删除"),
+        "kp.m-team.cc": ("Extreme User", 40, 5, "删除"),
+        "www.colapt.com": ("可乐大亨", 60, None, "降级或停用"),
     }
     for domain, (level, normal, zero, action) in cases.items():
-        result = official.read_official(host(domain))
+        site = (
+            api_host(f"https://{domain}/")
+            if domain in ("kp.m-team.cc", "www.colapt.com")
+            else host(domain)
+        )
+        result = official.read_official(site)
         assert result is not None and not result.conflict
         assert result.exempt_min_level == level
         assert result.normal_days == normal and result.zero_days == zero
@@ -60,9 +94,16 @@ def test_preset_level_order_qualifies_retention_levels():
         ("pterclub.net", "伯曼猫 USER", "四川简州猫 NEXUS MASTER"),
         ("qingwapt.com", "User", "妙蛙花"),
         ("discfan.net", "Crazy User", "化神"),
+        ("kp.m-team.cc", "捕頭 Power User", "Ultimate User"),
+        ("www.colapt.com", "迷你罐", "可乐大亨"),
     ]
     for domain, lower, higher in cases:
-        result = official.read_official(host(domain))
+        site = (
+            api_host(f"https://{domain}/")
+            if domain in ("kp.m-team.cc", "www.colapt.com")
+            else host(domain)
+        )
+        result = official.read_official(site)
         cache = RuleCache(rules=result, verified=TODAY)
         order = levels.preset_level_order(domain)
         low = assess(

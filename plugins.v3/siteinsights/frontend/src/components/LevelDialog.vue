@@ -242,7 +242,9 @@ onMounted(() => load());
         <p v-if="sourceLink">
           <a :href="sourceLink" target="_blank" rel="noopener noreferrer">查看站点等级规则原文</a>
         </p>
-        <p v-else class="si-muted">未找到本站等级规则页，可在站点内查看等级说明。</p>
+        <p v-else-if="!info.message" class="si-muted">
+          未找到本站等级规则页，可在站点内查看等级说明。
+        </p>
       </div>
       <template v-else>
         <div v-if="progress" class="si-level-progress">

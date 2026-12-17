@@ -14,6 +14,7 @@ from app.sdk.network import RequestUtils, SiteUtils
 from lxml import etree
 from pydantic import BaseModel
 
+from . import tnode
 from .api_sites import read_api_user
 from .proxy import proxy_for
 from .statistics import homepage
@@ -399,9 +400,26 @@ class AttendanceChecks:
                 age = started - cached[1]
                 outcome = cached[2]
                 # 今日已确认签到后状态不会回退，重复刷新直接复用，减少全量刷新请求。
-                if age <= 0 or outcome.signed is True or (not refresh and age < 60):
+                if age <= 0 or outcome.signed is True or (not refresh and age < 900):
                     result.signed_today = outcome.signed
                     result.state, result.message = outcome.state, outcome.message
+                    return
+            if tnode.is_tnode(site):
+                tnode_user = tnode.read_user(site, use_system_proxy)
+                if tnode_user is not None:
+                    if tnode_user.ok:
+                        outcome = AttendanceRead(
+                            state="unsupported",
+                            message="TNode 站点 API 未提供签到状态",
+                        )
+                    else:
+                        outcome = AttendanceRead(
+                            state="api_error",
+                            message=tnode_user.error or "站点 API 请求失败",
+                        )
+                    result.signed_today = outcome.signed
+                    result.state, result.message = outcome.state, outcome.message
+                    self._cache[result.site_id] = (key, monotonic(), outcome)
                     return
             api = read_api_user(site, use_system_proxy) if apikey else None
             outcome: AttendanceRead | None = (

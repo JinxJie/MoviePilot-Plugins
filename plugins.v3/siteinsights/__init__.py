@@ -3,7 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 from time import monotonic
 from typing import TYPE_CHECKING, Annotated, Any
 from urllib.parse import urlsplit
@@ -20,6 +20,7 @@ from apscheduler.triggers.cron import CronTrigger
 from fastapi import Depends, Query
 from sqlalchemy.exc import SQLAlchemyError
 
+from . import tnode
 from .api_sites import read_api_user
 from .attendance import Attendance, AttendanceChecks
 from .clock import checked_on, plugin_now
@@ -86,9 +87,11 @@ else:
 Admin = Annotated[Any, Depends(get_current_active_superuser)]
 
 # 自动打开刷新节流窗口（秒）与刷新并发数。
-REFRESH_WORKERS = 3
+REFRESH_WORKERS = 12
 LEVEL_INFO_TTL_HOURS = 24
 PROFILE_REFRESH_MINUTES = 60
+HOST_RETRY_MINUTES = 360
+HOST_REFRESH_TIMEOUT = 15
 
 
 class SiteInsights(_PluginBase):
@@ -97,7 +100,7 @@ class SiteInsights(_PluginBase):
         "汇总 PT 站点流量、做种与分享率，查看趋势、贡献排行、定期报告和保号提醒。"
     )
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/siteinsights.png?h=6264376a"
-    plugin_version = "3.0.8"
+    plugin_version = "3.0.9"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "siteinsights_"
@@ -681,6 +684,23 @@ class SiteInsights(_PluginBase):
                     or api.profile_message
                     or "站点 API 未提供最近活跃时间。"
                 )
+        if tnode.is_tnode(host_site):
+            tnode_user = tnode.read_user(host_site, use_system_proxy)
+            if tnode_user is not None:
+                if tnode_user.ok and tnode_user.last_active:
+                    try:
+                        day = date.fromisoformat(tnode_user.last_active[:10])
+                    except ValueError:
+                        day = None
+                    if day is not None:
+                        return ProfileResult(
+                            day=day,
+                            at=tnode_user.last_active,
+                            message=tnode_user.profile_message
+                            or "已读取站点 API 最近活动时间。",
+                        )
+                if tnode_user.error:
+                    return ProfileResult(message=tnode_user.error)
         adapter = self._cfg.site_adapters.get(str(site_id))
         proxy_kwargs = {"use_system_proxy": True} if use_system_proxy else {}
         if adapter is not None:
@@ -867,14 +887,56 @@ class SiteInsights(_PluginBase):
                     not str(getattr(host, "cookie", "") or "").strip()
                     and str(getattr(host, "apikey", "") or "").strip()
                 ):
-                    result.message = "该站使用 API Key，暂未配置等级规则预设。"
+                    result.message = (
+                        "该站使用 API Key，等级规则 Wiki 需网页登录，暂未内置等级预设。"
+                    )
                 else:
                     result.message = "未解析到本站等级规则，请查看站点原文。"
             self._save_level(result)
             return result
         current = site.level or ""
         profile: dict[str, Any] = {}
-        if userid or username:
+        api_user = None
+        if str(getattr(host, "apikey", "") or "").strip():
+            api_user = read_api_user(host, cfg.use_system_proxy)
+        tnode_user = (
+            tnode.read_user(host, cfg.use_system_proxy)
+            if tnode.is_tnode(host)
+            else None
+        )
+        api_ok = bool(
+            api_user is not None
+            and api_user.ok
+            and (api_user.bonus is not None or api_user.join_at or api_user.level)
+        )
+        if api_ok and api_user is not None:
+            # API Key 站点优先用开放接口补充当前等级、做种积分与注册时间，
+            # 即使网页 Cookie 失效也不影响等级弹窗展示。
+            if not current and api_user.level:
+                current = api_user.level
+            if api_user.bonus is not None:
+                result.seed_points = api_user.bonus
+                result.seed_points_at = api_user.last_active or ""
+            if api_user.join_at:
+                result.join_time = api_user.join_at
+            elif site.joined:
+                result.join_time = site.joined
+        elif (
+            api_user is not None
+            and not api_user.ok
+            and not str(getattr(host, "cookie", "") or "").strip()
+        ):
+            result.message = api_user.error
+        elif tnode_user is not None:
+            if tnode_user.ok:
+                if not current and tnode_user.level:
+                    current = tnode_user.level
+                result.seed_points = tnode_user.bonus
+                result.seed_points_at = tnode_user.last_active or ""
+                result.join_time = tnode_user.join_at or site.joined or ""
+            elif tnode_user.error:
+                result.message = tnode_user.error
+        elif userid or username:
             profile = read_level_profile(
                 host,
                 adapter=adapter,
@@ -898,6 +960,15 @@ class SiteInsights(_PluginBase):
                 result.message = profile_message
         elif not result.message:
             result.message = "缺少有效账号快照，无法读取做种积分。"
+        if (
+            api_ok
+            and api_user is not None
+            and api_user.bonus is None
+            and not result.message
+        ):
+            result.message = "站点 API 未提供做种积分，需配置网页 Cookie 查看完整进度。"
+        if not result.join_time:
+            result.join_time = site.joined or ""
         result.current_level = current
         result.current_index = match_current(levels, current)
         latest = site.history[-1] if site.history else None
@@ -1246,11 +1317,36 @@ class SiteInsights(_PluginBase):
                         else f"刷新完成：{self._refresh_state.total} 站"
                     )
 
+    def _host_refresh_bounded(self, site_id: str) -> bool:
+        """限制宿主用户数据刷新等待时间，避免个别慢站点拖住整轮刷新。"""
+        result = {"ok": False}
+        done = Event()
+
+        def run() -> None:
+            try:
+                result["ok"] = self._refresh_host_userdata(site_id)
+            finally:
+                done.set()
+
+        Thread(target=run, daemon=True).start()
+        if not done.wait(HOST_REFRESH_TIMEOUT):
+            return False
+        return bool(result["ok"])
+
     def _refresh_host_userdata(self, site_id: str) -> bool:
         """调用宿主 refresh_userdata 模块刷新站点用户数据并写回快照。"""
         try:
             host = SiteOper().get(int(site_id))
             if not host or not host.is_active or not host.domain:
+                return False
+            if (
+                hasattr(host, "cookie")
+                and hasattr(host, "apikey")
+                and not (
+                    str(getattr(host, "cookie", "") or "").strip()
+                    or str(getattr(host, "apikey", "") or "").strip()
+                )
+            ):
                 return False
             indexer = SitesHelper().get_indexer(host.domain)
             if not indexer:
@@ -1320,6 +1416,30 @@ class SiteInsights(_PluginBase):
         age = (now - parsed).total_seconds()
         return 0 <= age < PROFILE_REFRESH_MINUTES * 60
 
+    def _host_failure_recent(self, site_id: str, now: datetime) -> bool:
+        stored = self.get_data(key="refresh-host-failures")
+        raw = stored.get(str(site_id)) if isinstance(stored, dict) else None
+        if not isinstance(raw, str) or not raw:
+            return False
+        try:
+            moment = datetime.fromisoformat(raw)
+        except ValueError:
+            return False
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=now.tzinfo)
+        age = (now - moment).total_seconds()
+        return 0 <= age < HOST_RETRY_MINUTES * 60
+
+    def _record_host_failure(self, site_id: str, failed: bool) -> None:
+        with self._refresh_lock:
+            stored = self.get_data(key="refresh-host-failures")
+            failures = dict(stored) if isinstance(stored, dict) else {}
+            if failed:
+                failures[str(site_id)] = plugin_now().isoformat(timespec="seconds")
+            else:
+                failures.pop(str(site_id), None)
+            self.save_data(key="refresh-host-failures", value=failures)
+
     def _refresh_one(
         self,
         site_id: str,
@@ -1346,6 +1466,28 @@ class SiteInsights(_PluginBase):
         ):
             site = None
         if not site:
+            return False
+        try:
+            host_row = SiteOper().get(int(site_id))
+        except (
+            SQLAlchemyError,
+            RuntimeError,
+            AttributeError,
+            TypeError,
+            ValueError,
+            OverflowError,
+        ):
+            host_row = None
+        if (
+            host_row is not None
+            and hasattr(host_row, "cookie")
+            and hasattr(host_row, "apikey")
+            and not (
+                str(getattr(host_row, "cookie", "") or "").strip()
+                or str(getattr(host_row, "apikey", "") or "").strip()
+            )
+        ):
+            # 缺少 Cookie 与 API Key 的站点跳过网络请求，避免刷新被无凭据站点拖慢。
             return False
         ok = True
         # 站点会在任意带 Cookie 的访问后刷新「最近动向」，必须先读取个人中心再刷新宿主数据。
@@ -1401,13 +1543,23 @@ class SiteInsights(_PluginBase):
                     ok = False
         if self._stopped or generation != self._generation or cfg is not self._cfg:
             return False
-        if host_refresh and not self._refresh_host_userdata(site_id):
-            ok = False
+        if host_refresh and (
+            fresh_profile or not self._host_failure_recent(site_id, now)
+        ):
+            # 全量刷新对近期已失败的站点短暂退避，避免每次刷新都被失效站点拖慢；
+            # 单站刷新与保号任务仍会立即重试。
+            if self._host_refresh_bounded(site_id):
+                self._record_host_failure(site_id, False)
+            else:
+                ok = False
+                self._record_host_failure(site_id, True)
         try:
             host = SiteOper().get(int(site_id))
             if host and host.is_active and host.domain:
                 attendance = Attendance(site_id=str(site_id), today=today.isoformat())
-                self._checks.check(host, attendance, True, cfg.use_system_proxy)
+                self._checks.check(
+                    host, attendance, fresh_profile, cfg.use_system_proxy
+                )
         except (
             SQLAlchemyError,
             RuntimeError,

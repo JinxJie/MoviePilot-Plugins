@@ -737,6 +737,10 @@ def read_official(
     if not base.startswith("https://"):
         _fail(_BAD_SITE)
         return None
+    if not rules_url:
+        preset = _preset_official(urlsplit(base).hostname or "")
+        if preset is not None:
+            return preset
     if not str(getattr(site, "cookie", "") or "").strip():
         _fail(
             _API_KEY_NO_COOKIE
@@ -744,10 +748,6 @@ def read_official(
             else _NO_LOGIN
         )
         return None
-    if not rules_url:
-        preset = _preset_official(urlsplit(base).hostname or "")
-        if preset is not None:
-            return preset
     result = Official()
     reason = _NO_TERMS
     base_host = urlsplit(base).hostname or ""
