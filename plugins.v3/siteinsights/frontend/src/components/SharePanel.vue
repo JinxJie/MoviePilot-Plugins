@@ -327,7 +327,7 @@ const share = computed(() => {
 .si-compact .si-center strong {
   font-size: clamp(14px, 4.8cqi, 18px);
   line-height: 1.25;
-  letter-spacing: -0.03em;
+  letter-spacing: 0;
 }
 .si-compact .si-analysis-row {
   min-height: 32px;

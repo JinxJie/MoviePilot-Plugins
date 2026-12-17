@@ -35,7 +35,9 @@
     var(--bg);
   color: var(--text);
   font:
-    15px/1.48 -apple-system,
+    15px/1.48 'Noto Sans SC',
+    'Source Han Sans SC',
+    -apple-system,
     BlinkMacSystemFont,
     'SF Pro Text',
     'PingFang SC',
@@ -148,16 +150,16 @@
 .si-root h1 {
   font-size: clamp(27px, 4cqi, 34px);
   line-height: 1.23;
-  letter-spacing: -0.04em;
+  letter-spacing: -0.02em;
   color: inherit;
-  font-weight: 740;
+  font-weight: 700;
   margin: 0 0 6px;
 }
 .si-root .si-heading {
   font-size: 19px;
-  font-weight: 680;
+  font-weight: 650;
   color: inherit;
-  letter-spacing: -0.025em;
+  letter-spacing: -0.01em;
   margin: 0;
   line-height: 1.4;
 }
@@ -469,7 +471,7 @@
 .si-tile strong {
   font-size: clamp(20px, 2.55cqi, 31px);
   line-height: 1.25;
-  letter-spacing: -0.04em;
+  letter-spacing: -0.025em;
   animation: si-show 0.22s ease-out;
 }
 .si-tile svg {

@@ -31,7 +31,9 @@ function open(id: string) {
   >
     <div class="insight-dialog">
       <div v-if="insight" class="insight-callout">
-        <span class="insight-callout-icon" aria-hidden="true">📈</span>
+        <span class="insight-callout-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="m4 16 5-5 4 3 7-8M15 6h5v5" /></svg>
+        </span>
         <p>{{ insight }}</p>
       </div>
       <div class="si-row insight-tools">
@@ -88,8 +90,20 @@ function open(id: string) {
 }
 .insight-callout-icon {
   flex: none;
-  font-size: 16px;
-  line-height: 1.45;
+  width: 18px;
+  height: 18px;
+  color: var(--blue);
+  display: inline-flex;
+  margin-top: 1px;
+}
+.insight-callout-icon svg {
+  width: 100%;
+  height: 100%;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 .insight-callout p {
   margin: 0;

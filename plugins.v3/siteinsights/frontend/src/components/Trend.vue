@@ -347,7 +347,7 @@ function move(delta: number) {
   font-size: clamp(17px, 4.8cqi, 28px);
   font-weight: 700;
   line-height: 1.22;
-  letter-spacing: -0.035em;
+  letter-spacing: -0.02em;
 }
 .si-date,
 .si-ticks,

@@ -376,6 +376,7 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
   <div
     ref="root"
     class="si-root si-workspace"
+    lang="zh-CN"
     :data-theme="theme"
     :data-host="host.isShell ? 'app' : 'web'"
   >

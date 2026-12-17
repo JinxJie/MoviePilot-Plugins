@@ -138,9 +138,7 @@ function tone(value: string) {
       <button type="button" @click="emit('more')">全部 {{ rows.length }} 站</button>
     </div>
     <p class="si-muted limit-note">
-      根据站点自动补充，站点排名不分先后，数据仅供参考，具体以站点规则为准。（借鉴 guyuan 大佬博客
-      <a href="https://guyuan.de" target="_blank" rel="noopener noreferrer">https://guyuan.de</a>
-      ，感谢大佬提供的数据。）
+      根据站点自动补充，站点排名不分先后，数据仅供参考，具体以站点规则为准。
     </p>
     <div class="limit-scroll">
       <table class="limit-table">
@@ -189,6 +187,11 @@ function tone(value: string) {
         </tbody>
       </table>
     </div>
+    <p class="si-muted limit-credit">
+      借鉴 guyuan 大佬博客
+      <a href="https://guyuan.de" target="_blank" rel="noopener noreferrer">https://guyuan.de</a>
+      ，感谢大佬提供的数据。
+    </p>
   </section>
 </template>
 <style scoped>
@@ -201,7 +204,12 @@ function tone(value: string) {
   margin: 0 0 10px;
   line-height: 1.6;
 }
-.limit-note a {
+.limit-credit {
+  margin: 10px 0 0;
+  font-size: 12px;
+}
+.limit-note a,
+.limit-credit a {
   color: var(--blue);
   text-decoration: underline;
   text-underline-offset: 2px;
@@ -232,21 +240,21 @@ function tone(value: string) {
   table-layout: fixed;
   border-collapse: separate;
   border-spacing: 0;
-  font-size: 11.8px;
-  line-height: 1.45;
+  font-size: 12px;
+  line-height: 1.5;
 }
 .limit-table th {
   position: sticky;
   top: 0;
   z-index: 2;
-  padding: 9px 6px;
+  padding: 8px;
   background: var(--track);
   color: var(--muted);
-  font-size: 11.5px;
-  font-weight: 650;
+  font-size: 12px;
+  font-weight: 600;
   text-align: left;
   white-space: normal;
-  line-height: 1.35;
+  line-height: 1.4;
 }
 .limit-table th:first-child {
   border-top-left-radius: 13px;
@@ -255,7 +263,7 @@ function tone(value: string) {
   border-top-right-radius: 13px;
 }
 .limit-table td {
-  padding: 8px 6px;
+  padding: 8px;
   border-top: 1px solid var(--sep);
   color: var(--text);
   vertical-align: top;
