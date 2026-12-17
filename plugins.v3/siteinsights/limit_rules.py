@@ -5,7 +5,10 @@ from __future__ import annotations
 import re
 from typing import Any
 
-_SPEED = re.compile(r"(\d+(?:\.\d+)?)\s*(?:MB\s*/\s*S|MB/s|MiB/s|M/s)", re.IGNORECASE)
+_SPEED = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(MiB\s*/\s*s|MB\s*/\s*S|M\s*/\s*s)", re.IGNORECASE
+)
+_UNITS = {"mib/s": "MiB/s", "mb/s": "MB/s", "m/s": "M/s"}
 _USER_LIMIT = re.compile(
     r"单种(?:最大)?上传速度|上传速度.{0,12}(?:不得超过|不能超过|超过|限制|限速)|"
     r"刷流限速|单种限速",
@@ -28,13 +31,14 @@ _HOME_MULT = re.compile(
 )
 _UPLOAD_LIMIT = re.compile(
     r"发种.{0,18}?(?:限速|上传速度).{0,12}?(\d+(?:\.\d+)?)\s*"
-    r"(?:MB\s*/\s*S|MB/s|MiB/s|M/s)",
+    r"(MiB\s*/\s*s|MB\s*/\s*S|M\s*/\s*s)",
     re.IGNORECASE,
 )
 
 
-def _speed(value: str) -> str:
-    return f"{value} MiB/s"
+def _speed(value: str, unit: str) -> str:
+    canonical = _UNITS.get(re.sub(r"\s+", "", unit).lower(), "M/s")
+    return f"{value} {canonical}"
 
 
 def _mult(value: str) -> str:
@@ -107,25 +111,31 @@ def parse_limit_quotes(quotes: list[str]) -> dict[str, Any]:
     home_values: list[str] = []
     box_values: list[str] = []
     for quote in clean:
-        speeds = _SPEED.findall(quote)
+        matches = _SPEED.findall(quote)
+        units = [unit for _, unit in matches]
+        speeds = [value for value, _ in matches]
         if len(set(speeds)) > 1:
-            speeds = []
+            speeds, units = [], []
         if speeds and _USER_LIMIT.search(quote):
             if re.search(r"VIP", quote, re.IGNORECASE) and not re.search(
                 r"非\s*VIP", quote, re.IGNORECASE
             ):
-                value = _speed(speeds[0])
+                value = _speed(speeds[0], units[0])
                 if value not in vip_values:
                     vip_values.append(value)
             else:
-                value = _speed(speeds[0])
+                value = _speed(speeds[0], units[0])
                 if value not in user_values:
                     user_values.append(value)
-        if _VIP_FREE.search(quote) and "无限制" not in vip_values:
+        if (
+            not re.search(r"非\s*VIP", quote, re.IGNORECASE)
+            and _VIP_FREE.search(quote)
+            and "无限制" not in vip_values
+        ):
             vip_values.append("无限制")
         upload_match = _UPLOAD_LIMIT.search(quote)
         if upload_match:
-            value = _speed(upload_match.group(1))
+            value = _speed(upload_match.group(1), upload_match.group(2))
             if value not in upload_values:
                 upload_values.append(value)
         home_match = _HOME_MULT.search(quote)

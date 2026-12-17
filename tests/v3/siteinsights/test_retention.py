@@ -209,7 +209,7 @@ def test_reminder_refreshes_before_sending(harness, monkeypatch):
         log.append((site_id, "profile"))
         return ProfileResult()
 
-    def host_refresh(site_id):
+    def host_refresh(site_id, *_args):
         log.append((site_id, "host"))
         return True
 
@@ -351,7 +351,7 @@ def refresh_env(monkeypatch):
         log.append((site_id, "profile"))
         return ProfileResult(day=last, at=f"{last.isoformat()} 08:00:00")
 
-    def host_refresh(site_id):
+    def host_refresh(site_id, *_args):
         log.append((site_id, "host"))
         return True
 
@@ -428,7 +428,7 @@ def test_refresh_status_reports_current_site(monkeypatch):
     instance, _, _ = refresh_env(monkeypatch)
     started, finish = Event(), Event()
 
-    def host_refresh(site_id):
+    def host_refresh(site_id, *_args):
         started.set()
         assert finish.wait(5)
         return True
@@ -475,7 +475,7 @@ def test_refresh_reentry_and_generation_change(monkeypatch):
     instance, _, _ = refresh_env(monkeypatch)
     started, finish = Event(), Event()
 
-    def host_refresh(site_id):
+    def host_refresh(site_id, *_args):
         started.set()
         assert finish.wait(5)
         return True

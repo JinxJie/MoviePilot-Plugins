@@ -51,8 +51,8 @@ class RuleCache(BaseModel):
         if adapter is not None:
             self.adapter = adapter
         if result is not None:
-            if self.rules is not None and self.rules != result:
-                self.changed = True
+            # 只在本次结果与已存规则不同时保留变更提示，后续核验一致即清除。
+            self.changed = self.rules is not None and self.rules != result
             self.rules = result
             self.verified = today
 

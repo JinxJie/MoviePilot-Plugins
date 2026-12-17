@@ -121,17 +121,12 @@ def _same_site(host: str, base_host: str) -> bool:
 
 
 def _allowed_host(host: str, base_host: str) -> bool:
-    if _same_site(host, base_host):
-        return True
-    if not host or "." not in host or re.fullmatch(r"[\d.]+", host):
-        return False
-    if host == "localhost" or host.endswith((".local", ".internal", ".lan")):
-        return False
-    return host.split(".", 1)[0].lower() in _DOC_HOST_LABELS
+    # 只抓取当前站点自身及其子域，避免把 wiki./docs. 等前缀当作放行任意主机的依据。
+    return _same_site(host, base_host)
 
 
 def _is_doc_host(host: str, base_host: str) -> bool:
-    return host != base_host and host.split(".", 1)[0].lower() in _DOC_HOST_LABELS
+    return host != base_host and _same_site(host, base_host)
 
 
 def _classify_doc(label: str) -> tuple[int, str, int]:

@@ -20,7 +20,7 @@ JinxJie 的 [MoviePilot](https://github.com/jxxghp/MoviePilot) 第三方插件�
 | PT论坛签到（V3） | [`plugins.v3/forumsignin`](plugins.v3/forumsignin) | 3.1.0 | 药丸、蜂巢、蓝影三论坛统一签到，独立 Cron、分论坛数据展示与失败重试 |
 | 青蛙幸运大转盘·焕新版（V3） | [`plugins.v3/qingwawheel`](plugins.v3/qingwawheel) | 3.0.4 | 竹青四页工作台；单抽与 5/10 连抽、蝌蚪盈亏、持久化防重；荷塘大奖前五行与实时蝌蚪余额；可选清理中奖站内信 |
 | PANDA幸运大转盘·焕新版（V3） | [`plugins.v3/pandaptwheel`](plugins.v3/pandaptwheel) | 3.0.4 | 站点蓝四页工作台；单抽与 10/20/50/100 连抽、魔力盈亏、复核后归档继续；竹林大奖前五行与实时魔力余额；可选清理中奖站内信 |
-| 站点数仓（V3） | [`plugins.v3/siteinsights`](plugins.v3/siteinsights) | 3.0.9 | 上传趋势、站点排行、做种分析、仪表盘、定时报告与[保号监控及独立提醒](plugins.v3/siteinsights/README.md#保号监控与提醒) |
+| 站点数仓（V3） | [`plugins.v3/siteinsights`](plugins.v3/siteinsights) | 3.0.10 | 上传趋势、站点排行、做种分析、仪表盘、定时报告与[保号监控及独立提醒](plugins.v3/siteinsights/README.md#保号监控与提醒) |
 
 ## 📖 使用说明
 

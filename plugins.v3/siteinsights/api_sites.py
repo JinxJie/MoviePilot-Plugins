@@ -163,7 +163,9 @@ def _payload(response: Any, key: str) -> tuple[int, Any, str]:
         if isinstance(error, dict):
             message = str(error.get("message") or error.get("code") or "")
         if not message and status == 403:
-            message = "API Key 无权限或访问被拒绝"
+            message = (
+                "API Key 无权限或未开通该接口权限，请检查 Key 权限或改用网页 Cookie"
+            )
         elif not message:
             message = "API Key 无效或已失效"
         return status, None, _safe_error(message, key)

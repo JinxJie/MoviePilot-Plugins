@@ -13,7 +13,7 @@ def test_parse_clear_speed_and_72h_limits():
         ]
     )
     assert fields["box"] == "白盒"
-    assert fields["user"] == "125 MiB/s"
+    assert fields["user"] == "125 MB/s"
     assert fields["vip"] == "200 MiB/s"
     assert fields["limit72h"] == "3倍种子体积限制"
     assert fields["upload"] == "100 MiB/s"
@@ -36,3 +36,21 @@ def test_parse_ambiguous_or_missing_values_stay_blank():
     assert fields["upload"] == ""
     assert fields["home"] == ""
     assert fields["box_upload"] == ""
+
+
+def test_speed_units_are_preserved_and_non_vip_is_not_free():
+    fields = parse_limit_quotes(
+        [
+            "非VIP不限速，VIP 用户不受此限制。",
+            "单种上传速度超过100 MB/s，系统自动封禁。",
+            "另一站点单种上传速度超过100 MiB/s，系统自动封禁。",
+        ]
+    )
+    assert fields["vip"] == ""
+    assert fields["user"] == ""
+    assert parse_limit_quotes(["单种上传速度超过100 MB/s，系统自动封禁。"])["user"] == (
+        "100 MB/s"
+    )
+    assert parse_limit_quotes(["单种上传速度超过100 MiB/s，系统自动封禁。"])[
+        "user"
+    ] == ("100 MiB/s")

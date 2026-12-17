@@ -125,6 +125,7 @@ def test_safe_routes_only_no_profile_or_credentials(pages):
         "faq.php?%61ction=send",
         "/settings/rules.php",
         "news.php?id=42",
+        "https://wiki.evil.invalid/faq.php",
     ]
     routes[""] = (
         RULES
@@ -337,36 +338,13 @@ def test_wiki_subdomain_account_rules_and_encoded_path(pages):
     assert result.sources[0].url == wiki
 
 
-def test_external_wiki_crawl_uses_anonymous_client(pages):
+def test_external_wiki_host_is_not_crawled(pages):
     routes, http = pages
     routes[""] = '<a href="https://wiki.other.invalid">规则</a>'
-    routes["https://wiki.other.invalid"] = (
-        '<a href="/docs/rules/general-rules">总则</a>'
-        '<a href="/docs/rules/user-management/account">账号规则</a>'
-        '<a href="/login">登录</a>'
-    )
-    routes["https://wiki.other.invalid/docs/rules/user-management/account"] = (
-        "veteran及以上用户会永远保留账号。"
-    )
-    routes["https://wiki.other.invalid/docs/rules/general-rules"] = """
-        Veteran User(妙蛙花) 及以上等级用户会永远保留；
-        Elite User(成蛙) 及以上等级用户封存账号后不会被删除帐号；
-        Elite User(成蛙) 以下等级封存账号的用户连续365天不登录将被封禁帐号；
-        已保留但连续90天不登录的非活跃用户将被冻结帐号；
-        没有流量的用户（即上传、下载数据都为0）连续7天不登录，或注册满15天将被封禁账号；
-        被封禁的账号，连续180天未登陆会被物理删除帐号。
-    """
     result = official.read_official(SITE)
-    assert result is not None
-    assert (result.normal_days, result.zero_days) == (90, 7)
-    assert result.exempt_min_level == "Veteran User"
-    assert not result.conflict
-    assert http.call_count == 2
-    assert http.call_args_list[0].kwargs["cookies"] == SITE.cookie
-    assert http.call_args_list[1].kwargs["cookies"] is None
+    assert result is None
     urls = [call.kwargs["url"] for call in http.return_value.get_res.call_args_list]
-    assert "https://wiki.other.invalid/docs/rules/general-rules" in urls
-    assert "https://wiki.other.invalid/login" not in urls
+    assert not any("wiki.other.invalid" in url for url in urls)
 
 
 def test_inactive_wording_and_parenthetical_exemption(pages):

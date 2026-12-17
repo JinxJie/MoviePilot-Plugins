@@ -215,6 +215,8 @@ async function runRefresh(force: boolean, auto = false) {
       }
       if (!auto) refreshNote.value = status?.message || '刷新完成。';
       await refresh(!today.value);
+    } else if (auto && status?.message === '数据刚刚已刷新。') {
+      await refresh(!today.value);
     } else if (!auto && status?.message) {
       refreshNote.value = status.message;
     }

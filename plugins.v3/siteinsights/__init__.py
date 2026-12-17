@@ -100,7 +100,7 @@ class SiteInsights(_PluginBase):
         "汇总 PT 站点流量、做种与分享率，查看趋势、贡献排行、定期报告和保号提醒。"
     )
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/siteinsights.png?h=6264376a"
-    plugin_version = "3.0.9"
+    plugin_version = "3.0.10"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "siteinsights_"
@@ -1257,6 +1257,7 @@ class SiteInsights(_PluginBase):
         *,
         fresh_profile: bool = False,
     ) -> None:
+        indexes = {site_id: index for index, site_id in enumerate(ids, 1)}
         names: dict[str, str] = {}
         try:
             names = {
@@ -1277,7 +1278,11 @@ class SiteInsights(_PluginBase):
             with self._refresh_lock:
                 if generation != self._generation:
                     return False
-                self._refresh_state.current = names.get(site_id, site_id)
+                self._refresh_state.current = (
+                    f"站点 {indexes.get(site_id, 0)}"
+                    if cfg.privacy
+                    else names.get(site_id, site_id)
+                )
             return self._refresh_one(
                 site_id, cfg, generation, True, fresh_profile=fresh_profile
             )
@@ -1321,19 +1326,23 @@ class SiteInsights(_PluginBase):
         """限制宿主用户数据刷新等待时间，避免个别慢站点拖住整轮刷新。"""
         result = {"ok": False}
         done = Event()
+        cancelled = Event()
 
         def run() -> None:
             try:
-                result["ok"] = self._refresh_host_userdata(site_id)
+                result["ok"] = self._refresh_host_userdata(site_id, cancelled)
             finally:
                 done.set()
 
         Thread(target=run, daemon=True).start()
         if not done.wait(HOST_REFRESH_TIMEOUT):
+            cancelled.set()
             return False
         return bool(result["ok"])
 
-    def _refresh_host_userdata(self, site_id: str) -> bool:
+    def _refresh_host_userdata(
+        self, site_id: str, cancelled: Event | None = None
+    ) -> bool:
         """调用宿主 refresh_userdata 模块刷新站点用户数据并写回快照。"""
         try:
             host = SiteOper().get(int(site_id))
@@ -1353,6 +1362,8 @@ class SiteInsights(_PluginBase):
                 return False
             userdata = None
             for module in ModuleManager().get_running_modules("refresh_userdata"):
+                if self._stopped or (cancelled is not None and cancelled.is_set()):
+                    return False
                 try:
                     candidate = module.refresh_userdata(site=indexer)
                 except (
@@ -1370,6 +1381,8 @@ class SiteInsights(_PluginBase):
                     break
             if not userdata or not getattr(userdata, "userid", None):
                 return False
+            if self._stopped or (cancelled is not None and cancelled.is_set()):
+                return False
             payload = (
                 userdata.model_dump()
                 if hasattr(userdata, "model_dump")
@@ -1379,6 +1392,8 @@ class SiteInsights(_PluginBase):
                 host.domain, getattr(host, "name", "") or host.domain, payload
             )
             if not saved:
+                return False
+            if self._stopped or (cancelled is not None and cancelled.is_set()):
                 return False
             try:
                 eventmanager.send_event(

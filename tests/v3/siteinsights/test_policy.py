@@ -466,3 +466,15 @@ def test_standard_nexusphp_order_fallback_without_level_list():
     high = assess(station("Ultimate User"), TODAY, Preferences(), profile(5), cache)
     low = assess(station("Elite User"), TODAY, Preferences(), profile(5), cache)
     assert high.state == "exempt" and low.state == "ok"
+
+
+def test_rule_change_flag_clears_after_next_matching_check():
+    cache = RuleCache()
+    first = Official(normal_days=60)
+    cache.update(first, TODAY)
+    assert not cache.changed
+    second = Official(normal_days=30)
+    cache.update(second, TODAY + timedelta(days=1))
+    assert cache.changed
+    cache.update(second, TODAY + timedelta(days=2))
+    assert not cache.changed

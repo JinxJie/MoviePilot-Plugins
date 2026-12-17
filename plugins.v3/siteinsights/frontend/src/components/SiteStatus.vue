@@ -285,25 +285,37 @@ async function refreshSite(site: Site) {
       await props.api.post(path, { site_id: site.id, force: true }),
     );
     if (first?.started || first?.running) {
-      for (let i = 0; i < 80 && alive; i++) {
+      let finished = false;
+      for (let i = 0; i < 240 && alive; i++) {
         await new Promise((resolve) => window.setTimeout(resolve, 500));
         const status = payload<RefreshStatus>(await props.api.get(path));
         if (!status?.running) {
+          finished = true;
           if (status?.failed) refreshNote.value = `${site.name} 刷新失败，请稍后重试。`;
           break;
         }
       }
+      if (!finished && alive) {
+        refreshNote.value = `${site.name} 仍在后台刷新，请稍后查看。`;
+      }
+      return finished;
     } else if (first?.message) {
       refreshNote.value = first.message;
     }
   } catch {
     if (alive) refreshNote.value = `${site.name} 刷新失败，请稍后重试。`;
+    return false;
   } finally {
     if (alive) {
       refreshing.value = { ...refreshing.value, [site.id]: false };
-      emit('refresh');
     }
   }
+  return false;
+}
+function onRefreshSite(site: Site) {
+  void refreshSite(site).then((finished) => {
+    if (finished) emit('refresh');
+  });
 }
 const rows = computed(() =>
   visible.value.map((site) => {
@@ -459,7 +471,7 @@ const rows = computed(() =>
             :disabled="refreshing[site.id] || busy"
             :aria-label="`刷新 ${site.name} 数据`"
             :title="`刷新 ${site.name} 数据`"
-            @click.stop="refreshSite(site)"
+            @click.stop="onRefreshSite(site)"
           >
             {{ refreshing[site.id] ? '刷新中…' : '刷新' }}
           </button></span

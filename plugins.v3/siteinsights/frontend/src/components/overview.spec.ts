@@ -782,7 +782,7 @@ describe('站点总览', () => {
       vi.useRealTimers();
     }
   });
-  it('打开插件时若刚刚已刷新则静默跳过，不重复读取快照', async () => {
+  it('打开插件时若刚刚已刷新则回读快照，避免显示旧数据', async () => {
     const post = vi.fn(async () => ({
       started: false,
       running: false,
@@ -800,7 +800,7 @@ describe('站点总览', () => {
       expect(post).toHaveBeenCalledWith('plugin/Demo/refresh', { force: false });
       expect(w.find('.si-refresh-note').exists()).toBe(false);
       expect(get.mock.calls.filter(([path]) => String(path).includes('/snapshot?'))).toHaveLength(
-        1,
+        2,
       );
     } finally {
       w.unmount();

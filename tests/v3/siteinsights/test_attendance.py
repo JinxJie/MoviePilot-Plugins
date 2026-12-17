@@ -275,3 +275,13 @@ def test_signed_result_reused_across_refresh(monkeypatch):
     assert http.return_value.get_res.call_count == 1
     assert instance.attendance(None, 1, refresh=True).signed_today is True
     assert http.return_value.get_res.call_count == 1
+
+
+def test_hidden_signed_text_on_secondary_page_is_ignored():
+    html = LOGIN + '<span style="display: none">今日已签到</span><button>签到</button>'
+    assert (
+        checks.parse_attendance_page(
+            html, "2026-12-17", "https://one.invalid/attendance.php"
+        )
+        is False
+    )

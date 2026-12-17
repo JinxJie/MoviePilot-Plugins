@@ -163,7 +163,7 @@ def parse_attendance_page(text: str, today: str = "", url: str = "") -> bool | N
             parent.remove(hidden)
     for hidden in root.xpath("//*[@style]"):
         if re.search(
-            r"(?:display://s*none|visibility://s*hidden)",
+            r"(?:display:\s*none|visibility:\s*hidden)",
             hidden.get("style", ""),
             re.IGNORECASE,
         ):
