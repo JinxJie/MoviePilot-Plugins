@@ -154,17 +154,51 @@ describe('MoviePilot 跨日刷新', () => {
   });
   it('跨日失败不循环，回到前台可重新尝试', async () => {
     const { props, snapshot } = host();
-    snapshot.mockRejectedValueOnce(new Error('offline'));
+    snapshot
+      .mockReset()
+      .mockResolvedValueOnce({ today, sites: [site], next_day_at: midnight })
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValue({ today: tomorrow, sites: [site], next_day_at: next });
     const w = mount(AppPage, { props });
     try {
       await flushPromises();
-      await vi.advanceTimersByTimeAsync(60000);
-      expect(snapshot).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1000);
+      await vi.advanceTimersByTimeAsync(350);
+      await flushPromises();
+      expect(snapshot).toHaveBeenCalledTimes(3);
       expect(w.get('[role="alert"]').text()).toContain('读取失败');
+      await vi.advanceTimersByTimeAsync(60000);
+      expect(snapshot).toHaveBeenCalledTimes(3);
       await visibility(true);
       await visibility(false);
-      expect(snapshot).toHaveBeenCalledTimes(3);
+      await flushPromises();
+      expect(snapshot).toHaveBeenCalledTimes(4);
       expect(w.get('.status-sign').text()).toBe('未签到');
+    } finally {
+      w.unmount();
+    }
+  });
+  it('首次读取失败自动重试，偏好读取失败时仍展示快照', async () => {
+    const { snapshot } = host();
+    snapshot
+      .mockReset()
+      .mockRejectedValueOnce(new Error('aborted'))
+      .mockResolvedValue({ today, sites: [site], next_day_at: midnight });
+    const get = vi.fn(async (path: string) => {
+      if (path.includes('/snapshot?')) return snapshot();
+      if (path.endsWith('/preferences')) throw new Error('offline');
+      if (path.includes('/attendance?')) return { site_id: '1', today, signed_today: true };
+      return { sites: [] };
+    });
+    const w = mount(AppPage, { props: { pluginId: 'Clone', api: { get, put: vi.fn() } } });
+    try {
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(350);
+      await flushPromises();
+      expect(snapshot).toHaveBeenCalledTimes(2);
+      expect(w.find('[role="alert"]').exists()).toBe(false);
+      expect(w.findAll('.si-tile')).toHaveLength(4);
     } finally {
       w.unmount();
     }

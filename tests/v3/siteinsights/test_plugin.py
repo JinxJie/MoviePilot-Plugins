@@ -140,6 +140,26 @@ def test_buckets():
     ] == [1, 1, 2, 2, 2, 1]
 
 
+def test_cached_icon_compacts_large_icons(monkeypatch):
+    import base64
+    from io import BytesIO
+
+    from PIL import Image
+
+    image = Image.effect_noise((64, 64), 80).convert("RGB")
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    raw = base64.b64encode(buffer.getvalue()).decode("ascii")
+    oper = Mock()
+    oper.get_icon_by_domain.return_value = SimpleNamespace(base64=raw)
+    icon = stats.cached_icon(oper, "large.invalid")
+    assert icon.startswith("data:image/webp;base64,")
+    assert len(icon) < len(raw)
+    assert stats.cached_icon(oper, "large.invalid") == icon
+    oper.get_icon_by_domain.return_value = SimpleNamespace(base64="YWJj")
+    assert stats.cached_icon(oper, "small.invalid") == "data:image/png;base64,YWJj"
+
+
 def test_private_collect_and_excluded(monkeypatch):
     oper = Mock()
     oper.list_active.return_value = [

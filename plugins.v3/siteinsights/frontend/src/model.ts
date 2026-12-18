@@ -271,14 +271,24 @@ export function payload<T>(raw: unknown): T {
 }
 export async function load(host: Host, days = 365) {
   const path = `plugin/${host.pluginId}`;
-  const [res, pref] = await Promise.all([
+  const [snap, pref] = await Promise.allSettled([
     host.api.get(`${path}/snapshot?days=${days}`),
     host.api.get(`${path}/preferences`),
   ]);
-  const data = payload<Snapshot>(res),
-    config = payload<Config>(pref);
-  if (!data?.today || !Array.isArray(data.sites) || !config || typeof config !== 'object')
-    throw Error('数据不可用');
+  if (snap.status === 'rejected') throw snap.reason;
+  const data = payload<Snapshot>(snap.value);
+  if (!data?.today || !Array.isArray(data.sites)) throw Error('数据不可用');
+  let rawConfig: unknown = null;
+  if (pref.status === 'fulfilled') {
+    try {
+      rawConfig = payload<Config>(pref.value);
+    } catch {
+      rawConfig = null;
+    }
+  }
+  const config = settings(
+    rawConfig && typeof rawConfig === 'object' ? (rawConfig as Partial<Config>) : {},
+  );
   if (config.privacy) {
     data.sites = data.sites.map((s) => ({
       ...s,

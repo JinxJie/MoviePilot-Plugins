@@ -1,14 +1,19 @@
 """Read-only projection of MoviePilot's daily station snapshots."""
 
+import base64
+import binascii
 import re
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
+from functools import lru_cache
+from io import BytesIO
 from math import isfinite, ulp
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from anyio import NoEventLoopError, from_thread, run
 from app.db.oper.site import SiteOper
+from PIL import Image
 from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_validator
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -379,6 +384,32 @@ def project(
     return site
 
 
+@lru_cache(maxsize=256)
+def _compact_icon(icon: str) -> str:
+    """宿主缓存的 ICO/PNG 站标通常有几十 KB；工作台只展示小图标，压缩后再下发。"""
+    if len(icon) <= 2048:
+        return icon
+    try:
+        _, payload = icon.split(",", 1)
+        raw = base64.b64decode(payload, validate=True)
+        with Image.open(BytesIO(raw)) as source:
+            image = source.convert("RGBA")
+            image.thumbnail((48, 48), Image.Resampling.LANCZOS)
+            output = BytesIO()
+            image.save(output, format="WEBP", quality=82, method=4)
+        compact = base64.b64encode(output.getvalue()).decode("ascii")
+        result = f"data:image/webp;base64,{compact}"
+        return result if len(result) < len(icon) else icon
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        binascii.Error,
+    ):
+        return icon
+
+
 def cached_icon(oper: SiteOper, domain: str) -> str:
     try:
         raw = getattr(oper.get_icon_by_domain(domain), "base64", None)
@@ -403,7 +434,7 @@ def cached_icon(oper: SiteOper, domain: str) -> str:
         re.IGNORECASE,
     ):
         return ""
-    return icon.replace("data:image/ico;", "data:image/x-icon;")
+    return _compact_icon(icon.replace("data:image/ico;", "data:image/x-icon;"))
 
 
 def homepage(raw: Any) -> str:

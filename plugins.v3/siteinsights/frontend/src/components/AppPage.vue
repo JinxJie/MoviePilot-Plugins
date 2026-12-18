@@ -163,17 +163,27 @@ async function refresh(reset = false) {
   loading.value = true;
   error.value = '';
   try {
-    const result = await load(props);
-    if (epoch !== generation) return;
-    data.value = result.data;
-    config.value = result.config;
-    if (reset) {
-      period.value = config.value.days;
-      start.value = range(today.value, 30)[0];
-      end.value = today.value;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const result = await load(props);
+        if (epoch !== generation) return;
+        data.value = result.data;
+        config.value = result.config;
+        if (reset) {
+          period.value = config.value.days;
+          start.value = range(today.value, 30)[0];
+          end.value = today.value;
+        }
+        return;
+      } catch {
+        if (epoch !== generation) return;
+        if (attempt === 0) {
+          await new Promise((resolve) => window.setTimeout(resolve, 350));
+          if (epoch !== generation) return;
+        }
+      }
     }
-  } catch {
-    if (epoch === generation) error.value = '读取失败，请检查管理员权限或稍后重试。';
+    error.value = '读取失败，请检查管理员权限或稍后重试。';
   } finally {
     if (epoch === generation) loading.value = false;
   }
@@ -214,8 +224,6 @@ async function runRefresh(force: boolean, auto = false) {
         return;
       }
       if (!auto) refreshNote.value = status?.message || '刷新完成。';
-      await refresh(!today.value);
-    } else if (auto && status?.message === '数据刚刚已刷新。') {
       await refresh(!today.value);
     } else if (!auto && status?.message) {
       refreshNote.value = status.message;
