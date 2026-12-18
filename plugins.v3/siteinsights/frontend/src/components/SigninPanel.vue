@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import SiteIcon from './SiteIcon.vue';
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
+import SigninDialog from './SigninDialog.vue';
+import SigninMatrix from './SigninMatrix.vue';
+import SigninRows from './SigninRows.vue';
 import {
   type Config,
   type Host,
   type SigninHistory,
-  type SigninSiteHistory,
+  type SigninRowView,
   type SigninStatus,
   type Site,
   payload,
@@ -28,7 +30,7 @@ const busy = ref(false);
 let timer: ReturnType<typeof setTimeout> | undefined;
 
 const running = computed(() => Boolean(status.value?.running));
-const siteMap = computed(() => new Map(props.sites.map((site) => [site.id, site])));
+const dialogTab = ref<'' | 'today' | 'matrix'>('');
 const summary = computed(
   () =>
     history.value?.summary ?? {
@@ -63,7 +65,7 @@ const scheduleText = computed(() => {
 });
 const todayRows = computed(() => {
   const today = history.value?.today || props.today;
-  const rows = (history.value?.sites ?? []).map((item) => {
+  const rows: SigninRowView[] = (history.value?.sites ?? []).map((item) => {
     const signin = (item.signin ?? []).find((record) => record.date === today);
     const login = (item.login ?? []).find((record) => record.date === today);
     let state: 'ok' | 'login' | 'fail' | 'idle' = 'idle';
@@ -117,6 +119,10 @@ async function poll() {
     error.value = '签到状态读取失败，请稍后重试。';
   }
 }
+function openDialog(tab: 'today' | 'matrix') {
+  dialogTab.value = tab;
+}
+
 function normalizeHistory(raw: SigninHistory | null): SigninHistory | null {
   if (!raw || !Array.isArray(raw.sites) || !Array.isArray(raw.dates)) return null;
   return {
@@ -174,20 +180,6 @@ function cleanToday() {
   if (busy.value || running.value || !props.api.post) return;
   if (!window.confirm('清理今日签到与登录缓存，并重新执行全部已选站点？')) return;
   void run('both', true);
-}
-function recordFor(item: SigninSiteHistory, date: string) {
-  return (item.signin ?? []).find((record) => record.date === date);
-}
-function cellClass(item: SigninSiteHistory, date: string) {
-  const record = recordFor(item, date);
-  if (!record) return 'idle';
-  if (record.success) return 'ok';
-  if (record.logged_in) return 'login';
-  return 'fail';
-}
-function cellTitle(item: SigninSiteHistory, date: string, label: string) {
-  const record = recordFor(item, date);
-  return `${item.site} · ${label} · ${record?.status || '未执行'}`;
 }
 function timeText(value: string) {
   if (!value) return '';
@@ -303,6 +295,14 @@ onBeforeUnmount(stop);
         <span class="si-muted">{{
           loading && !history ? '读取中…' : `${todayRows.length} 站`
         }}</span>
+        <button
+          v-if="todayRows.length"
+          type="button"
+          class="si-signin-more"
+          @click="openDialog('today')"
+        >
+          全部 {{ todayRows.length }} 站
+        </button>
       </div>
       <div v-if="!configuredRows && !loading" class="si-empty si-signin-empty">
         尚未配置自动签到站点，请前往「设置 → 自动签到」选择站点与执行周期。
@@ -310,25 +310,7 @@ onBeforeUnmount(stop);
           去设置
         </button>
       </div>
-      <div v-else class="si-signin-list">
-        <div v-for="row in todayRows" :key="row.site_id" class="si-signin-row">
-          <span class="si-signin-site">
-            <SiteIcon
-              v-if="!privacy && siteMap.has(row.site_id)"
-              :site="siteMap.get(row.site_id)!"
-              small
-            />
-            <span class="si-signin-name">{{ row.site }}</span>
-          </span>
-          <span class="si-signin-result" :class="row.state">
-            <i class="si-signin-dot" />
-            <span class="si-signin-result-text">{{ row.message }}</span>
-          </span>
-          <span v-if="row.signin && row.login" class="si-signin-sub">
-            登录：{{ row.login.status }}
-          </span>
-        </div>
-      </div>
+      <SigninRows v-else :rows="todayRows" :sites="sites" :privacy="privacy" scroll />
     </section>
 
     <section class="si-card">
@@ -338,31 +320,27 @@ onBeforeUnmount(stop);
           <i class="si-signin-dot ok" />成功 <i class="si-signin-dot login" />仅登录
           <i class="si-signin-dot fail" />失败 <i class="si-signin-dot idle" />未执行
         </span>
+        <button
+          v-if="history?.sites.length"
+          type="button"
+          class="si-signin-more"
+          @click="openDialog('matrix')"
+        >
+          全部 {{ history.sites.length }} 站
+        </button>
       </div>
-      <div class="si-signin-matrix-wrap">
-        <table class="si-signin-matrix">
-          <thead>
-            <tr>
-              <th>站点</th>
-              <th v-for="day in recentDates" :key="day.date">{{ day.label }}</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="item in history?.sites ?? []" :key="item.site_id">
-              <th scope="row">{{ item.site }}</th>
-              <td v-for="day in recentDates" :key="day.date">
-                <span
-                  class="si-signin-cell"
-                  :class="cellClass(item, day.date)"
-                  :title="cellTitle(item, day.date, day.label)"
-                />
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <p v-if="!history?.sites.length" class="si-muted si-signin-empty">暂无签到历史记录</p>
+      <SigninMatrix :history="history" :dates="recentDates" scroll />
     </section>
+    <SigninDialog
+      v-if="dialogTab"
+      :history="history"
+      :rows="todayRows"
+      :dates="recentDates"
+      :sites="sites"
+      :privacy="privacy"
+      :initial-tab="dialogTab"
+      @close="dialogTab = ''"
+    />
   </div>
 </template>
 

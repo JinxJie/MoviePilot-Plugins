@@ -95,6 +95,7 @@ class RefreshStatus(BaseModel):
     started_at: str = ""
     finished_at: str = ""
     message: str = ""
+    revision: str = ""
 
 
 class ProfileRefresh(BaseModel):

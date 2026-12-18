@@ -150,6 +150,7 @@ export interface LevelInfo {
 }
 export type Profile = { name: string; avatar: string };
 export type Snapshot = {
+  revision?: string;
   today: string;
   next_day_at?: string;
   sites: Site[];
@@ -165,6 +166,7 @@ export interface HostSdk {
 }
 export type RefreshRequest = { site_id?: string; force?: boolean };
 export type RefreshStatus = {
+  revision?: string;
   started: boolean;
   running: boolean;
   total: number;
@@ -209,6 +211,13 @@ export type SigninSiteHistory = {
   signin: SigninDayRecord[];
   login: SigninDayRecord[];
 };
+export type SigninRowView = Omit<SigninSiteHistory, 'signin' | 'login'> & {
+  state: 'ok' | 'login' | 'fail' | 'idle';
+  message: string;
+  signin?: SigninDayRecord;
+  login?: SigninDayRecord;
+};
+
 export type SigninHistory = {
   today: string;
   dates: { date: string; label: string }[];
@@ -319,26 +328,29 @@ export function payload<T>(raw: unknown): T {
   }
   return raw as T;
 }
-export async function load(host: Host, days = 365) {
+export async function load(host: Host, days: number | null = null, current?: Config) {
   const path = `plugin/${host.pluginId}`;
-  const [snap, pref] = await Promise.allSettled([
-    host.api.get(`${path}/snapshot?days=${days}`),
-    host.api.get(`${path}/preferences`),
-  ]);
-  if (snap.status === 'rejected') throw snap.reason;
-  const data = payload<Snapshot>(snap.value);
-  if (!data?.today || !Array.isArray(data.sites)) throw Error('数据不可用');
-  let rawConfig: unknown = null;
-  if (pref.status === 'fulfilled') {
-    try {
-      rawConfig = payload<Config>(pref.value);
-    } catch {
-      rawConfig = null;
+  let config: Config;
+  if (current) {
+    config = settings(current);
+  } else {
+    const [pref] = await Promise.allSettled([host.api.get(`${path}/preferences`)]);
+    let rawConfig: unknown = null;
+    if (pref.status === 'fulfilled') {
+      try {
+        rawConfig = payload<Config>(pref.value);
+      } catch {
+        rawConfig = null;
+      }
     }
+    config = settings(
+      rawConfig && typeof rawConfig === 'object' ? (rawConfig as Partial<Config>) : {},
+    );
   }
-  const config = settings(
-    rawConfig && typeof rawConfig === 'object' ? (rawConfig as Partial<Config>) : {},
-  );
+  const wanted = Math.max(1, Math.min(365, days ?? config.days));
+  const snap = await host.api.get(`${path}/snapshot?days=${wanted}`);
+  const data = payload<Snapshot>(snap);
+  if (!data?.today || !Array.isArray(data.sites)) throw Error('数据不可用');
   if (config.privacy) {
     data.sites = data.sites.map((s) => ({
       ...s,

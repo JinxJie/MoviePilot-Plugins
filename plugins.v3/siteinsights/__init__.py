@@ -82,6 +82,7 @@ from .signin import (
 from .signin import (
     status_of as signin_status_of,
 )
+from .site_requests import site_slot
 from .site_routes import adapter_fingerprint
 from .statistics import (
     CronCheck,
@@ -112,6 +113,10 @@ PROFILE_REFRESH_MINUTES = 60
 HOST_RETRY_MINUTES = 360
 HOST_REFRESH_TIMEOUT = 15
 HOST_REFRESH_MAX_INFLIGHT = REFRESH_WORKERS
+# 前端支持的周期；长周期快照缓存只保留这些周期并限制条目数。
+SNAPSHOT_PERIODS = (1, 7, 30, 365)
+SNAPSHOT_EXTRA_LIMIT = 4
+SNAPSHOT_WAIT_SECONDS = 120.0
 
 
 class SiteInsights(_PluginBase):
@@ -120,7 +125,7 @@ class SiteInsights(_PluginBase):
         "汇总 PT 站点流量、做种与分享率，查看趋势、贡献排行、定期报告和保号提醒。"
     )
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/siteinsights.png?h=6264376a"
-    plugin_version = "3.0.12"
+    plugin_version = "3.0.13"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "siteinsights_"
@@ -147,22 +152,28 @@ class SiteInsights(_PluginBase):
                     f"{self.plugin_name}：签到重试关键词无效，已忽略：{error}"
                 )
                 raw_config["signin_retry_keyword"] = ""
-        self._cfg = Preferences.model_validate(raw_config)
-        self._generation = getattr(self, "_generation", 0) + 1
-        self._lock = Lock()
-        self._retention_lock = getattr(self, "_retention_lock", Lock())
-        self._notice_lock = getattr(self, "_notice_lock", Lock())
-        self._refresh_lock = getattr(self, "_refresh_lock", Lock())
-        self._signin_lock = getattr(self, "_signin_lock", Lock())
-        self._signin_cancel = Event()
-        self._signin_state = SigninStatus()
-        self._refresh_state = RefreshStatus()
-        self._reading_rules: set[str] = set()
-        self._checks = getattr(self, "_checks", AttendanceChecks())
-        self._profile_cache: dict[
-            str, tuple[tuple[str, str, str], float, ProfileInfo]
-        ] = getattr(self, "_profile_cache", {})
-        self._stopped = False
+        self._snapshot_lock = getattr(self, "_snapshot_lock", Lock())
+        self._snapshot_inflight = getattr(self, "_snapshot_inflight", {})
+        # 配置、代次、缓存与代次标记在同一把锁下切换，避免快照请求跨过配置重载。
+        with self._snapshot_lock:
+            self._cfg = Preferences.model_validate(raw_config)
+            self._generation = getattr(self, "_generation", 0) + 1
+            self._snapshot_cache: dict[str, Any] | None = None
+            self._snapshot_epoch = getattr(self, "_snapshot_epoch", 0) + 1
+            self._lock = Lock()
+            self._retention_lock = getattr(self, "_retention_lock", Lock())
+            self._notice_lock = getattr(self, "_notice_lock", Lock())
+            self._refresh_lock = getattr(self, "_refresh_lock", Lock())
+            self._signin_lock = getattr(self, "_signin_lock", Lock())
+            self._signin_cancel = Event()
+            self._signin_state = SigninStatus()
+            self._refresh_state = RefreshStatus()
+            self._reading_rules: set[str] = set()
+            self._checks = getattr(self, "_checks", AttendanceChecks())
+            self._profile_cache: dict[
+                str, tuple[tuple[str, str, str], float, ProfileInfo]
+            ] = getattr(self, "_profile_cache", {})
+            self._stopped = False
 
     def get_state(self) -> bool:
         return not getattr(self, "_stopped", True) and (
@@ -302,7 +313,10 @@ class SiteInsights(_PluginBase):
         try:
             site = SiteOper().get(site_id)
             if site and site.is_active and site.domain:
-                self._checks.check(site, result, refresh, self._cfg.use_system_proxy)
+                with site_slot():
+                    self._checks.check(
+                        site, result, refresh, self._cfg.use_system_proxy
+                    )
             else:
                 result.state, result.message = "unreachable", "站点不可用或已停用"
         except (SQLAlchemyError, RuntimeError, AttributeError, TypeError, ValueError):
@@ -310,12 +324,47 @@ class SiteInsights(_PluginBase):
             return result
         return result
 
-    def snapshot(
-        self, _: Admin, days: Annotated[int, Query(ge=1, le=365)] = 365
-    ) -> Snapshot:
-        cfg = self._cfg
-        result = collect(cfg, days)
+    def _cached_snapshot(
+        self, _: Admin, cfg: Preferences, days: int
+    ) -> Snapshot | None:
+        cached = getattr(self, "_snapshot_cache", None)
+        if not cached or cached.get("generation") != self._generation:
+            return None
+        if cached.get("today") != plugin_now().date().isoformat():
+            return None
+        snapshot = cached.get("snapshot")
+        if not isinstance(snapshot, Snapshot):
+            return None
+        cached_days = int(cached.get("days") or 365)
+        if days > cached_days:
+            return None
+        result = snapshot.model_copy()
+        if days < cached_days:
+            result.sites = [
+                site.model_copy(update={"history": site.history[-days:]})
+                for site in snapshot.sites
+            ]
         result.profile = viewer(_, cfg)
+        result.revision = str(cached.get("revision") or "")
+        return result
+
+    def _cache_snapshot(self, cfg: Preferences, revision: str) -> None:
+        if self._stopped:
+            return
+        now = plugin_now()
+        days = min(30, max(7, int(getattr(cfg, "days", 7) or 7)))
+        try:
+            result = collect(cfg, days, now)
+        except (
+            SQLAlchemyError,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            OverflowError,
+            AttributeError,
+        ) as error:
+            logger.warning(f"{self.plugin_name}：刷新后生成缓存快照失败：{error}")
+            return
         self._supplement_signins(result)
         if cfg.retention:
             with self._retention_lock:
@@ -325,7 +374,236 @@ class SiteInsights(_PluginBase):
             for entry in result.sites:
                 if entry.retention is not None:
                     entry.retention.official = None
-        return result
+        result.revision = revision
+        with self._snapshot_lock:
+            if self._stopped or cfg is not self._cfg:
+                return
+            self._snapshot_cache = {
+                "today": now.date().isoformat(),
+                "generation": self._generation,
+                "days": days,
+                "revision": revision,
+                "snapshot": result,
+                "extra": {},
+            }
+            self._snapshot_epoch = getattr(self, "_snapshot_epoch", 0) + 1
+
+    def _update_cached_site(
+        self, cfg: Preferences, site_id: str, revision: str
+    ) -> None:
+        cached = getattr(self, "_snapshot_cache", None)
+        if (
+            not cached
+            or cached.get("generation") != self._generation
+            or cached.get("today") != plugin_now().date().isoformat()
+            or not isinstance(cached.get("snapshot"), Snapshot)
+        ):
+            # 没有可复用缓存时下一页读取时再收集，不为单站刷新重建全年快照。
+            with self._snapshot_lock:
+                if getattr(self, "_snapshot_cache", None) is cached:
+                    self._snapshot_cache = None
+                    self._snapshot_epoch = getattr(self, "_snapshot_epoch", 0) + 1
+            return
+        snapshot = cached["snapshot"]
+        current = next((site for site in snapshot.sites if site.id == site_id), None)
+        days = int(cached.get("days") or 7)
+        try:
+            fresh = collect_site(cfg, int(site_id), days, plugin_now())
+        except (
+            SQLAlchemyError,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            OverflowError,
+            AttributeError,
+        ):
+            fresh = None
+        invalid = (
+            fresh is None
+            or not fresh.history
+            or any(
+                marker in alert
+                for alert in fresh.alerts
+                for marker in ("读取站点快照失败", "暂无有效快照")
+            )
+        )
+        if not invalid and current is not None:
+            merged = current.model_copy()
+            for field in (
+                "history",
+                "updated",
+                "username",
+                "level",
+                "joined",
+                "scarcity",
+                "alerts",
+            ):
+                value = getattr(fresh, field)
+                if value or field in {"history", "updated", "scarcity", "alerts"}:
+                    setattr(merged, field, value)
+            for field in (
+                "_userid",
+                "_username",
+                "_account",
+                "_domain",
+                "_policy_key",
+                "_retention_level",
+                "_zero_since",
+                "_community_levels",
+            ):
+                value = getattr(fresh, field, None)
+                if value:
+                    setattr(merged, field, value)
+            single = Snapshot(today=snapshot.today, sites=[merged])
+            self._supplement_signins(single)
+            if cfg.retention:
+                with self._retention_lock:
+                    if cfg is self._cfg and not self._stopped:
+                        self._apply_retention(single, cfg)
+            if cfg.privacy and single.sites[0].retention is not None:
+                single.sites[0].retention.official = None
+            snapshot.sites = [
+                single.sites[0] if site.id == site_id else site
+                for site in snapshot.sites
+            ]
+        with self._snapshot_lock:
+            if (
+                self._stopped
+                or cfg is not self._cfg
+                or getattr(self, "_snapshot_cache", None) is not cached
+            ):
+                return
+            # 更换缓存对象并推进代次，使在途长周期结果不能写回过期 extra。
+            self._snapshot_cache = {**cached, "revision": revision, "extra": {}}
+            self._snapshot_epoch = getattr(self, "_snapshot_epoch", 0) + 1
+
+    def _snapshot_extra(self) -> dict[int, Snapshot] | None:
+        raw = getattr(self, "_snapshot_cache", None)
+        if (
+            not isinstance(raw, dict)
+            or raw.get("generation") != self._generation
+            or raw.get("today") != plugin_now().date().isoformat()
+            or not isinstance(raw.get("extra"), dict)
+        ):
+            return None
+        return raw["extra"]
+
+    def _remember_extra(
+        self,
+        cfg: Preferences,
+        days: int,
+        result: Snapshot,
+        generation: int,
+        today: str,
+        epoch: int,
+        previous: dict[str, Any] | None,
+    ) -> None:
+        # 只缓存界面支持的周期，避免任意 days 请求留下多份重叠快照。
+        if days not in SNAPSHOT_PERIODS:
+            return
+        with self._snapshot_lock:
+            if (
+                self._stopped
+                or cfg is not self._cfg
+                or self._generation != generation
+                or getattr(self, "_snapshot_epoch", 0) != epoch
+                or plugin_now().date().isoformat() != today
+            ):
+                return
+            raw = getattr(self, "_snapshot_cache", None)
+            if (
+                raw is not previous
+                and isinstance(raw, dict)
+                and raw.get("snapshot") is not None
+            ):
+                # 收集期间已完成刷新，不把旧结果写入新缓存。
+                return
+            if not (
+                isinstance(raw, dict)
+                and raw.get("generation") == generation
+                and raw.get("today") == today
+                and isinstance(raw.get("extra"), dict)
+            ):
+                raw = {
+                    "today": today,
+                    "generation": generation,
+                    "days": 0,
+                    "revision": "",
+                    "snapshot": None,
+                    "extra": {},
+                }
+                self._snapshot_cache = raw
+            extra = raw["extra"]
+            extra.pop(days, None)
+            extra[days] = result.model_copy()
+            while len(extra) > SNAPSHOT_EXTRA_LIMIT:
+                extra.pop(next(iter(extra)))
+
+    def snapshot(
+        self, _: Admin, days: Annotated[int, Query(ge=1, le=365)] = 365
+    ) -> Snapshot:
+        while True:
+            with self._snapshot_lock:
+                # 配置、进度与缓存代次在同一锁下读取，避免跨配置重载使用旧配置。
+                cfg = self._cfg
+                cached = self._cached_snapshot(_, cfg, days)
+                if cached is not None:
+                    return cached
+                extra = self._snapshot_extra()
+                if extra is not None and days in extra:
+                    stored = extra.pop(days)
+                    extra[days] = stored
+                    raw = getattr(self, "_snapshot_cache", None) or {}
+                    result = stored.model_copy()
+                    result.profile = viewer(_, cfg)
+                    result.revision = str(raw.get("revision") or "")
+                    return result
+                generation = self._generation
+                epoch = getattr(self, "_snapshot_epoch", 0)
+                today = plugin_now().date().isoformat()
+                key = (generation, days)
+                inflight = self._snapshot_inflight.get(key)
+                if inflight is None:
+                    event = Event()
+                    self._snapshot_inflight[key] = event
+                    previous = getattr(self, "_snapshot_cache", None)
+                    leader = True
+                else:
+                    event = inflight
+                    leader = False
+            if leader:
+                break
+            # 合并同一周期的并发未命中：持续等待在途收集完成，超时只复核状态，
+            # 不重复 collect；配置已重载或换用新在途请求时回到循环起点重试。
+            while not event.wait(SNAPSHOT_WAIT_SECONDS):
+                with self._snapshot_lock:
+                    if (
+                        self._generation != generation
+                        or self._snapshot_inflight.get(key) is not event
+                    ):
+                        break
+        try:
+            result = collect(cfg, days)
+            result.profile = viewer(_, cfg)
+            self._supplement_signins(result)
+            if cfg.retention:
+                with self._retention_lock:
+                    if cfg is self._cfg and not self._stopped:
+                        self._apply_retention(result, cfg)
+            if cfg.privacy:
+                for entry in result.sites:
+                    if entry.retention is not None:
+                        entry.retention.official = None
+            if leader:
+                self._remember_extra(
+                    cfg, days, result, generation, today, epoch, previous
+                )
+            return result
+        finally:
+            if leader:
+                with self._snapshot_lock:
+                    self._snapshot_inflight.pop(key, None)
+                    event.set()
 
     def _supplement_signins(self, result: Snapshot) -> Snapshot:
         if all(site.signed_today is not None for site in result.sites):
@@ -692,9 +970,10 @@ class SiteInsights(_PluginBase):
         site = next((s for s in data.sites if s.id == body.site_id), None)
         if not site:
             return Saved(message="站点不在统计范围内。")
-        return self._update_rules(
-            site, cfg, date.fromisoformat(data.today), force=not body.automatic
-        )
+        with site_slot():
+            return self._update_rules(
+                site, cfg, date.fromisoformat(data.today), force=not body.automatic
+            )
 
     def _update_rules(
         self, site: Site, cfg: Preferences, today: date, *, force: bool = False
@@ -931,8 +1210,9 @@ class SiteInsights(_PluginBase):
         site_id: Annotated[int, Query(gt=0, le=2**63 - 1)],
         refresh: bool = False,
     ) -> LevelInfo:
-        """优先返回刷新时预加载的等级信息，强制刷新时重新读取。"""
-        return self._load_level(site_id, refresh)
+        """按需读取等级信息，与其余站点请求共享并发预算。"""
+        with site_slot():
+            return self._load_level(site_id, refresh)
 
     def _load_level(self, site_id: int, refresh: bool) -> LevelInfo:
         now = plugin_now()
@@ -1374,9 +1654,10 @@ class SiteInsights(_PluginBase):
         rule = cfg.retention_rules.get(site.id)
         if rule is not None and not rule.enabled:
             return ProfileRefresh(message="该站保号监控已暂停。")
-        result = self._read_site_profile(
-            site.id, site._userid, site._username, date.fromisoformat(data.today)
-        )
+        with site_slot():
+            result = self._read_site_profile(
+                site.id, site._userid, site._username, date.fromisoformat(data.today)
+            )
         if result.day is None:
             return ProfileRefresh(message=result.message or MESSAGE_UNAVAILABLE)
         checked_at = now.isoformat(timespec="seconds")
@@ -1495,17 +1776,27 @@ class SiteInsights(_PluginBase):
                     key="refresh-state",
                     value={"auto_at": now.isoformat(timespec="seconds")},
                 )
+            names = {
+                str(site.id): str(getattr(site, "name", "") or site.id)
+                for site in self._active_sites()
+                if getattr(site, "id", None) is not None
+            }
             Thread(
                 target=self._run_refresh,
                 args=(ids, cfg, generation),
-                kwargs={"fresh_profile": body.site_id is not None},
+                kwargs={
+                    "fresh_profile": body.site_id is not None,
+                    "single_site": body.site_id is not None,
+                    "names": names,
+                },
                 daemon=True,
             ).start()
             return self._refresh_state.model_copy(deep=True)
 
-    def _refresh_targets(self, cfg: Preferences, site_id: str | None) -> list[str]:
+    @staticmethod
+    def _active_sites() -> list[Any]:
         try:
-            active = sorted(SiteOper().list_active(), key=lambda s: s.id)
+            return sorted(SiteOper().list_active(), key=lambda s: s.id)
         except (
             SQLAlchemyError,
             RuntimeError,
@@ -1514,6 +1805,9 @@ class SiteInsights(_PluginBase):
             ValueError,
         ):
             return []
+
+    def _refresh_targets(self, cfg: Preferences, site_id: str | None) -> list[str]:
+        active = self._active_sites()
         return [
             str(site.id)
             for site in active
@@ -1530,23 +1824,11 @@ class SiteInsights(_PluginBase):
         generation: int,
         *,
         fresh_profile: bool = False,
+        single_site: bool = False,
+        names: dict[str, str] | None = None,
     ) -> None:
         indexes = {site_id: index for index, site_id in enumerate(ids, 1)}
-        names: dict[str, str] = {}
-        try:
-            names = {
-                str(site.id): str(getattr(site, "name", "") or site.id)
-                for site in SiteOper().list_active()
-                if getattr(site, "id", None) is not None
-            }
-        except (
-            SQLAlchemyError,
-            RuntimeError,
-            AttributeError,
-            TypeError,
-            ValueError,
-        ):
-            names = {}
+        names = names if isinstance(names, dict) else {}
 
         def work(site_id: str) -> bool:
             with self._refresh_lock:
@@ -1595,6 +1877,15 @@ class SiteInsights(_PluginBase):
                         if failed
                         else f"刷新完成：{self._refresh_state.total} 站"
                     )
+        if generation == self._generation and not self._stopped:
+            revision = plugin_now().isoformat(timespec="seconds")
+            if single_site and ids:
+                self._update_cached_site(cfg, ids[0], revision)
+            else:
+                self._cache_snapshot(cfg, revision)
+            with self._refresh_lock:
+                if generation == self._generation:
+                    self._refresh_state.revision = revision
 
     def _host_refresh_bounded(self, site_id: str) -> bool:
         """限制宿主用户数据刷新等待时间，避免个别慢站点拖住整轮刷新。
@@ -1614,7 +1905,8 @@ class SiteInsights(_PluginBase):
 
         def run() -> None:
             try:
-                result["ok"] = self._refresh_host_userdata(site_id, cancel)
+                with site_slot():
+                    result["ok"] = self._refresh_host_userdata(site_id, cancel)
             finally:
                 with self._host_lock:
                     if self._host_inflight.get(site_id) is cancel:
@@ -1799,7 +2091,13 @@ class SiteInsights(_PluginBase):
             return False
         ok = True
         # 站点会在任意带 Cookie 的访问后刷新「最近动向」，必须先读取个人中心再刷新宿主数据。
-        if cfg.retention and site._account and site._userid and site._policy_key:
+        if (
+            fresh_profile
+            and cfg.retention
+            and site._account
+            and site._userid
+            and site._policy_key
+        ):
             rule = cfg.retention_rules.get(site.id)
             if (
                 (rule is None or rule.enabled)
@@ -1865,9 +2163,10 @@ class SiteInsights(_PluginBase):
             host = SiteOper().get(int(site_id))
             if host and host.is_active and host.domain:
                 attendance = Attendance(site_id=str(site_id), today=today.isoformat())
-                self._checks.check(
-                    host, attendance, fresh_profile, cfg.use_system_proxy
-                )
+                with site_slot():
+                    self._checks.check(
+                        host, attendance, fresh_profile, cfg.use_system_proxy
+                    )
         except (
             SQLAlchemyError,
             RuntimeError,
@@ -1876,23 +2175,7 @@ class SiteInsights(_PluginBase):
             ValueError,
         ):
             pass
-        if cfg.retention and not self._stopped and generation == self._generation:
-            try:
-                fresh = collect_site(cfg, int(site_id), 1, plugin_now())
-                if fresh and fresh._policy_key:
-                    self._update_rules(fresh, cfg, today)
-            except (
-                SQLAlchemyError,
-                RuntimeError,
-                AttributeError,
-                TypeError,
-                ValueError,
-                OSError,
-                OverflowError,
-            ):
-                pass
-        if host_refresh:
-            self._preload_level(site_id)
+        # 站规与等级抓取不阻塞核心快照刷新：按需求由详情接口/提醒任务读取。
         return ok
 
     def _refresh_sites_sync(
@@ -1920,6 +2203,21 @@ class SiteInsights(_PluginBase):
         now = plugin_now()
         data = collect(cfg, 1, now)
         ids = [site.id for site in data.sites]
+        if ids:
+            # 保号提醒为低频任务，站规在此按需补抓，不阻塞日常刷新主流程。
+            for site in data.sites:
+                try:
+                    self._update_rules(site, cfg, now.date())
+                except (
+                    SQLAlchemyError,
+                    RuntimeError,
+                    AttributeError,
+                    TypeError,
+                    ValueError,
+                    OSError,
+                    OverflowError,
+                ):
+                    pass
         if ids:
             # 推送前刷新站点数据与最近动向，确保判断基于最新快照。
             self._refresh_sites_sync(

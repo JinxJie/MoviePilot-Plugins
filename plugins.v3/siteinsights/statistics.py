@@ -209,6 +209,7 @@ class Snapshot(BaseModel):
     next_day_at: str = ""
     sites: list[Site]
     profile: Profile | None = None
+    revision: str = ""
 
 
 def number(value: Any) -> float | None:
@@ -345,6 +346,19 @@ def alerts(
             site.alerts.append(f"{label}下降 {-change / (total - change):.0%}")
 
 
+def _row_time(row: Any, now: datetime) -> datetime | None:
+    try:
+        timestamp = datetime.fromisoformat(f"{row.updated_day} {row.updated_time}")
+        # SiteOper 保存进程本地时间，先换算再按调度时区归并。
+        if now.tzinfo is not None:
+            timestamp = timestamp.astimezone(now.tzinfo)
+    except (ValueError, OverflowError, OSError):
+        return None
+    if timestamp.date() > now.date():
+        return None
+    return timestamp
+
+
 def project(
     site: Site, rows: list[Any], cfg: Preferences, now: datetime, days: int
 ) -> Site:
@@ -357,22 +371,47 @@ def project(
     last_time = now
     last_error = ""
     by_date: dict[str, Any] = {}
-    for row in sorted(
-        rows, key=lambda r: (r.updated_day or "", r.updated_time or "", r.id or 0)
+    cutoff_text = cutoff.isoformat()
+    recent_rows = [
+        row for row in rows if str(getattr(row, "updated_day", "") or "") >= cutoff_text
+    ]
+    fallback_success = None
+    if not recent_rows:
+        # 全部记录都早于窗口时仍需保留最新一条用于账号、等级与最近更新提示。
+        recent_rows = list(rows)
+    elif not any(
+        not row.err_msg and row.userid and _row_time(row, now) is not None
+        for row in recent_rows
     ):
-        try:
-            timestamp = datetime.fromisoformat(f"{row.updated_day} {row.updated_time}")
-            # SiteOper 保存进程本地时间，先换算再按调度时区归并。
-            if now.tzinfo is not None:
-                timestamp = timestamp.astimezone(now.tzinfo)
-        except (ValueError, OverflowError, OSError):
-            continue
-        if timestamp.date() > now.date():
+        # 窗口内只有失败记录（或时间戳无效、位于未来）时，
+        # 补回窗口外最近一次时间戳有效的成功记录，避免丢失账号与历史。
+        older_success = []
+        for row in rows:
+            if (
+                str(getattr(row, "updated_day", "") or "") < cutoff_text
+                and not row.err_msg
+                and row.userid
+            ):
+                stamp = _row_time(row, now)
+                if stamp is not None:
+                    older_success.append((stamp, row))
+        if older_success:
+            fallback_success = max(
+                older_success, key=lambda item: (item[0], item[1].id or 0)
+            )[1]
+            recent_rows = [*recent_rows, fallback_success]
+    for row in sorted(
+        recent_rows,
+        key=lambda r: (r.updated_day or "", r.updated_time or "", r.id or 0),
+    ):
+        timestamp = _row_time(row, now)
+        if timestamp is None:
             continue
         if row.err_msg or not row.userid:
             last_error = "最近采集失败"
             continue
-        last_error = ""
+        if row is not fallback_success:
+            last_error = ""
         if last and row.userid != last.userid:
             by_date.clear()
         last = row

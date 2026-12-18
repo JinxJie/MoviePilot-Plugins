@@ -150,3 +150,28 @@ describe('签到入口联动', () => {
     }
   });
 });
+
+describe('签到记录浏览', () => {
+  it('卡片全部按钮打开弹窗并切换今日结果与近七天矩阵', async () => {
+    const { w } = mountPanel();
+    try {
+      await flushPromises();
+      const more = w.findAll('.si-signin-more');
+      expect(more.map((button) => button.text())).toEqual(['全部 1 站', '全部 1 站']);
+      await more[0].trigger('click');
+      await flushPromises();
+      const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement;
+      expect(dialog.textContent).toContain('今日签到结果');
+      expect(dialog.textContent).toContain('签到成功，获得 10 魔力');
+      const tabs = Array.from(
+        dialog.querySelectorAll('.si-signin-dialog-tabs button'),
+      ) as HTMLButtonElement[];
+      tabs[1].click();
+      await flushPromises();
+      expect(document.body.querySelector('[role="dialog"]')?.textContent).toContain('近 7 天签到');
+      expect(document.body.querySelectorAll('.si-signin-cell').length).toBeGreaterThan(0);
+    } finally {
+      w.unmount();
+    }
+  });
+});

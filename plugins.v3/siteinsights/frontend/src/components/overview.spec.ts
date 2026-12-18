@@ -150,6 +150,8 @@ describe('站点总览', () => {
     const app = await render(false, {}, rows);
     try {
       await app.get('.si-status .si-row > button').trigger('click');
+      await flushPromises();
+      await flushPromises();
       const dialog = app.get('[role="dialog"]');
       expect(dialog.text()).toContain('站点状态');
       expect(dialog.findAll('.status-row:not(.status-head)')).toHaveLength(7);
@@ -160,6 +162,7 @@ describe('站点总览', () => {
       expect(dialog.findAll('.status-row:not(.status-head)')).toHaveLength(1);
       expect(dialog.text()).toContain('显示 1 / 1 站');
       await dialog.get('button[aria-label="关闭站点状态"]').trigger('click');
+      await flushPromises();
       expect(app.find('[role="dialog"]').exists()).toBe(false);
       expect(app.get('.si-root').classes()).not.toContain('si-dialog-open');
     } finally {
@@ -533,6 +536,8 @@ describe('站点总览', () => {
       expect(w.get('.si-ranking').findAll('.si-rank')).toHaveLength(5);
       expect(w.find('[role="dialog"]').exists()).toBe(false);
       await w.get('.si-ranking .si-more').trigger('click');
+      await flushPromises();
+      await flushPromises();
       const dialog = w.get('[role="dialog"]');
       expect(dialog.text()).toContain('全部站点排行');
       expect(dialog.text()).toContain('上传量');
@@ -540,6 +545,7 @@ describe('站点总览', () => {
       expect(w.get('.si-ranking').findAll('.si-rank')).toHaveLength(5);
       expect(w.get('.si-root').classes()).toContain('si-dialog-open');
       await dialog.get('button[aria-label="关闭站点排行"]').trigger('click');
+      await flushPromises();
       expect(w.find('[role="dialog"]').exists()).toBe(false);
       expect(w.get('.si-root').classes()).not.toContain('si-dialog-open');
     } finally {
@@ -563,6 +569,8 @@ describe('站点总览', () => {
     });
     try {
       await w.get('.si-ranking .si-more').trigger('click');
+      await flushPromises();
+      await flushPromises();
       const dialog = () => w.get('[role="dialog"]');
       expect(dialog().findAll('.si-rank')).toHaveLength(6);
       const filter = dialog().get('select[aria-label="筛选排行"]');
@@ -648,11 +656,14 @@ describe('站点总览', () => {
       expect(panel.findAll('.si-legend .si-analysis-row')).toHaveLength(9);
       expect(panel.text()).toContain('其他 2 站');
       await panel.get('.si-more').trigger('click');
+      await flushPromises();
+      await flushPromises();
       const dialog = w.get('[role="dialog"]');
       expect(dialog.text()).toContain('流量占比');
       expect(dialog.findAll('.si-legend .si-analysis-row')).toHaveLength(10);
       expect(dialog.text()).not.toContain('其他');
       await dialog.get('button[aria-label="关闭流量占比"]').trigger('click');
+      await flushPromises();
       expect(w.find('[role="dialog"]').exists()).toBe(false);
     } finally {
       w.unmount();
@@ -694,6 +705,7 @@ describe('站点总览', () => {
     try {
       expect(w.text()).not.toContain('Alex');
       await w.findAll('nav button')[3].trigger('click');
+      await flushPromises();
       const input = w.get('[aria-label="全局搜索"]');
       await input.setValue('未知站');
       expect(w.text()).toContain('没有匹配');

@@ -3,6 +3,7 @@ import SiteIcon from './SiteIcon.vue';
 import SiteRow from './SiteRow.vue';
 import {
   computed,
+  defineAsyncComponent,
   getCurrentInstance,
   provide,
   ref,
@@ -37,22 +38,22 @@ import Trend from './Trend.vue';
 import SharePanel from './SharePanel.vue';
 import SiteStatus from './SiteStatus.vue';
 import InsightCard from './InsightCard.vue';
-import InsightDialog from './InsightDialog.vue';
 import LimitRules from './LimitRules.vue';
-import LimitRulesDialog from './LimitRulesDialog.vue';
 import SiteRuleExcerpts from './SiteRuleExcerpts.vue';
 import RetentionDetail from './RetentionDetail.vue';
 import Masthead from './Masthead.vue';
-import Analysis from './Analysis.vue';
+import LevelDialog from './LevelDialog.vue';
+import LimitRulesDialog from './LimitRulesDialog.vue';
+import InsightDialog from './InsightDialog.vue';
+import StatusDialog from './StatusDialog.vue';
+import ShareDialog from './ShareDialog.vue';
+import RankingDialog from './RankingDialog.vue';
+import ConfigPage from './Config.vue';
 import Summary from './Summary.vue';
 import Directory from './Directory.vue';
-import ConfigPage from './Config.vue';
-import RankingDialog from './RankingDialog.vue';
-import ShareDialog from './ShareDialog.vue';
-import StatusDialog from './StatusDialog.vue';
-import LevelDialog from './LevelDialog.vue';
-import SigninPanel from './SigninPanel.vue';
 import '../styles.css';
+const Analysis = defineAsyncComponent(() => import('./Analysis.vue'));
+const SigninPanel = defineAsyncComponent(() => import('./SigninPanel.vue'));
 const props = defineProps<Host>();
 const emit = defineEmits<{ close: [] }>();
 const canClose = typeof getCurrentInstance()?.vnode.props?.onClose === 'function';
@@ -160,22 +161,39 @@ const insight = computed(() => {
   return `${valid.length} 站连续有记录，上传量比前 ${span} 天${change === 0 ? '持平' : `${change > 0 ? '增加' : '减少'} ${(Math.abs(change) * 100).toFixed(1)}%`}。`;
 });
 let generation = 0;
-async function refresh(reset = false) {
+let historyToken = 0;
+let historyPending = 0;
+const historyDays = ref(7);
+const configLoaded = ref(false);
+function invalidateHistory() {
+  // 让在途历史请求失效；整体刷新或切换实例时同时回到默认周期。
+  historyToken++;
+  historyPending = 0;
+  historyDays.value = 7;
+}
+async function refresh(reset = false, days = historyDays.value) {
   const epoch = ++generation;
+  invalidateHistory();
   loading.value = true;
   error.value = '';
   try {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const result = await load(props);
+        const result = await load(props, days, configLoaded.value ? config.value : undefined);
         if (epoch !== generation) return;
         data.value = result.data;
         config.value = result.config;
+        configLoaded.value = true;
+        // 数据整体替换后，在途历史结果不再合并，按当前周期重新补全。
+        historyToken++;
+        historyPending = 0;
+        historyDays.value = days;
         if (reset) {
           period.value = config.value.days;
           start.value = range(today.value, 30)[0];
           end.value = today.value;
         }
+        void ensureHistory(period.value || 365);
         return;
       } catch {
         if (epoch !== generation) return;
@@ -190,6 +208,35 @@ async function refresh(reset = false) {
     if (epoch === generation) loading.value = false;
   }
 }
+async function ensureHistory(days: number) {
+  const target = Math.max(7, Math.min(365, days || 365));
+  if (!today.value || target <= historyDays.value) return;
+  if (historyPending >= target) return;
+  const token = ++historyToken;
+  const epoch = generation;
+  const pluginId = props.pluginId;
+  historyPending = target;
+  try {
+    const result = await load(props, target, configLoaded.value ? config.value : undefined);
+    if (!alive || token !== historyToken || epoch !== generation || props.pluginId !== pluginId)
+      return;
+    const fresh = new Map(result.data.sites.map((site) => [site.id, site]));
+    data.value = {
+      ...data.value,
+      sites: data.value.sites.map((site) => {
+        const updated = fresh.get(site.id);
+        return updated ? { ...site, history: updated.history } : site;
+      }),
+      revision: result.data.revision || data.value.revision,
+    };
+    historyDays.value = target;
+  } catch {
+    // 历史补全失败时保留当前周期的数据，用户切换周期可再次触发。
+  } finally {
+    if (token === historyToken) historyPending = 0;
+  }
+}
+
 async function runRefresh(force: boolean, auto = false) {
   if (!props.api.post) {
     if (!auto) requestRefresh();
@@ -226,6 +273,7 @@ async function runRefresh(force: boolean, auto = false) {
         return;
       }
       if (!auto) refreshNote.value = status?.message || '刷新完成。';
+      if (status?.revision && status.revision === data.value.revision) return;
       await refresh(!today.value);
     } else if (!auto && status?.message) {
       refreshNote.value = status.message;
@@ -278,6 +326,8 @@ function open(id: string) {
 }
 watch([period, start, end], () => {
   if (!days.value.includes(selected.value)) selected.value = '';
+  const wanted = period.value || 365;
+  if (wanted > historyDays.value) void ensureHistory(wanted);
 });
 watch(metric, (m) => {
   if (!site.value && m !== 'bonus' && m !== 'both') rankBy.value = m;
@@ -330,12 +380,14 @@ watch(
   () => {
     generation++;
     refreshToken++;
+    invalidateHistory();
     refreshing.value = false;
     refreshProgress.value = null;
     refreshNote.value = '';
     loading.value = false;
     data.value = { today: '', sites: [] };
     config.value = settings();
+    configLoaded.value = false;
     navigate('总览');
     requestRefresh();
     autoRefresh();
@@ -353,6 +405,8 @@ onActivated(() => {
 onDeactivated(() => {
   alive = false;
   refreshToken++;
+  historyToken++;
+  historyPending = 0;
   refreshing.value = false;
   refreshProgress.value = null;
   generation++;
@@ -368,6 +422,8 @@ onDeactivated(() => {
 onBeforeUnmount(() => {
   alive = false;
   refreshToken++;
+  historyToken++;
+  historyPending = 0;
   generation++;
   rankDialog.value = false;
   shareDialog.value = false;

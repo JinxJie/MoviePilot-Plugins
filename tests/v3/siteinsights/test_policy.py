@@ -316,12 +316,14 @@ def test_default_collection_without_notifications_and_manual_refresh(
     run(instance)
     run(instance)
     read.assert_called_once()
+    instance._snapshot_cache = None
     status = instance.snapshot(None).sites[0].retention
     assert status.state == "pending" and status.official.normal_days == 60
     assert not instance.refresh_login(None, REQUEST).saved
     read.assert_called_once()
     read.return_value = None
     assert not instance.refresh_rules(None, REQUEST).saved
+    instance._snapshot_cache = None
     status = instance.snapshot(None).sites[0].retention
     assert status.official.normal_days == 60 and "读取失败" in status.policy_note
     assert "retention-dates" not in store
@@ -332,6 +334,7 @@ def test_default_collection_without_notifications_and_manual_refresh(
     )
     read.return_value = Official(normal_days=14)
     run(instance)
+    instance._snapshot_cache = None
     status = instance.snapshot(None).sites[0].retention
     assert status.official.normal_days == 14 and "变更" in status.policy_note
     instance.post_message.assert_not_called()
@@ -361,9 +364,11 @@ def test_account_isolated_profile_and_zero_notice(runtime):
     assert instance._read_site_profile.call_count == 2
     assert instance.snapshot(None).sites[0].retention.state == "overdue"
     site._account = "changed"
+    instance._snapshot_cache = None
     status = instance.snapshot(None).sites[0].retention
     assert status.state == "pending" and status.elapsed is None and not status.last
     site._policy_key = fingerprint(site.id, "other.invalid")
+    instance._snapshot_cache = None
     assert instance.snapshot(None).sites[0].retention.official is None
 
 

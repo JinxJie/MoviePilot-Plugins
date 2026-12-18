@@ -489,6 +489,7 @@ def test_profile_is_only_date_source_and_refresh_persists(monkeypatch):
     assert record["profile"] == "2026-12-10"
     assert "manual" not in record and "signin" not in record
 
+    instance._snapshot_cache = None
     after = instance.snapshot(None).sites[0].retention
     assert after.source == "站点个人中心"
     assert after.state == "ok" and after.elapsed == 4 and after.threshold == 20

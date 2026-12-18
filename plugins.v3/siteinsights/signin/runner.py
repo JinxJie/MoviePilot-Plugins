@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 
 from ..clock import plugin_now
+from ..site_requests import site_slot
 from . import sites as sites_package
 from .compat import PlaywrightHelper, secure_url, under_challenge
 from .result import (
@@ -607,7 +608,8 @@ def _run_mode(
         if not _valid(plugin, generation, cancel):
             return SiteResult(str(site_info.get("name") or ""), "任务已取消", False)
         try:
-            return worker(site_info)
+            with site_slot():
+                return worker(site_info)
         except Exception as error:  # noqa: BLE001
             logger.warning(f"{site_info.get('name')} 任务异常：{error}")
             return SiteResult(

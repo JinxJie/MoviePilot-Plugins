@@ -419,8 +419,10 @@ def test_signin_result_uses_today_and_site_id(monkeypatch):
     ]
     for unavailable in [None, {"results": []}, {"do": [0, 1]}]:
         read.return_value = unavailable
+        instance._snapshot_cache = None
         assert all(s.signed_today is None for s in instance.snapshot(None).sites)
     read.side_effect = RuntimeError("read failed")
+    instance._snapshot_cache = None
     assert all(s.signed_today is None for s in instance.snapshot(None).sites)
 
 
@@ -464,4 +466,63 @@ def test_access_snapshot_uses_host_statistics(monkeypatch):
     assert sites[0]["checked_at"] == expected.strftime("%Y-%m-%d %H:%M:%S")
     assert sites[2]["checked_at"] == ""
     del oper.async_list_statistics
+    instance._snapshot_cache = None
     assert client.get("/snapshot").json()["sites"][0]["reachable"] is None
+
+
+def test_recent_failure_keeps_last_success_outside_window():
+    site = project(
+        [row(10, user_level="VIP"), row(14, err_msg="采集失败")],
+        days=1,
+        idle_days=1,
+    )
+    assert site.level == "VIP"
+    assert site.updated.startswith("2026-12-10")
+    assert len(site.history) == 1 and site.history[0].day == "2026-12-10"
+    assert "最近采集失败" in site.alerts
+    assert "暂无有效快照" not in site.alerts
+
+
+def test_recent_invalid_timestamp_success_still_falls_back():
+    site = project(
+        [
+            row(10, user_level="VIP"),
+            row(14, updated_time="99:99:99"),
+        ],
+        days=1,
+        idle_days=1,
+    )
+    assert site.level == "VIP"
+    assert site.updated.startswith("2026-12-10")
+    assert len(site.history) == 1 and site.history[0].day == "2026-12-10"
+    assert "暂无有效快照" not in site.alerts
+
+
+def test_recent_future_timestamp_does_not_block_fallback():
+    site = project(
+        [
+            row(10, user_level="VIP"),
+            row(14, updated_day="2026-12-20"),
+        ],
+        days=1,
+        idle_days=1,
+    )
+    assert site.level == "VIP"
+    assert site.updated.startswith("2026-12-10")
+    assert "暂无有效快照" not in site.alerts
+
+
+def test_fallback_skips_invalid_older_timestamp():
+    site = project(
+        [
+            row(10, user_level="VIP"),
+            row(12, updated_time="not-a-time"),
+            row(14, err_msg="采集失败"),
+        ],
+        days=1,
+        idle_days=1,
+    )
+    assert site.level == "VIP"
+    assert site.updated.startswith("2026-12-10")
+    assert "最近采集失败" in site.alerts
+    assert "暂无有效快照" not in site.alerts

@@ -1,6 +1,11 @@
+from threading import Event as ThreadEvent
+from threading import Thread
+from time import sleep
 from unittest.mock import Mock
 
+import app.plugins.siteinsights as plugin_module
 from app.plugins.siteinsights import SiteInsights
+from app.plugins.siteinsights import statistics as stats
 from app.plugins.siteinsights.signin import runner
 from app.plugins.siteinsights.signin.result import SiteResult
 
@@ -344,3 +349,311 @@ def test_history_cleanup_and_random_23h(monkeypatch):
     services = instance.get_service()
     assert any(item["id"] == "SiteInsights.signin" for item in services)
     assert SiteInsights._trigger("0  9  *  *  *") is not None
+
+
+def test_snapshot_cache_serves_without_recollect(monkeypatch):
+    instance = SiteInsights()
+    instance.init_plugin({})
+    calls = []
+    snapshot = runner.plugin_now()
+
+    def fake_collect(*args, **kwargs):
+        calls.append(args)
+        return stats.Snapshot(today=snapshot.date().isoformat(), sites=[])
+
+    monkeypatch.setattr(plugin_module, "collect", fake_collect)
+    instance._cache_snapshot(instance._cfg, "rev-1")
+    assert calls
+    calls.clear()
+    result = instance.snapshot(None, days=7)
+    assert result.revision == "rev-1"
+    assert calls == []
+    instance.snapshot(None, days=365)
+    instance.snapshot(None, days=365)
+    assert len(calls) == 1
+
+
+def test_single_site_cache_update_skips_full_collect(monkeypatch):
+    instance = SiteInsights()
+    instance.init_plugin({})
+    now = runner.plugin_now()
+    data = stats.Snapshot(today=now.date().isoformat(), sites=[])
+    monkeypatch.setattr(plugin_module, "collect", lambda *a, **k: data)
+    instance._cache_snapshot(instance._cfg, "r1")
+    monkeypatch.setattr(
+        plugin_module,
+        "collect_site",
+        lambda *_a, **_k: stats.Site(id="1", name="一站", history=[]),
+    )
+    calls = []
+    monkeypatch.setattr(
+        plugin_module, "collect", lambda *a, **k: calls.append("collect") or data
+    )
+    instance._update_cached_site(instance._cfg, "1", "r2")
+    assert calls == []
+    assert instance._snapshot_cache["revision"] == "r2"
+
+
+def test_single_site_cache_update_preserves_enrichment(monkeypatch):
+    instance = SiteInsights()
+    instance.init_plugin({})
+    now = runner.plugin_now()
+    site = stats.Site(id="1", name="一站", history=[], signed_today=True)
+    site.retention = (
+        stats.Status.model_validate(
+            {"state": "ok", "last": "2026-12-01", "threshold": 30}
+        )
+        if hasattr(stats, "Status")
+        else None
+    )
+    data = stats.Snapshot(today=now.date().isoformat(), sites=[site])
+    monkeypatch.setattr(plugin_module, "collect", lambda *a, **k: data)
+    instance._cache_snapshot(instance._cfg, "r1")
+    fresh = stats.Site(
+        id="1",
+        name="一站",
+        history=[stats.Point(day="2026-12-18")],
+    )
+    fresh.updated = "2026-12-18 10:00:00"
+    monkeypatch.setattr(plugin_module, "collect_site", lambda *_a, **_k: fresh)
+    instance._update_cached_site(instance._cfg, "1", "r2")
+    cached_site = instance._snapshot_cache["snapshot"].sites[0]
+    assert cached_site.signed_today is True
+    assert cached_site.updated == "2026-12-18 10:00:00"
+
+
+def test_snapshot_cache_miss_persists_long_period(monkeypatch):
+    instance = SiteInsights()
+    instance.init_plugin({})
+    calls = []
+    today = runner.plugin_now().date().isoformat()
+
+    def fake_collect(_cfg, days, *args, **kwargs):
+        calls.append(days)
+        return stats.Snapshot(today=today, sites=[])
+
+    monkeypatch.setattr(plugin_module, "collect", fake_collect)
+    first = instance.snapshot(None, days=365)
+    second = instance.snapshot(None, days=365)
+    assert calls == [365]
+    assert first.today == second.today == today
+    assert instance._snapshot_cache["snapshot"] is None
+    assert 365 in instance._snapshot_cache["extra"]
+    instance.init_plugin({})
+    instance.snapshot(None, days=365)
+    assert calls == [365, 365]
+
+
+def test_snapshot_miss_does_not_persist_after_reload(monkeypatch):
+    instance = SiteInsights()
+    instance.init_plugin({})
+    calls = []
+    today = runner.plugin_now().date().isoformat()
+
+    def fake_collect(_cfg, days, *args, **kwargs):
+        calls.append(days)
+        if len(calls) == 1:
+            instance.init_plugin({})
+        return stats.Snapshot(today=today, sites=[])
+
+    monkeypatch.setattr(plugin_module, "collect", fake_collect)
+    instance.snapshot(None, days=365)
+    assert instance._snapshot_cache is None
+    instance.snapshot(None, days=365)
+    assert calls == [365, 365]
+
+
+def test_snapshot_extra_only_supported_periods_and_bounded(monkeypatch):
+    instance = SiteInsights()
+    instance.init_plugin({})
+    calls = []
+    today = runner.plugin_now().date().isoformat()
+
+    def fake_collect(_cfg, days, *args, **kwargs):
+        calls.append(days)
+        return stats.Snapshot(today=today, sites=[])
+
+    monkeypatch.setattr(plugin_module, "collect", fake_collect)
+    for _ in range(2):
+        instance.snapshot(None, days=100)
+    assert calls.count(100) == 2
+    assert instance._snapshot_cache is None
+    for period in (7, 30, 365):
+        instance.snapshot(None, days=period)
+    assert calls.count(7) == 1 and calls.count(30) == 1 and calls.count(365) == 1
+    extra = instance._snapshot_cache["extra"]
+    assert list(extra) == [7, 30, 365]
+    instance.snapshot(None, days=7)
+    assert list(extra) == [30, 365, 7]
+    monkeypatch.setattr(plugin_module, "SNAPSHOT_EXTRA_LIMIT", 2)
+    instance.init_plugin({})
+    calls.clear()
+    for period in (7, 30, 365):
+        instance.snapshot(None, days=period)
+    assert list(instance._snapshot_cache["extra"]) == [30, 365]
+
+
+def test_snapshot_concurrent_miss_collects_once(monkeypatch):
+    instance = SiteInsights()
+    instance.init_plugin({})
+    today = runner.plugin_now().date().isoformat()
+    calls = []
+    started = ThreadEvent()
+    release = ThreadEvent()
+
+    def fake_collect(_cfg, days, *args, **kwargs):
+        calls.append(days)
+        started.set()
+        release.wait(2)
+        return stats.Snapshot(today=today, sites=[])
+
+    monkeypatch.setattr(plugin_module, "collect", fake_collect)
+    results = []
+
+    def run():
+        results.append(instance.snapshot(None, days=365))
+
+    first = Thread(target=run)
+    first.start()
+    assert started.wait(2)
+    second = Thread(target=run)
+    second.start()
+    sleep(0.05)
+    release.set()
+    first.join(2)
+    second.join(2)
+    assert len(results) == 2
+    assert calls == [365]
+    assert all(item.today == today for item in results)
+
+
+def test_snapshot_waiters_keep_waiting_past_timeout(monkeypatch):
+    instance = SiteInsights()
+    instance.init_plugin({})
+    today = runner.plugin_now().date().isoformat()
+    monkeypatch.setattr(plugin_module, "SNAPSHOT_WAIT_SECONDS", 0.01)
+    calls = []
+    started = ThreadEvent()
+    release = ThreadEvent()
+
+    def fake_collect(_cfg, days, *_args, **_kwargs):
+        calls.append(days)
+        started.set()
+        release.wait(3)
+        return stats.Snapshot(today=today, sites=[])
+
+    monkeypatch.setattr(plugin_module, "collect", fake_collect)
+    results = []
+    leader = Thread(target=lambda: results.append(instance.snapshot(None, days=365)))
+    leader.start()
+    assert started.wait(2)
+    waiters = [
+        Thread(target=lambda: results.append(instance.snapshot(None, days=365)))
+        for _ in range(3)
+    ]
+    for waiter in waiters:
+        waiter.start()
+    try:
+        sleep(0.08)
+        assert calls == [365]
+    finally:
+        release.set()
+    leader.join(2)
+    for waiter in waiters:
+        waiter.join(2)
+    assert len(results) == 4
+    assert calls == [365]
+
+
+def test_long_period_collect_not_written_back_after_single_site_refresh(monkeypatch):
+    instance = SiteInsights()
+    instance.init_plugin({})
+    today = runner.plugin_now().date().isoformat()
+    base = stats.Snapshot(
+        today=today,
+        sites=[stats.Site(id="1", name="old", history=[stats.Point(day=today, up=1)])],
+    )
+    monkeypatch.setattr(plugin_module, "collect", lambda *_args, **_kwargs: base)
+    instance._cache_snapshot(instance._cfg, "r1")
+
+    started = ThreadEvent()
+    release = ThreadEvent()
+    calls = []
+
+    def slow_collect(_cfg, days, *_args, **_kwargs):
+        calls.append(days)
+        started.set()
+        release.wait(2)
+        return stats.Snapshot(
+            today=today,
+            sites=[stats.Site(id="1", name="stale", history=[])],
+        )
+
+    monkeypatch.setattr(plugin_module, "collect", slow_collect)
+    results = []
+    leader = Thread(target=lambda: results.append(instance.snapshot(None, days=365)))
+    leader.start()
+    assert started.wait(2)
+
+    fresh = stats.Site(id="1", name="fresh", history=[stats.Point(day=today, up=2)])
+    monkeypatch.setattr(plugin_module, "collect_site", lambda *_args, **_kwargs: fresh)
+    instance._update_cached_site(instance._cfg, "1", "r2")
+    assert instance._snapshot_cache["revision"] == "r2"
+    assert instance._snapshot_cache["extra"] == {}
+    release.set()
+    leader.join(2)
+
+    assert len(results) == 1 and results[0].sites[0].name == "stale"
+    assert instance._snapshot_cache["extra"] == {}
+
+    def later_collect(_cfg, days, *_args, **_kwargs):
+        calls.append(days)
+        return stats.Snapshot(
+            today=today,
+            sites=[stats.Site(id="1", name="fresh2", history=[])],
+        )
+
+    monkeypatch.setattr(plugin_module, "collect", later_collect)
+    after = instance.snapshot(None, days=365)
+    assert after.sites[0].name == "fresh2"
+    assert calls == [365, 365]
+
+
+def test_snapshot_does_not_cache_old_config_after_reload(monkeypatch):
+    instance = SiteInsights()
+    instance.init_plugin({"privacy": False})
+    today = runner.plugin_now().date().isoformat()
+    started = ThreadEvent()
+    release = ThreadEvent()
+    seen = []
+
+    def fake_collect(cfg, days, *_args, **_kwargs):
+        seen.append(cfg.privacy)
+        if cfg.privacy:
+            return stats.Snapshot(
+                today=today,
+                sites=[stats.Site(id="1", name="站点 1", history=[])],
+            )
+        started.set()
+        release.wait(2)
+        return stats.Snapshot(
+            today=today,
+            sites=[stats.Site(id="1", name="Secret", history=[])],
+        )
+
+    monkeypatch.setattr(plugin_module, "collect", fake_collect)
+    old_results = []
+    old_request = Thread(
+        target=lambda: old_results.append(instance.snapshot(None, days=365))
+    )
+    old_request.start()
+    assert started.wait(2)
+    instance.init_plugin({"privacy": True})
+    masked = instance.snapshot(None, days=365)
+    assert masked.sites[0].name == "站点 1"
+    release.set()
+    old_request.join(2)
+    assert old_results[0].sites[0].name == "Secret"
+    again = instance.snapshot(None, days=365)
+    assert again.sites[0].name == "站点 1"
+    assert seen.count(False) == 1 and seen.count(True) == 1

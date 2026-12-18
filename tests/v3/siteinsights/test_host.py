@@ -49,6 +49,8 @@ def test_host_snapshot_round_trip():
                 value={"results": {site.id: {"success": success, "message": message}}},
                 plugin_id="AutoSignIn",
             )
+            # 同日快照会复用缓存，模拟真实刷新前先失效缓存以重新收集签到结果。
+            instance._snapshot_cache = None
             refreshed = instance.snapshot(None)
             assert (
                 next(s for s in refreshed.sites if s.id == site.id).signed_today

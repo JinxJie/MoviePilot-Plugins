@@ -374,7 +374,7 @@ def wait_refresh(instance, timeout=5.0):
     raise AssertionError("refresh timeout")
 
 
-def test_refresh_all_sites_reads_profile_before_host_refresh(monkeypatch):
+def test_refresh_all_sites_skips_profile_and_level(monkeypatch):
     instance, storage, log = refresh_env(monkeypatch)
     started = instance.refresh(None, RefreshRequest(force=True))
     assert started.started and started.running and started.total == 3
@@ -386,10 +386,20 @@ def test_refresh_all_sites_reads_profile_before_host_refresh(monkeypatch):
     assert status.started_at == status.finished_at
     for sid in ("1", "2", "3"):
         kinds = [kind for site_id, kind in log if site_id == sid]
-        assert kinds == ["profile", "host"]
-        assert storage["retention-dates"][f"acct{sid}"]["profile"] == last_day()
-    assert sorted(instance._preloads) == ["1", "2", "3"]
+        assert kinds == ["host"]
+        profiles = storage.get("retention-dates", {})
+        assert "profile" not in profiles.get(f"acct{sid}", {})
+    assert instance._preloads == []
     assert instance.refresh_status(None) == status
+
+
+def test_single_site_refresh_reads_profile_before_host(monkeypatch):
+    instance, storage, log = refresh_env(monkeypatch)
+    started = instance.refresh(None, RefreshRequest(site_id="1", force=True))
+    assert started.started and started.total == 1
+    wait_refresh(instance)
+    assert [kind for site_id, kind in log if site_id == "1"] == ["profile", "host"]
+    assert storage["retention-dates"]["acct1"]["profile"] == last_day()
 
 
 def last_day():
@@ -413,14 +423,14 @@ def test_refresh_auto_throttle_and_force(monkeypatch):
     assert not fourth.started and fourth.message == "数据刚刚已刷新。"
 
 
-def test_refresh_reuses_recent_profile_within_hour(monkeypatch):
+def test_full_refresh_does_not_read_profile(monkeypatch):
     instance, _, log = refresh_env(monkeypatch)
     assert instance.start_refresh(RefreshRequest(force=True)).started
     wait_refresh(instance)
-    assert [kind for _, kind in log].count("profile") == 3
+    assert [kind for _, kind in log].count("profile") == 0
     assert instance.start_refresh(RefreshRequest(force=True)).started
     wait_refresh(instance)
-    assert [kind for _, kind in log].count("profile") == 3
+    assert [kind for _, kind in log].count("profile") == 0
     assert [kind for _, kind in log].count("host") == 6
 
 
