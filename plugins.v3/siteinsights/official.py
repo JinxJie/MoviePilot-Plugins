@@ -94,11 +94,17 @@ _DOC_PATH = re.compile(
     re.IGNORECASE,
 )
 _FORBIDDEN_DOC = re.compile(
-    r"/(?:login|signin|logout|register|signup|search|user|users|profile|special|edit|history|recent|tags|forgot|reset)(?:/|$)",
+    r"/(?:login|signin|logout|register|signup|search|user|users|userdetails|profile|settings|special|edit|history|recent|tags|forgot|reset)(?:\.(?:php|html?)|/|$)",
     re.IGNORECASE,
 )
 _TOPIC_LABEL = re.compile(
     r"规则|規則|教程|保号|保號|保留|等级|等級|账号|帳號|指南|公告|rules?|guide",
+    re.IGNORECASE,
+)
+_NAV_DOC = re.compile(
+    r"等级|等級|升级|升級|降级|降級|用户组|用戶組|权限|權限|规则|規則|faq|帮助|幫助|"
+    r"指南|wiki|文档|文檔|教程|常见问题|常見問題|新用户|新用戶|考核|level|class|rank|rule|"
+    r"help|guide|doc|vertify",
     re.IGNORECASE,
 )
 _DOC_HOST_LABELS = frozenset({"wiki", "docs", "doc", "help", "guide", "manual"})
@@ -212,13 +218,20 @@ def _links(root: Any, page: str, base: str) -> dict[str, tuple[int, str, int, bo
             continue
         query = parts.query
         forum_topic = ""
+        nav_label = bool(_NAV_DOC.search(label))
         if query:
+            params = parse_qs(query)
+            action = (params.get("action") or [""])[0]
+            topic_ids = params.get("topicid") or []
             if re.fullmatch(r"(?:id|newsid|faqid|cat|section)=\d{1,10}", query):
                 pass
-            elif re.fullmatch(
-                r"action=viewtopic&topicid=\d{1,10}(?:&page=[A-Za-z0-9]+)?", query
-            ) and _TOPIC_LABEL.search(label):
-                forum_topic = re.search(r"topicid=(\d{1,10})", query)[1]
+            elif (
+                action == "viewtopic"
+                and topic_ids
+                and re.fullmatch(r"\d{1,10}", topic_ids[0])
+                and _TOPIC_LABEL.search(label)
+            ):
+                forum_topic = topic_ids[0]
             else:
                 continue
         host_doc = _is_doc_host(host, base_host)
@@ -263,6 +276,12 @@ def _links(root: Any, page: str, base: str) -> dict[str, tuple[int, str, int, bo
                 continue
             kind, date, priority = _classify_doc(label)
             info = (kind, date, priority, False)
+        elif nav_label:
+            # 站点导航里指向等级/规则/FAQ 的链接可能使用自定义路径。
+            if _FORBIDDEN_DOC.search(path):
+                continue
+            kind, date, priority = _classify_doc(label)
+            info = (kind, date, min(priority, 2), False)
         else:
             continue
         old = links.get(url)

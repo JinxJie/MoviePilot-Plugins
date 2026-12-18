@@ -140,6 +140,45 @@ def test_buckets():
     ] == [1, 1, 2, 2, 2, 1]
 
 
+def test_level_presets_cover_sites():
+    from app.plugins.siteinsights.levels import match_current, preset_levels
+
+    cases = [
+        ("sunnypt.top", "Insane User", 4),
+        ("piggo.me", "猪仔", 0),
+        ("pt.keepfrds.com", "Power User", 1),
+        ("www.open.cd", "贵人-正六品(Elite User)", 2),
+        ("pttime.org", "Power User", 2),
+        ("monikadesign.uk", "User", 0),
+        ("zeus.hamsters.space", "化蛹(Elite User)", 2),
+        ("hudbt.hust.edu.cn", "破茧(Crazy User)", 3),
+    ]
+    for domain, current, expected in cases:
+        levels = preset_levels(domain)
+        assert levels, domain
+        assert match_current(levels, current) == expected, domain
+
+
+def test_level_rule_links_follow_site_navigation():
+    from app.plugins.siteinsights import official
+    from lxml import etree
+
+    root = etree.HTML(
+        """<html><body>
+        <a href="/custom/user-level">用户等级</a>
+        <a href="/adredir.php?id=6&url=%2Fforums.php%3Faction%3Dviewtopic%26forumid%3D3%26topicid%3D23">规则&amp;教程</a>
+        <a href="/pages/7">用户等级 User Groups</a>
+        <a href="/login.php">登录</a>
+        </body></html>"""
+    )
+    links = official._links(root, "https://example.test/", "https://example.test/")
+    urls = set(links)
+    assert "https://example.test/custom/user-level" in urls
+    assert any("topicid=23" in url for url in urls)
+    assert "https://example.test/pages/7" in urls
+    assert "https://example.test/login.php" not in urls
+
+
 def test_cached_icon_compacts_large_icons(monkeypatch):
     import base64
     from io import BytesIO

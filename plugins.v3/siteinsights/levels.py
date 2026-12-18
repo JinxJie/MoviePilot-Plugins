@@ -35,7 +35,7 @@ CACHE_DAYS = 7
 FAIL_CACHE_MINUTES = 30
 PARTIAL_CACHE_HOURS = 6
 _MAX_PRIVILEGES = 12
-_MAX_DOC_REQUESTS = 6
+_MAX_DOC_REQUESTS = 8
 _READ_EXCEPTIONS = (OSError, ValueError, TypeError, RuntimeError, etree.LxmlError)
 
 _TRAD_LEVEL = str.maketrans(
@@ -1191,6 +1191,8 @@ def _read_rules(
             home, issue = official._get(client, base)
             used += 1
             if issue is not None:
+                # 首页跳转登录或不可达时，仍探测站点公开的 FAQ/规则页。
+                probe_common()
                 if merged:
                     return merged, source_title or "用户等级", source_url, ""
                 return [], "", "", f"首页读取失败（{issue}）"

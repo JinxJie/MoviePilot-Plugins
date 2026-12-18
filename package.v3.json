@@ -11,7 +11,7 @@
     "system_version": ">=3.0.0",
     "plugin_readme": "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/plugins.v3/siteinsights/README.md",
     "history": {
-      "v3.0.11": "优化桌面端排版与打开速度，完善刷新超时取消及站规抓取说明。",
+      "v3.0.11": "优化桌面端排版与打开速度，补充站点等级规则并完善刷新与站规抓取说明。",
       "v3.0.10": "修复站规越域抓取与限速误判，优化隐私进度、刷新取消及 API Key 提示。",
       "v3.0.9": "优化刷新速度与流量占比显示，新增朱雀支持及馒头、可乐PT等级预设。",
       "v3.0.8": "刷新提速并精简站规读取，优化移动端主题与状态懒加载，新增安全条款摘录与刷新进度。",

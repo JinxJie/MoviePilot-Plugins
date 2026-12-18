@@ -34,6 +34,7 @@ from .levels import (
     level_progress,
     match_current,
     preset_level_order,
+    preset_levels,
     read_level_profile,
     read_level_rules,
 )
@@ -770,9 +771,25 @@ class SiteInsights(_PluginBase):
             return result
         if not refresh:
             cached = self._cached_level(result.site_id, now)
-            if cached is not None:
+            if cached is not None and (
+                cached.levels or not preset_levels(site._domain)
+            ):
                 cached.site_name = site.name
-                return cached
+                if site.level and cached.levels:
+                    index = match_current(cached.levels, site.level)
+                    if index is None:
+                        cached.current_level = site.level
+                        cached.current_index = None
+                        return cached
+                    if (
+                        index == cached.current_index
+                        and cached.current_level == site.level
+                        and cached.progress is not None
+                    ):
+                        return cached
+                    # 账号等级已变化或上次未算出进度，继续用已缓存规则重算。
+                else:
+                    return cached
         try:
             host = SiteOper().get(site_id)
         except (
@@ -812,6 +829,7 @@ class SiteInsights(_PluginBase):
             record.get("version") != CACHE_VERSION
             or record.get("domain") != host.domain
             or record.get("adapter", "") != adapter_hash
+            or (not record.get("levels") and preset_levels(site._domain))
         ):
             record = None
         levels: list[LevelEntry] = []
@@ -908,6 +926,20 @@ class SiteInsights(_PluginBase):
             self._save_level(result)
             return result
         current = site.level or ""
+        if not current:
+            stored_info = self.get_data(key="levels-info") or {}
+            saved_info = (
+                stored_info.get(result.site_id)
+                if isinstance(stored_info, dict)
+                else None
+            )
+            if isinstance(saved_info, dict):
+                try:
+                    current = LevelInfo.model_validate(
+                        saved_info.get("data")
+                    ).current_level
+                except (ValueError, TypeError):
+                    current = ""
         profile: dict[str, Any] = {}
         api_user = None
         if str(getattr(host, "apikey", "") or "").strip():
@@ -1007,6 +1039,8 @@ class SiteInsights(_PluginBase):
         result.progress = level_progress(
             levels, result.current_index, values, now.date()
         )
+        if result.progress and not current:
+            result.progress.message = "当前等级尚未读取，暂无法计算升级缺口。"
         self._save_level(result)
         return result
 
@@ -1025,7 +1059,12 @@ class SiteInsights(_PluginBase):
         if saved_at.tzinfo is None:
             saved_at = saved_at.replace(tzinfo=now.tzinfo)
         age = now - saved_at
-        if age < timedelta(0) or age > timedelta(hours=LEVEL_INFO_TTL_HOURS):
+        ttl = (
+            timedelta(hours=LEVEL_INFO_TTL_HOURS)
+            if saved.levels
+            else timedelta(minutes=30)
+        )
+        if age < timedelta(0) or age > ttl:
             return None
         return saved
 
