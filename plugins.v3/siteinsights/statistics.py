@@ -61,9 +61,35 @@ class Preferences(BaseModel):
     view: Literal["cards", "list"] = "cards"
     favorites: list[str] = []
     groups: dict[str, str] = {}
+    signin_enabled: bool = False
+    signin_notify: bool = True
+    signin_cron: str = ""
+    signin_sites: list[str] = Field(default_factory=list)
+    signin_login_sites: list[str] = Field(default_factory=list)
+    signin_retry_keyword: str = "错误|失败"
+    signin_queue_cnt: int = Field(default=5, ge=1, le=20)
+    signin_auto_cf: int = Field(default=0, ge=0, le=100)
     metrics: list[str] = ["upload", "download", "ratio", "seeding"]
     order: list[str] = []
     site_adapters: dict[str, SiteAdapter] = {}
+
+    @field_validator("signin_sites", "signin_login_sites", mode="before")
+    @classmethod
+    def _signin_sites(cls, value: Any) -> list[str]:
+        if not isinstance(value, list):
+            return []
+        return [str(item) for item in value if item is not None and str(item)]
+
+    @field_validator("signin_retry_keyword")
+    @classmethod
+    def _retry_keyword(cls, value: str) -> str:
+        text = str(value or "").strip()
+        if text:
+            try:
+                re.compile(text)
+            except re.error as error:
+                raise ValueError("签到重试关键词不是有效的正则表达式") from error
+        return text
 
     @field_validator("site_adapters", mode="before")
     @classmethod

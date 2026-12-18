@@ -103,6 +103,7 @@ describe('统计报告', () => {
         '外观与显示',
         '统计范围',
         '站点保号',
+        '自动签到',
         '统计报告',
         '异常阈值',
       ]);
@@ -116,7 +117,7 @@ describe('统计报告', () => {
       expect(style('scope')).toBe('');
       expect(style('appearance')).toContain('display: none');
       expect(w.find('input[name=cron]').exists()).toBe(true);
-      await nav.findAll('button')[3].trigger('click');
+      await nav.findAll('button')[4].trigger('click');
       expect(style('reports')).toBe('');
     } finally {
       w.unmount();
@@ -251,6 +252,58 @@ describe('站点解析适配', () => {
       expect(w.emitted('save')?.[0][0].site_adapters['1'].profile_url).toBe(
         '/userdetails.php?id={uid}',
       );
+    } finally {
+      w.unmount();
+    }
+  });
+});
+
+describe('自动签到设置', () => {
+  it('无效重试关键词阻止保存', async () => {
+    const { w } = render();
+    try {
+      await w.get('input[name=signin_retry_keyword]').setValue('[');
+      await w.get('form').trigger('submit');
+      await flushPromises();
+      expect(w.emitted('save')).toBeUndefined();
+      expect(w.get('[role=alert]').text()).toContain('重试关键词');
+    } finally {
+      w.unmount();
+    }
+  });
+
+  it('隐私模式站点选项使用可区分的编号', async () => {
+    const get = vi.fn(async (path: string) =>
+      path.endsWith('/directory')
+        ? {
+            sites: [
+              { id: '1', name: '站点 1' },
+              { id: '2', name: '站点 2' },
+            ],
+          }
+        : { valid: true },
+    );
+    const w = mount(Config, {
+      props: {
+        pluginId: 'SiteInsights',
+        api: { get, put: vi.fn() },
+        initialConfig: { privacy: true },
+      },
+    });
+    try {
+      await flushPromises();
+      await w
+        .get('nav[aria-label="设置分页"]')
+        .findAll('button')
+        .find((button) => button.text() === '自动签到')!
+        .trigger('click');
+      const labels = w
+        .get('[data-settings-tab="signin"]')
+        .findAll('label')
+        .map((label) => label.text());
+      expect(labels).toContain('站点 1');
+      expect(labels).toContain('站点 2');
+      expect(labels).not.toContain('站点');
     } finally {
       w.unmount();
     }

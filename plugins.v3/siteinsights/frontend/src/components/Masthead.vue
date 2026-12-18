@@ -73,7 +73,7 @@ function blur(event: FocusEvent) {
     </div>
     <nav class="si-segment" aria-label="工作台">
       <button
-        v-for="tab in ['总览', '站点', '分析']"
+        v-for="tab in ['总览', '站点', '签到', '分析']"
         :key="tab"
         :aria-pressed="active === tab && !site"
         @click="emit('navigate', tab)"

@@ -298,6 +298,9 @@ def test_api_models_and_admin(monkeypatch):
         "/refresh",
         "/refresh-login",
         "/refresh-rules",
+        "/signin/status",
+        "/signin/history",
+        "/signin/run",
     }
     client = TestClient(app)
     from app.api.dependencies.auth import get_current_active_user
@@ -402,7 +405,10 @@ def test_signin_result_uses_today_and_site_id(monkeypatch):
     )
     monkeypatch.setattr(instance, "get_data", read)
     result = instance.snapshot(None)
-    read.assert_called_once_with(key=f"签到-{today}", plugin_id="AutoSignIn")
+    assert read.call_args_list[-1] == (
+        (),
+        {"key": f"签到-{today}", "plugin_id": "AutoSignIn"},
+    )
     assert [s.signed_today for s in result.sites] == [
         True,
         False,

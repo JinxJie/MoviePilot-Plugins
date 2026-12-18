@@ -1,5 +1,6 @@
 """Site Insights — MoviePilot V3."""
 
+import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -16,6 +17,7 @@ from app.sdk.events import eventmanager
 from app.sdk.logging import logger
 from app.sdk.network import SitesHelper
 from app.sdk.plugin import ModuleManager
+from app.sdk.scheduler import update_plugin_job
 from apscheduler.triggers.cron import CronTrigger
 from fastapi import Depends, Query
 from sqlalchemy.exc import SQLAlchemyError
@@ -64,6 +66,22 @@ from .retention_profile import (
     ProfileResult,
     read_last_login,
 )
+from .signin import (
+    RANDOM_SCHEDULE_KEY,
+    SigninHistory,
+    SigninRunRequest,
+    SigninStatus,
+    build_history,
+)
+from .signin import (
+    execute as execute_signin,
+)
+from .signin import (
+    random_schedule as signin_random_schedule,
+)
+from .signin import (
+    status_of as signin_status_of,
+)
 from .site_routes import adapter_fingerprint
 from .statistics import (
     CronCheck,
@@ -102,7 +120,7 @@ class SiteInsights(_PluginBase):
         "汇总 PT 站点流量、做种与分享率，查看趋势、贡献排行、定期报告和保号提醒。"
     )
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/siteinsights.png?h=6264376a"
-    plugin_version = "3.0.11"
+    plugin_version = "3.0.12"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "siteinsights_"
@@ -116,12 +134,28 @@ class SiteInsights(_PluginBase):
         with self._host_lock:
             for cancel in self._host_inflight.values():
                 cancel.set()
-        self._cfg = Preferences.model_validate(config or {})
+        raw_config = dict(config or {})
+        old_cancel = getattr(self, "_signin_cancel", None)
+        if old_cancel is not None:
+            old_cancel.set()
+        keyword = raw_config.get("signin_retry_keyword")
+        if isinstance(keyword, str) and keyword.strip():
+            try:
+                re.compile(keyword)
+            except re.error as error:
+                logger.warning(
+                    f"{self.plugin_name}：签到重试关键词无效，已忽略：{error}"
+                )
+                raw_config["signin_retry_keyword"] = ""
+        self._cfg = Preferences.model_validate(raw_config)
         self._generation = getattr(self, "_generation", 0) + 1
         self._lock = Lock()
         self._retention_lock = getattr(self, "_retention_lock", Lock())
         self._notice_lock = getattr(self, "_notice_lock", Lock())
         self._refresh_lock = getattr(self, "_refresh_lock", Lock())
+        self._signin_lock = getattr(self, "_signin_lock", Lock())
+        self._signin_cancel = Event()
+        self._signin_state = SigninStatus()
         self._refresh_state = RefreshStatus()
         self._reading_rules: set[str] = set()
         self._checks = getattr(self, "_checks", AttendanceChecks())
@@ -132,11 +166,14 @@ class SiteInsights(_PluginBase):
 
     def get_state(self) -> bool:
         return not getattr(self, "_stopped", True) and (
-            self._cfg.enabled or self._cfg.retention
+            self._cfg.enabled or self._cfg.retention or self._cfg.signin_enabled
         )
 
     def stop_service(self) -> None:
         self._stopped = True
+        signin_cancel = getattr(self, "_signin_cancel", None)
+        if signin_cancel is not None:
+            signin_cancel.set()
         lock = getattr(self, "_host_lock", None)
         inflight = getattr(self, "_host_inflight", None)
         if lock is None or not isinstance(inflight, dict):
@@ -211,6 +248,8 @@ class SiteInsights(_PluginBase):
                 ("check-cron", self.check_cron, "校验定时表达式", CronCheck),
                 ("limit-rules", self.limit_rules, "站点规则自动摘录", LimitRules),
                 ("refresh", self.refresh_status, "站点数据刷新状态", RefreshStatus),
+                ("signin/status", self.signin_status, "自动签到状态", SigninStatus),
+                ("signin/history", self.signin_history, "自动签到历史", SigninHistory),
             ]
         ] + [
             {
@@ -236,6 +275,14 @@ class SiteInsights(_PluginBase):
                 "auth": "bear",
                 "summary": "读取站点个人中心最近动向/最近登录",
                 "response_model": ProfileRefresh,
+            },
+            {
+                "path": "/signin/run",
+                "endpoint": self.signin_run,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "立即执行站点签到或模拟登录",
+                "response_model": SigninStatus,
             },
         ]
 
@@ -284,12 +331,23 @@ class SiteInsights(_PluginBase):
         if all(site.signed_today is not None for site in result.sites):
             return result
         # 仅查询当日签到任务，登录成功或访问成功都不能证明已签到。
-        try:
-            history = self.get_data(key=f"签到-{result.today}", plugin_id="AutoSignIn")
-        except (SQLAlchemyError, RuntimeError, AttributeError, TypeError, ValueError):
-            return result
-        records = history.get("results") if isinstance(history, dict) else None
-        if isinstance(records, dict):
+        histories: list[Any] = []
+        for plugin_id in (None, "AutoSignIn"):
+            try:
+                history = self.get_data(key=f"签到-{result.today}", plugin_id=plugin_id)
+            except (
+                SQLAlchemyError,
+                RuntimeError,
+                AttributeError,
+                TypeError,
+                ValueError,
+            ):
+                continue
+            if isinstance(history, dict):
+                histories.append(history.get("results"))
+        for records in histories:
+            if not isinstance(records, dict):
+                continue
             for site in result.sites:
                 if site.signed_today is not None:
                     continue
@@ -323,7 +381,9 @@ class SiteInsights(_PluginBase):
     @staticmethod
     def _trigger(cron: str) -> CronTrigger | None:
         try:
-            return CronTrigger.from_crontab(cron, timezone=settings.TZ)
+            return CronTrigger.from_crontab(
+                " ".join(str(cron or "").split()), timezone=settings.TZ
+            )
         except (ValueError, TypeError, OverflowError):
             return None
 
@@ -349,7 +409,128 @@ class SiteInsights(_PluginBase):
                     "kwargs": {"coalesce": True, "max_instances": 1},
                 }
             )
+        services.extend(self._signin_services())
         return services
+
+    def _signin_services(self) -> list[dict[str, Any]]:
+        cfg = self._cfg
+        if not self.get_state() or not cfg.signin_enabled:
+            return []
+        cron = " ".join(str(cfg.signin_cron or "").split())
+        name = f"{self.plugin_name} · 自动签到"
+        if not cron:
+            services = [
+                {
+                    "id": f"SiteInsights.signin.{item.hour:02d}{item.minute:02d}",
+                    "name": name,
+                    "trigger": CronTrigger(
+                        hour=item.hour, minute=item.minute, timezone=settings.TZ
+                    ),
+                    "func": self._scheduled_signin,
+                    "func_kwargs": {"generation": self._generation},
+                    "kwargs": {"coalesce": True, "max_instances": 1},
+                }
+                for item in signin_random_schedule(self)
+            ]
+            services.append(
+                {
+                    "id": "SiteInsights.signin.plan",
+                    "name": f"{self.plugin_name} · 自动签到排期",
+                    "trigger": CronTrigger(hour=0, minute=1, timezone=settings.TZ),
+                    "func": self._refresh_signin_schedule,
+                    "func_kwargs": {"generation": self._generation},
+                    "kwargs": {"coalesce": True, "max_instances": 1},
+                }
+            )
+            return services
+        if cron.count(" ") == 4:
+            trigger = self._trigger(cron)
+            if trigger is None:
+                logger.warning(
+                    f"{self.plugin_name}：自动签到 Cron 表达式无效，未注册任务"
+                )
+                return []
+            return [
+                {
+                    "id": "SiteInsights.signin",
+                    "name": name,
+                    "trigger": trigger,
+                    "func": self._scheduled_signin,
+                    "func_kwargs": {"generation": self._generation},
+                    "kwargs": {"coalesce": True, "max_instances": 1},
+                }
+            ]
+        hours: float | None = None
+        parts = cron.split("/")
+        if len(parts) == 2 and "-" in parts[1]:
+            try:
+                hours = float(parts[0])
+                start_hour, end_hour = (int(value) for value in parts[1].split("-", 1))
+                if not (hours > 0 and 0 <= start_hour <= end_hour <= 24):
+                    hours = None
+            except ValueError:
+                hours = None
+        elif len(parts) == 1:
+            try:
+                hours = float(cron)
+                if hours <= 0:
+                    hours = None
+            except ValueError:
+                hours = None
+        if hours is None:
+            logger.warning(f"{self.plugin_name}：自动签到周期格式无效，未注册任务")
+            return []
+        return [
+            {
+                "id": "SiteInsights.signin",
+                "name": name,
+                "trigger": "interval",
+                "func": self._scheduled_signin,
+                "func_kwargs": {"generation": self._generation},
+                "kwargs": {"hours": hours, "coalesce": True, "max_instances": 1},
+            }
+        ]
+
+    def _refresh_signin_schedule(self, generation: int | None = None) -> None:
+        if getattr(self, "_stopped", True):
+            return
+        if generation is not None and generation != self._generation:
+            return
+        cfg = self._cfg
+        if not cfg.signin_enabled or str(cfg.signin_cron or "").strip():
+            return
+        try:
+            saved = self.get_data(key=RANDOM_SCHEDULE_KEY) or {}
+            if (
+                isinstance(saved, dict)
+                and saved.get("date") == plugin_now().date().isoformat()
+            ):
+                self.del_data(key=RANDOM_SCHEDULE_KEY)
+            signin_random_schedule(self)
+            update_plugin_job(self.__class__.__name__)
+        except (RuntimeError, TypeError, ValueError) as error:
+            logger.warning(f"{self.plugin_name}：刷新签到随机计划失败：{error}")
+
+    def _scheduled_signin(self, generation: int | None = None) -> None:
+        if getattr(self, "_stopped", True):
+            return
+        if generation is not None and generation != self._generation:
+            return
+        cfg = self._cfg
+        if not cfg.signin_enabled:
+            return
+        cron = " ".join(str(cfg.signin_cron or "").split())
+        if cron and len(cron.split(" ")) != 5 and "/" in cron:
+            parts = cron.split("/", 1)
+            if "-" in parts[1]:
+                try:
+                    start_hour, end_hour = (int(v) for v in parts[1].split("-", 1))
+                except ValueError:
+                    start_hour, end_hour = 0, 24
+                hour = plugin_now().hour
+                if hour < start_hour or hour > end_hour:
+                    return
+        self.start_signin(SigninRunRequest(mode="both"))
 
     def _report_service(self) -> list[dict[str, Any]]:
         if (
@@ -1224,6 +1405,47 @@ class SiteInsights(_PluginBase):
             checked_at=checked_at,
             message=result.message,
         )
+
+    # ---------- 自动签到 / 模拟登录 ----------
+
+    def signin_status(self, _: Admin) -> SigninStatus:
+        return signin_status_of(self)
+
+    def signin_history(self, _: Admin) -> SigninHistory:
+        return build_history(self)
+
+    def signin_run(self, _: Admin, body: SigninRunRequest) -> SigninStatus:
+        return self.start_signin(body)
+
+    def start_signin(self, body: SigninRunRequest) -> SigninStatus:
+        if getattr(self, "_stopped", True):
+            return SigninStatus(message="插件未启用。")
+        with self._signin_lock:
+            if self._signin_state.running:
+                return self._signin_state.model_copy(deep=True)
+            previous = getattr(self, "_signin_thread", None)
+            if previous is not None and previous.is_alive():
+                return SigninStatus(message="上一轮签到任务尚未结束，请稍后重试。")
+            now = plugin_now()
+            self._signin_state = SigninStatus(
+                started=True,
+                running=True,
+                mode=body.mode,
+                started_at=now.isoformat(timespec="seconds"),
+                message="正在准备自动签到…",
+            )
+            generation = self._generation
+            cancel = Event()
+            self._signin_cancel = cancel
+            status = self._signin_state.model_copy(deep=True)
+            worker = Thread(
+                target=execute_signin,
+                args=(self, body.mode, body.sites, body.clean, generation, cancel),
+                daemon=True,
+            )
+            self._signin_thread = worker
+        worker.start()
+        return status
 
     # ---------- 站点数据刷新 ----------
 

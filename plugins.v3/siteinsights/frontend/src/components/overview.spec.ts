@@ -446,6 +446,7 @@ describe('站点总览', () => {
       expect(nav.findAll('button').map((button) => button.text())).toEqual([
         '总览',
         '站点',
+        '签到',
         '分析',
       ]);
       for (const button of nav.findAll('button')) {
@@ -692,7 +693,7 @@ describe('站点总览', () => {
     const w = await render(true);
     try {
       expect(w.text()).not.toContain('Alex');
-      await w.findAll('nav button')[2].trigger('click');
+      await w.findAll('nav button')[3].trigger('click');
       const input = w.get('[aria-label="全局搜索"]');
       await input.setValue('未知站');
       expect(w.text()).toContain('没有匹配');

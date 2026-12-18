@@ -51,6 +51,7 @@ import RankingDialog from './RankingDialog.vue';
 import ShareDialog from './ShareDialog.vue';
 import StatusDialog from './StatusDialog.vue';
 import LevelDialog from './LevelDialog.vue';
+import SigninPanel from './SigninPanel.vue';
 import '../styles.css';
 const props = defineProps<Host>();
 const emit = defineEmits<{ close: [] }>();
@@ -85,6 +86,7 @@ const active = ref('总览'),
   detailId = ref(''),
   selected = ref(''),
   metric = ref<Metric>('both');
+const settingsTab = ref('外观与显示');
 const rankBy = ref<Metric>('up'),
   rankDialog = ref(false),
   shareDialog = ref(false),
@@ -398,6 +400,7 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
         :plugin-id="pluginId"
         :host-sdk="hostSdk"
         :initial-config="config"
+        :initial-tab="settingsTab"
         embedded
         :saving="saving"
         @save="save"
@@ -423,6 +426,7 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
           @level="openLevel"
           @refresh="runRefresh(true)"
           @settings="
+            settingsTab = '外观与显示';
             editing = true;
             top();
           " />
@@ -634,6 +638,20 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
             @open="open"
             @level="openLevel"
             @favorite="favorite"
+          />
+          <SigninPanel
+            v-else-if="active === '签到'"
+            :api="api"
+            :plugin-id="pluginId"
+            :sites="sites"
+            :config="config"
+            :today="today"
+            :privacy="config.privacy"
+            @settings="
+              settingsTab = '自动签到';
+              editing = true;
+              top();
+            "
           />
           <template v-else
             ><div class="si-segment">

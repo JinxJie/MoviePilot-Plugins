@@ -238,7 +238,10 @@ def test_digest_once_with_fallback_and_private_names(monkeypatch):
     job["func"](**job["func_kwargs"])
     assert collect.call_args.args[1:] == (61, now)
     assert check.call_count == 3
-    read.assert_called_once_with(key="签到-2024-04-01", plugin_id="AutoSignIn")
+    assert read.call_args_list[-1] == (
+        (),
+        {"key": "签到-2024-04-01", "plugin_id": "AutoSignIn"},
+    )
     assert send.call_count == 3
     for call, label in zip(send.call_args_list, ["昨日", "上周", "上月"], strict=True):
         body = call.kwargs["text"]

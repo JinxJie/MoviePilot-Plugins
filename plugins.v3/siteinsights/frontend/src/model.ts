@@ -176,13 +176,55 @@ export type RefreshStatus = {
   finished_at: string;
   message: string;
 };
+export type SigninStatus = {
+  started: boolean;
+  running: boolean;
+  total: number;
+  done: number;
+  failed: number;
+  current: string;
+  mode: string;
+  started_at: string;
+  finished_at: string;
+  message: string;
+};
+export type SigninRunRequest = {
+  mode?: 'signin' | 'login' | 'both';
+  sites?: string[];
+  clean?: boolean;
+};
+export type SigninDayRecord = {
+  site_id: string;
+  site: string;
+  date: string;
+  label: string;
+  type: string;
+  status: string;
+  success: boolean;
+  logged_in: boolean;
+};
+export type SigninSiteHistory = {
+  site_id: string;
+  site: string;
+  signin: SigninDayRecord[];
+  login: SigninDayRecord[];
+};
+export type SigninHistory = {
+  today: string;
+  dates: { date: string; label: string }[];
+  sites: SigninSiteHistory[];
+  summary: Record<string, number>;
+  status: SigninStatus;
+  signin_sites: string[];
+  login_sites: string[];
+};
 export interface Host {
   api: {
     get(path: string): Promise<unknown>;
     put(path: string, data: Config): Promise<unknown>;
     post?(
       path: string,
-      data: { site_id: string; automatic?: boolean } | RefreshRequest,
+      data: { site_id: string; automatic?: boolean } | RefreshRequest | SigninRunRequest,
     ): Promise<unknown>;
   };
   pluginId: string;
@@ -222,6 +264,14 @@ export const defaults = {
   site_adapters: {} as Record<string, SiteAdapter>,
   metrics: ['upload', 'download', 'ratio', 'seeding'] as Tile[],
   order: [] as string[],
+  signin_enabled: false,
+  signin_notify: true,
+  signin_cron: '',
+  signin_sites: [] as string[],
+  signin_login_sites: [] as string[],
+  signin_retry_keyword: '错误|失败',
+  signin_queue_cnt: 5,
+  signin_auto_cf: 0,
 };
 export type Config = typeof defaults;
 export function settings(input?: Partial<Config>): Config {

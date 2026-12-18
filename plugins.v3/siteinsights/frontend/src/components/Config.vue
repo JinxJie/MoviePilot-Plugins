@@ -15,7 +15,12 @@ import RetentionSettings from './RetentionSettings.vue';
 import { resolveTheme, useHostEnvironment } from '../hostEnv';
 import '../styles.css';
 const props = defineProps<
-  Host & { initialConfig?: Partial<Config>; embedded?: boolean; saving?: boolean }
+  Host & {
+    initialConfig?: Partial<Config>;
+    initialTab?: string;
+    embedded?: boolean;
+    saving?: boolean;
+  }
 >();
 const emit = defineEmits<{ save: [config: Config]; close: [] }>();
 const { host } = useHostEnvironment(() => props.hostSdk);
@@ -24,6 +29,7 @@ const theme = computed(() => resolveTheme(form.value.theme, host.value.theme));
 provide('si-theme', theme);
 const cronError = ref('');
 const intervalError = ref('');
+const retryError = ref('');
 const validating = ref(false);
 const retentionSettings = ref<InstanceType<typeof RetentionSettings>>();
 const directory = ref<Entry[]>([]),
@@ -37,6 +43,7 @@ watch(
     });
     form.value = settings(cfg);
     intervalError.value = '';
+    retryError.value = '';
     error.value = false;
     directory.value = [];
     try {
@@ -64,6 +71,15 @@ async function submit() {
   const cron = current.cron.trim().replace(/\s+/g, ' ');
   cronError.value = '';
   intervalError.value = '';
+  retryError.value = '';
+  const retryKeyword = current.signin_retry_keyword.trim();
+  try {
+    if (retryKeyword) new RegExp(retryKeyword);
+    retryError.value = '';
+  } catch {
+    retryError.value = '重试关键词不是有效的正则表达式。';
+    return;
+  }
   if (
     !Number.isInteger(current.refresh_interval_minutes) ||
     current.refresh_interval_minutes < 1 ||
@@ -112,8 +128,30 @@ const options = {
   warn_unread: '关注未读消息',
 };
 const tiles = Object.keys(labels) as Tile[];
-const tabs = ['外观与显示', '统计范围', '站点保号', '统计报告', '异常阈值'] as const;
-const tab = ref<(typeof tabs)[number]>('外观与显示');
+const tabs = ['外观与显示', '统计范围', '站点保号', '自动签到', '统计报告', '异常阈值'] as const;
+type SettingsTab = (typeof tabs)[number];
+function resolveTab(value?: string): SettingsTab {
+  return tabs.includes(value as SettingsTab) ? (value as SettingsTab) : '外观与显示';
+}
+const tab = ref<SettingsTab>(resolveTab(props.initialTab));
+watch(
+  () => props.initialTab,
+  (value) => {
+    tab.value = resolveTab(value);
+  },
+);
+
+function toggleSigninAll(key: 'signin_sites' | 'signin_login_sites', event: Event) {
+  const checked = (event.target as HTMLInputElement).checked;
+  form.value[key] = checked ? ['all'] : [];
+}
+function toggleSigninSite(key: 'signin_sites' | 'signin_login_sites', id: string, event: Event) {
+  const checked = (event.target as HTMLInputElement).checked;
+  const current = form.value[key].filter((item) => item !== 'all');
+  form.value[key] = checked
+    ? [...new Set([...current, id])]
+    : current.filter((item) => item !== id);
+}
 </script>
 <template>
   <div
@@ -245,6 +283,112 @@ const tab = ref<(typeof tabs)[number]>('外观与显示');
           :failed="error"
         />
       </div>
+      <section v-show="tab === '自动签到'" data-settings-tab="signin" class="si-card">
+        <h2 class="si-heading">自动签到</h2>
+        <p class="si-muted">
+          自动执行站点签到或模拟登录。每天首次全量执行，其余任务仅重试未确认登录或命中重试关键词的站点。
+        </p>
+        <label class="si-line"
+          >启用自动签到<input v-model="form.signin_enabled" name="signin_enabled" type="checkbox"
+        /></label>
+        <label class="si-line"
+          >发送签到通知<input v-model="form.signin_notify" name="signin_notify" type="checkbox"
+        /></label>
+        <label class="si-line"
+          >执行周期<input
+            v-model.trim="form.signin_cron"
+            name="signin_cron"
+            type="text"
+            autocomplete="off"
+            maxlength="160"
+            placeholder="留空随机，或 2.3/9-23、0 9 * * *"
+        /></label>
+        <p class="si-muted">
+          支持 5 位 cron 表达式、间隔小时（如 2.3/9-23 表示 9–23 点之间每 2.3
+          小时执行一次）；留空时每天 9–23 点随机执行 2 次。
+        </p>
+        <label class="si-line"
+          >队列数量<input
+            v-model.number="form.signin_queue_cnt"
+            name="signin_queue_cnt"
+            type="number"
+            min="1"
+            max="20"
+            required
+        /></label>
+        <label class="si-line"
+          >重试关键词<input
+            v-model.trim="form.signin_retry_keyword"
+            name="signin_retry_keyword"
+            type="text"
+            maxlength="80"
+            placeholder="错误|失败"
+            :aria-invalid="!!retryError"
+            @input="retryError = ''"
+        /></label>
+        <p v-if="retryError" role="alert" class="si-neg">{{ retryError }}</p>
+        <label class="si-line"
+          >自动优选阈值<input
+            v-model.number="form.signin_auto_cf"
+            name="signin_auto_cf"
+            type="number"
+            min="0"
+            max="100"
+        /></label>
+        <p class="si-muted">
+          自动优选：0 关闭；命中重试关键词的站点数达到阈值时发送 Cloudflare IP
+          优选事件（需安装对应插件）。
+        </p>
+        <div class="si-signin-config">
+          <h3>签到站点</h3>
+          <label class="si-line"
+            ><input
+              type="checkbox"
+              :checked="form.signin_sites.includes('all')"
+              @change="toggleSigninAll('signin_sites', $event)"
+            />全部站点（自动包含后续新增站点）</label
+          >
+          <div
+            class="si-signin-site-grid"
+            :class="{ 'si-signin-site-disabled': form.signin_sites.includes('all') }"
+          >
+            <label v-for="id in sorted" :key="id"
+              ><input
+                type="checkbox"
+                :checked="form.signin_sites.includes('all') || form.signin_sites.includes(id)"
+                :disabled="form.signin_sites.includes('all')"
+                @change="toggleSigninSite('signin_sites', id, $event)"
+              />{{ byId.get(id)?.name || id }}</label
+            >
+          </div>
+        </div>
+        <div class="si-signin-config">
+          <h3>模拟登录站点</h3>
+          <label class="si-line"
+            ><input
+              type="checkbox"
+              :checked="form.signin_login_sites.includes('all')"
+              @change="toggleSigninAll('signin_login_sites', $event)"
+            />全部站点（自动包含后续新增站点）</label
+          >
+          <div
+            class="si-signin-site-grid"
+            :class="{ 'si-signin-site-disabled': form.signin_login_sites.includes('all') }"
+          >
+            <label v-for="id in sorted" :key="id"
+              ><input
+                type="checkbox"
+                :checked="
+                  form.signin_login_sites.includes('all') || form.signin_login_sites.includes(id)
+                "
+                :disabled="form.signin_login_sites.includes('all')"
+                @change="toggleSigninSite('signin_login_sites', id, $event)"
+              />{{ byId.get(id)?.name || id }}</label
+            >
+          </div>
+        </div>
+        <p class="si-muted">若同时启用旧版 AutoSignIn 插件，请关闭其中一个，避免重复签到。</p>
+      </section>
       <section v-show="tab === '统计报告'" data-settings-tab="reports" class="si-card">
         <h2 class="si-heading">统计报告</h2>
         <p class="si-muted">定时任务和发送通知仅控制统计报告，不影响保号提醒。</p>
@@ -334,6 +478,59 @@ const tab = ref<(typeof tabs)[number]>('外观与显示');
 }
 [data-settings-tab] {
   min-width: 0;
+}
+.si-signin-config {
+  margin-top: 14px;
+}
+.si-signin-config h3 {
+  margin: 0 0 6px;
+  font-size: 14px;
+  font-weight: 650;
+}
+.si-signin-site-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 6px 10px;
+  max-height: 220px;
+  overflow: auto;
+  margin-top: 8px;
+  padding: 10px;
+  border: 1px solid var(--sep);
+  border-radius: 12px;
+  background: var(--track);
+}
+.si-signin-site-grid label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  min-width: 0;
+  cursor: pointer;
+}
+.si-signin-site-grid label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.si-signin-site-grid input[type='checkbox'] {
+  flex: none;
+  appearance: auto;
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  border-radius: 3px;
+  background: transparent;
+  accent-color: var(--blue);
+  cursor: pointer;
+}
+.si-signin-site-grid input[type='checkbox']::before {
+  display: none;
+}
+.si-signin-site-grid input[type='checkbox']:checked {
+  background: transparent;
+}
+.si-signin-site-disabled {
+  opacity: 0.55;
 }
 @container insights (max-width: 770px) {
   .si-settings-head {
