@@ -212,6 +212,7 @@ def test_unmatched_custom_exemption_blocks_fallback_without_custom_period(source
 def runtime(monkeypatch):
     instance = plugin.SiteInsights()
     instance.init_plugin({"retention": True})
+    monkeypatch.setattr(instance, "chain", None)
     store = {}
     site = station()
     data = Snapshot(today=TODAY.isoformat(), sites=[site])

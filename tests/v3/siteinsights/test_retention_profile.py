@@ -421,6 +421,7 @@ def harness(monkeypatch):
     cfg = {"retention": True, "retention_notify": True}
     instance = plugin.SiteInsights()
     instance.init_plugin(cfg)
+    monkeypatch.setattr(instance, "chain", None)
     storage = {}
     fixed = plugin_now().replace(
         year=2026, month=12, day=14, hour=9, minute=0, second=0, microsecond=0

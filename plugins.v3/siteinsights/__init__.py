@@ -43,7 +43,14 @@ from .levels import (
 from .limit_rules import parse_limit_quotes
 from .official import Official, read_official, read_with_reason
 from .policy import RuleCache, assess, save_profile
-from .reports import alert_lines, previous, report_title, retention_notice, zero_notice
+from .reports import (
+    alert_lines,
+    previous,
+    report_title,
+    retention_notice,
+    split_message,
+    zero_notice,
+)
 from .reports import report as report
 from .reports import traffic as traffic
 from .retention import (
@@ -125,7 +132,7 @@ class SiteInsights(_PluginBase):
         "汇总 PT 站点流量、做种与分享率，查看趋势、贡献排行、定期报告和保号提醒。"
     )
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/siteinsights.png?h=6264376a"
-    plugin_version = "3.0.13"
+    plugin_version = "3.0.14"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "siteinsights_"
@@ -835,21 +842,6 @@ class SiteInsights(_PluginBase):
             }
         ]
 
-    def _report_signins(self, data: Snapshot, generation: int) -> None:
-        def check(site_id: str) -> bool | None:
-            if generation != self._generation or not self.get_state():
-                return None
-            result = self.attendance(None, int(site_id))
-            return result.signed_today if result.today == data.today else None
-
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            results = pool.map(check, (site.id for site in data.sites))
-            for site, signed in zip(data.sites, results, strict=True):
-                if signed is not None:
-                    site.signed_today = signed
-        if generation == self._generation and self.get_state():
-            self._supplement_signins(data)
-
     def _digest(self, generation: int) -> None:
         lock = self._lock
         if (
@@ -881,7 +873,8 @@ class SiteInsights(_PluginBase):
             if not data.sites:
                 return
             if periods:
-                self._report_signins(data, generation)
+                # 只使用当日签到任务落盘结果，避免把昨日页面状态或核验访问带入日报。
+                self._supplement_signins(data)
             messages = [
                 (report_title(label, start, end), report(data, start, end, cfg.top_n))
                 for label, start, end in periods
@@ -897,11 +890,19 @@ class SiteInsights(_PluginBase):
             for title, body in messages:
                 if generation != self._generation or not self.get_state():
                     return
-                self.post_message(
-                    mtype=MessageType.Plugin,
-                    title=title,
-                    text=body,
-                )
+                chunks = split_message(body)
+                for index, chunk in enumerate(chunks, 1):
+                    if generation != self._generation or not self.get_state():
+                        return
+                    self.post_message(
+                        mtype=MessageType.Plugin,
+                        title=(
+                            title
+                            if len(chunks) == 1
+                            else f"{title} ({index}/{len(chunks)})"
+                        ),
+                        text=chunk,
+                    )
         finally:
             lock.release()
 
@@ -2237,6 +2238,30 @@ class SiteInsights(_PluginBase):
         finally:
             self._notice_lock.release()
 
+    def _deliver_notice(self, title: str, text: str, event_key: str) -> None:
+        # 保号提醒需要可确认送达：优先使用宿主持久化同步投递，失败会抛错以保留重试。
+        strict = getattr(getattr(self, "chain", None), "post_message_strict", None)
+        if not callable(strict):
+            self.post_message(
+                mtype=MessageType.Plugin,
+                title=title,
+                text=text,
+            )
+            return
+        from app.schemas.message import Message
+
+        strict(
+            Message(
+                mtype=MessageType.Plugin,
+                title=title,
+                text=text,
+                link=settings.MP_DOMAIN(
+                    f"#/plugins?tab=installed&id={self.__class__.__name__}"
+                ),
+            ),
+            event_key=event_key,
+        )
+
     def _send_notices(self, data: Snapshot, cfg: Preferences, generation: int) -> None:
         with self._retention_lock:
             if self._stopped or generation != self._generation or cfg is not self._cfg:
@@ -2274,11 +2299,18 @@ class SiteInsights(_PluginBase):
             for _, group in sorted(entries, key=lambda item: item[0], reverse=True)
             for line in group
         )
-        self.post_message(
-            mtype=MessageType.Plugin,
-            title=f"🛡️ 保号提醒 {data.today[5:]}",
-            text=body,
+        title = f"🛡️ 保号提醒 {data.today[5:]}"
+        chunks = split_message(body)
+        event = (
+            f"siteinsights:retention:{data.today}:"
+            f"{fingerprint(*sorted(f'{key}={value}' for key, value in changes.items()))}"
         )
+        for index, chunk in enumerate(chunks, 1):
+            self._deliver_notice(
+                title if len(chunks) == 1 else f"{title} ({index}/{len(chunks)})",
+                chunk,
+                f"{event}:{index}",
+            )
         with self._retention_lock:
             if self._stopped or generation != self._generation or cfg is not self._cfg:
                 return

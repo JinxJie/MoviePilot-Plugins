@@ -106,6 +106,7 @@ def harness(monkeypatch):
     }
     instance = plugin.SiteInsights()
     instance.init_plugin(cfg)
+    monkeypatch.setattr(instance, "chain", None)
     storage = {}
     fixed = fixed_now()
     monkeypatch.setattr(plugin, "plugin_now", lambda: fixed)
@@ -226,6 +227,36 @@ def test_reminder_refreshes_before_sending(harness, monkeypatch):
     trigger(instance)
     instance.post_message.assert_not_called()
     assert [kind for _, kind in log] == ["profile", "profile"]
+
+
+def test_retention_notice_uses_confirmed_delivery_and_retries_after_failure(
+    harness, monkeypatch
+):
+    instance, data, storage, _ = harness
+    storage["retention-dates"] = {"private1": {"profile": "2026-11-17"}}
+    for site in data.sites:
+        site._userid = ""
+    sent = []
+
+    class Chain:
+        def post_message_strict(self, message, *, event_key):
+            sent.append((message.title, message.text, event_key))
+            if len(sent) == 1:
+                raise RuntimeError("channel down")
+
+    monkeypatch.setattr(instance, "chain", Chain())
+    with pytest.raises(RuntimeError, match="channel down"):
+        instance._remind(instance._generation)
+    assert "retention-notices" not in storage
+    assert instance.post_message.call_count == 0
+    instance._remind(instance._generation)
+    assert len(sent) == 2
+    assert sent[0][0] == sent[1][0] == "🛡️ 保号提醒 12-14"
+    assert sent[0][2] == sent[1][2]
+    assert "站点 1 未保号" in sent[1][1]
+    assert storage["retention-notices"]["private1"] == "2026-11-17:20"
+    instance._remind(instance._generation)
+    assert len(sent) == 2
 
 
 def test_slow_notice_keeps_snapshot_available_and_merges_markers(harness):

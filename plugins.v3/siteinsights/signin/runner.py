@@ -534,6 +534,7 @@ def _notify(
         return
     lines: list[str] = []
     failed: list[tuple[str, str]] = []
+    unconfirmed = 0
     for item in summaries:
         mode = str(item.get("mode") or "签到")
         success = int(item.get("success", 0) or 0)
@@ -542,6 +543,7 @@ def _notify(
             lines.append(_clip(f"签到 成功{success} 失败{failed_count}"))
             login_only = int(item.get("login_only", 0) or 0)
             retry = int(item.get("retry", 0) or 0)
+            unconfirmed += login_only
             if login_only or retry:
                 lines.append(_clip(f"仅登录{login_only} 待重试{retry}"))
         else:
@@ -556,6 +558,8 @@ def _notify(
             lines.append(_clip(f"失败：{name}"))
         if len(failed) > 8:
             lines.append(_clip(f"另有{len(failed) - 8}站失败"))
+    elif unconfirmed:
+        lines.append(_clip(f"签到未确认{unconfirmed}站，本轮结束"))
     else:
         lines.append("全部完成")
     try:
@@ -678,8 +682,6 @@ def _run_mode(
                 )
             except (RuntimeError, TypeError, AttributeError, ValueError):
                 pass
-    if not retry_keyword:
-        retry_sites = list(selected_ids)
     plugin.save_data(
         key=key,
         value={"do": selected_ids, "retry": retry_sites, "results": results},

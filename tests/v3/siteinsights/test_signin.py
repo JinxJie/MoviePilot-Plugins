@@ -130,6 +130,78 @@ def test_signin_notification_is_concise(monkeypatch):
     assert len(lines) <= 4
 
 
+def test_empty_retry_keyword_only_retries_failed_sites(monkeypatch):
+    instance = SiteInsights()
+    instance.init_plugin(
+        {
+            "signin_enabled": True,
+            "signin_sites": ["1", "2", "3"],
+            "signin_retry_keyword": "",
+            "signin_notify": False,
+        }
+    )
+    infos = [
+        {
+            "id": sid,
+            "name": f"站{sid}",
+            "url": f"https://{sid}.invalid/",
+            "builtin": True,
+        }
+        for sid in ("1", "2", "3")
+    ]
+    monkeypatch.setattr(runner, "site_infos", lambda _: infos)
+
+    def fake_signin(site):
+        if site["id"] == "1":
+            return SiteResult(site["name"], "签到成功", True, True)
+        if site["id"] == "2":
+            return SiteResult(site["name"], "登录成功，签到未确认", False, True)
+        return SiteResult(site["name"], "登录或访问失败", False, False)
+
+    monkeypatch.setattr(runner, "signin_site", fake_signin)
+    runner.execute(instance, "signin", None, True, instance._generation)
+    today = runner.plugin_now().date().isoformat()
+    history = instance.get_data(key=f"签到-{today}")
+    assert history["retry"] == ["3"]
+    calls = []
+    monkeypatch.setattr(
+        runner,
+        "signin_site",
+        lambda site: (
+            calls.append(site["id"]) or SiteResult(site["name"], "失败", False)
+        ),
+    )
+    runner.execute(instance, "signin", None, False, instance._generation)
+    assert calls == ["3"]
+
+
+def test_login_only_notification_does_not_claim_all_complete(monkeypatch):
+    instance = SiteInsights()
+    instance.init_plugin(
+        {
+            "signin_enabled": True,
+            "signin_sites": ["1"],
+            "signin_notify": True,
+        }
+    )
+    infos = [
+        {"id": "1", "name": "仅登录站", "url": "https://a.invalid/", "builtin": True},
+    ]
+    monkeypatch.setattr(runner, "site_infos", lambda _: infos)
+    monkeypatch.setattr(
+        runner,
+        "signin_site",
+        lambda site: SiteResult(site["name"], "登录成功，签到未确认", False, True),
+    )
+    send = Mock()
+    monkeypatch.setattr(instance, "post_message", send)
+    runner.execute(instance, "signin", None, True, instance._generation)
+    text = send.call_args.kwargs["text"]
+    assert "全部完成" not in text
+    assert "签到未确认1站，本轮结束" in text
+    assert all(len(line) <= 14 for line in text.splitlines())
+
+
 def test_signin_notification_limits_failures_and_line_length(monkeypatch):
     instance = SiteInsights()
     instance.init_plugin(

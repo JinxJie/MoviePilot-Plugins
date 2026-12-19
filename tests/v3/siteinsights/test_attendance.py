@@ -24,7 +24,15 @@ LOGIN = '<a href="logout.php">退出</a>'
         ("<button>今日未签到</button>", False),
         ('<a href="attendance.php">签到记录</a>', None),
         ('<a href="bakatest.php">每日签到</a>', None),
-        ('<a href="attendance.php">[签到得憨豆]</a>', True),
+        ('<a href="attendance.php">[签到得憨豆]</a>', None),
+        ('<a href="attendance.php" class="faqlink">[签到得魔力]</a>', None),
+        (
+            (
+                '<span id="attendance-wrap"><a href="#" '
+                'data-url="attendance-ajax.php" class="faqlink">签到得猫粮</a></span>'
+            ),
+            None,
+        ),
         (
             (
                 '<a href="attendance.php">[签到已得240, 补签卡: 9]</a>'
@@ -183,15 +191,24 @@ def test_homepage_follows_same_host_redirect_and_retries_network_failure(monkeyp
     assert cross.calls == [("https://one.invalid/", False)]
 
 
+def test_plain_attendance_link_is_not_followed_to_avoid_signing(monkeypatch):
+    http = FakeAttendanceHTTP(
+        [
+            FakeAttendanceResponse(
+                200,
+                LOGIN + '<a href="attendance.php">[今日签到，得到魔力加成]</a>',
+            )
+        ]
+    )
+    monkeypatch.setattr(checks, "RequestUtils", http)
+    site = SimpleNamespace(cookie="c=1", ua="ua", proxy=False)
+    assert checks.read_homepage(site, "https://one.invalid/", "2026-12-15") is None
+    assert http.calls == [("https://one.invalid/", False)]
+
+
 @pytest.mark.parametrize(
     ("home", "page", "url", "expected"),
     [
-        (
-            '<a href="attendance.php">[今日签到，得到魔力加成]</a>',
-            '<form action="attendance.php" method="post"><input type="submit" value="立即签到"></form>',
-            "https://one.invalid/attendance.php",
-            False,
-        ),
         (
             '<a href="attendance.php?type=list">签到详情</a>',
             (
@@ -275,6 +292,36 @@ def test_signed_result_reused_across_refresh(monkeypatch):
     assert http.return_value.get_res.call_count == 1
     assert instance.attendance(None, 1, refresh=True).signed_today is True
     assert http.return_value.get_res.call_count == 1
+
+
+def test_historical_signin_reward_on_attendance_page_is_not_today():
+    page = LOGIN + (
+        "<p>前30天签到记录</p>"
+        "<span>连续天数：29</span><span>签到日：20261218</span>"
+        "<span>签到已得 20 魔力值</span>"
+    )
+    assert (
+        checks.parse_attendance_page(
+            page, "2026-12-19", "https://one.invalid/attendance.php?type=list"
+        )
+        is False
+    )
+    assert (
+        checks.parse_attendance_page(
+            page.replace("20261218", "20261219"),
+            "2026-12-19",
+            "https://one.invalid/attendance.php?type=list",
+        )
+        is True
+    )
+    assert (
+        checks.parse_attendance_page(
+            LOGIN + "<p>今日未签到</p><p>签到日：20261218</p>",
+            "2026-12-19",
+            "https://one.invalid/attendance.php",
+        )
+        is False
+    )
 
 
 def test_hidden_signed_text_on_secondary_page_is_ignored():

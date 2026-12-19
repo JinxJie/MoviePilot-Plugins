@@ -4,7 +4,6 @@ from unittest.mock import Mock
 from app.db.oper.site import SiteOper
 from app.plugins import siteinsights as plugin
 from app.plugins.siteinsights import SiteInsights, report
-from app.plugins.siteinsights.attendance import Attendance
 from app.plugins.siteinsights.reports import (
     LINE_WIDTH,
     TRAFFIC_WIDTH,
@@ -13,6 +12,7 @@ from app.plugins.siteinsights.reports import (
     previous,
     report_title,
     retention_notice,
+    split_message,
     zero_notice,
 )
 from app.plugins.siteinsights.retention import Status
@@ -104,7 +104,44 @@ def test_daily_report():
         assert line in body, body
     assert "丙" not in body and "上传排行" not in body
     assert "净上传" not in body and "较昨日" not in body and "分享率" not in body
+    assert "今日状态" not in body
     assert all(cell_width(line) <= LINE_WIDTH for line in body.splitlines())
+
+
+def test_daily_report_before_first_snapshot_uses_latest_previous_values():
+    today = date(2026, 12, 19)
+    body = report(
+        Snapshot(
+            today=str(today),
+            sites=[
+                Site(
+                    id="1",
+                    name="甲",
+                    history=[
+                        Point(
+                            day="2026-12-18",
+                            upload=400,
+                            download=100,
+                            seeding=12,
+                            size=2048,
+                        )
+                    ],
+                )
+            ],
+        ),
+        today,
+        today,
+        1,
+    )
+    for line in [
+        "📤 累计上传 400.0B",
+        "📥 累计下载 100.0B",
+        "🌱 做种数量 12 个",
+        "📦 做种体积 2.0KiB",
+        "📋 今日流量 0/1 站",
+        "✅ 签到 0/1|未确认 1",
+    ]:
+        assert line in body, body
 
 
 def test_missing_data_never_becomes_zero():
@@ -184,6 +221,7 @@ def test_monthly_and_weekly_periods():
         "📦 做种体积 59.0KiB",
         "📋 本期流量 1/1 站",
         "• 甲 ↑31.0B ↓31.0B",
+        "📅 今日状态",
         "✅ 签到 0/1|未确认 1",
         "💎 魔力排行：甲 +31",
     ]:
@@ -192,6 +230,30 @@ def test_monthly_and_weekly_periods():
     weekly = report(data, date(2024, 3, 25), end, 2)
     assert "📋 本期流量 1/1 站" in weekly
     assert "• 甲 ↑7.0B ↓7.0B" in weekly
+    assert "📅 今日状态" in weekly
+
+
+def test_digest_splits_long_messages(monkeypatch):
+    instance = SiteInsights()
+    instance.init_plugin({"enabled": True, "daily": True})
+    now = datetime.fromisoformat("2024-04-01T06:00:00+08:00")
+    monkeypatch.setattr(plugin, "plugin_now", lambda: now)
+    data = Snapshot(today="2024-04-01", sites=[Site(id="1", name="A")])
+    monkeypatch.setattr(plugin, "collect", Mock(return_value=data))
+    long_body = "\n".join(f"记录{i:04d}" for i in range(900))
+    monkeypatch.setattr(plugin, "report", lambda *_args: long_body)
+    monkeypatch.setattr(plugin, "split_message", split_message)
+    monkeypatch.setattr(instance, "_supplement_signins", Mock())
+    send = Mock()
+    monkeypatch.setattr(instance, "post_message", send)
+    instance._digest(instance._generation)
+    assert send.call_count > 1
+    titles = [call.kwargs["title"] for call in send.call_args_list]
+    total = len(send.call_args_list)
+    assert titles[0] == f"📊 站点日报 04-01 (1/{total})"
+    assert all(len(call.kwargs["text"]) <= 1800 for call in send.call_args_list)
+    joined = "\n".join(call.kwargs["text"] for call in send.call_args_list)
+    assert joined.splitlines() == long_body.splitlines()
 
 
 def test_digest_once_with_fallback_and_private_names(monkeypatch):
@@ -214,14 +276,6 @@ def test_digest_once_with_fallback_and_private_names(monkeypatch):
     )
     collect = Mock(return_value=data)
     monkeypatch.setattr(plugin, "collect", collect)
-    check = Mock(
-        side_effect=lambda _, sid: Attendance(
-            site_id=str(sid),
-            today=data.today,
-            signed_today={1: True, 2: False, 3: None}[sid],
-        )
-    )
-    monkeypatch.setattr(instance, "attendance", check)
     read = Mock(
         return_value={
             "results": {
@@ -237,7 +291,6 @@ def test_digest_once_with_fallback_and_private_names(monkeypatch):
     (job,) = instance.get_service()
     job["func"](**job["func_kwargs"])
     assert collect.call_args.args[1:] == (61, now)
-    assert check.call_count == 3
     assert read.call_args_list[-1] == (
         (),
         {"key": "签到-2024-04-01", "plugin_id": "AutoSignIn"},
@@ -246,7 +299,7 @@ def test_digest_once_with_fallback_and_private_names(monkeypatch):
     for call, label in zip(send.call_args_list, ["昨日", "上周", "上月"], strict=True):
         body = call.kwargs["text"]
         assert "📤 累计上传 —" in body and "✅ 签到 2/3" in body
-        assert "⚠️ 未签到 站点 2" in body and "机密站名" not in body
+        assert "⚠️ 未签到 站点 1" in body and "机密站名" not in body
     assert [call.kwargs["title"] for call in send.call_args_list] == [
         "📊 站点日报 04-01",
         "📊 站点周报 03-25~03-31",
@@ -255,7 +308,7 @@ def test_digest_once_with_fallback_and_private_names(monkeypatch):
     instance.init_plugin({"enabled": True, "daily": False, "warn": True})
     (job,) = instance.get_service()
     job["func"](**job["func_kwargs"])
-    assert check.call_count == 3 and send.call_count == 3
+    assert send.call_count == 3
 
 
 def test_notice_lines_fit_mobile_width_and_split_long_values():
@@ -364,6 +417,18 @@ def test_traffic_lines_stay_on_one_line_and_compact_alerts():
     assert all(cell_width(line) <= LINE_WIDTH for line in long_alert)
 
 
+def test_split_message_keeps_lines_and_limits_chunks():
+    text = "\n".join(f"站点{i} 记录" for i in range(12))
+    assert split_message(text, 10000) == [text]
+    chunks = split_message(text, 30)
+    assert len(chunks) > 1
+    assert all(len(chunk) <= 30 for chunk in chunks)
+    assert "\n".join(chunks).splitlines() == text.splitlines()
+    long_line = "x" * 75
+    pieces = split_message(long_line, 30)
+    assert "".join(pieces) == long_line and all(len(piece) <= 30 for piece in pieces)
+
+
 def test_notice_icons_titles_and_zero_notice():
     assert (
         report_title("日报", date(2026, 12, 14), date(2026, 12, 14))
@@ -392,22 +457,6 @@ def test_notice_icons_titles_and_zero_notice():
     assert retention_notice("学校", ok) == [
         "🟡 学校 未保号",
         "   距上次动向已过 3 天",
-    ]
-    pending = Status(
-        state="pending", label="待确认", reason="请在设置中填写该站保留账号等级。"
-    )
-    assert retention_notice("观众", pending) == [
-        "❓ 观众 待确认",
-        "   请核对站点保留等级",
-    ]
-    refreshing = Status(
-        state="pending",
-        label="待确认",
-        reason="尚未读取到站点最近动向时间，请刷新站点数据。",
-    )
-    assert retention_notice("观众", refreshing) == [
-        "❓ 观众 待确认",
-        "   请刷新站点数据",
     ]
     long_name = "很长的站点名称很长"
     assert retention_notice(long_name, overdue) == [

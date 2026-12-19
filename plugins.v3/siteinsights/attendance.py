@@ -90,8 +90,8 @@ def parse_homepage(text: str) -> bool | None:
         if not label or len(label) > 60:
             continue
         if re.search(
-            r"(?:已(?:经)?(?:签到|打卡)|签到成功|打卡成功|签到已得|签到已领|签到得|"
-            r"今天已经签过到|今天已签过到|已连续\d+天签到)",
+            r"(?:已(?:经)?(?:签到|打卡)|签到成功|打卡成功|签到已得|签到已领|"
+            r"今天已经签过到|今天已签过到)",
             label,
         ):
             positive = True
@@ -125,7 +125,8 @@ def parse_homepage(text: str) -> bool | None:
 
 
 _SECONDARY_HREF = re.compile(
-    r"(?:^|/)(?:attendance\.php|bakatest\.php)(?:[?#]|$)", re.IGNORECASE
+    r"(?:^|/)(?:bakatest\.php|attendance\.php\?(?:[^#]*&)?type=list)(?:[?#&]|$)",
+    re.IGNORECASE,
 )
 
 
@@ -172,14 +173,15 @@ def parse_attendance_page(text: str, today: str = "", url: str = "") -> bool | N
                 parent.remove(hidden)
     translations = str.maketrans("簽還經點擊補領", "签还经点击补领")
     whole = re.sub(r"\s+", "", "".join(root.itertext())).translate(translations)
+    # 明确写“今天/今日”的状态优先；历史记录里的“签到已得”不能当作今日已签。
     if re.search(
-        r"(?:今天|今日)?已(?:经)?(?:签到|打卡)|签到成功|打卡成功|签到已得\d+|签到得\d+|"
-        r"今天已经签过到了|今天已签过到|已连续\d+天签到",
+        r"(?:(?:今天|今日)(?:已经|已)(?:签到|打卡|签过到)|"
+        r"今天已经签过到了|今天已签过到|已连续\d+天签到)",
         whole,
     ):
         return True
+    dates = set()
     if today:
-        dates = set()
         for match in re.finditer(
             r"(?:签到日|签到时间|签到日期|簽到日|簽到時間)[:：]?\s*"
             r"(20\d{2})[-/.年]?(\d{1,2})[-/.月]?(\d{1,2})",
@@ -190,6 +192,12 @@ def parse_attendance_page(text: str, today: str = "", url: str = "") -> bool | N
             )
         if dates:
             return today in dates
+    if re.search(
+        r"(?:今天|今日)?已(?:经)?(?:签到|打卡)|签到成功|打卡成功|"
+        r"签到已得\d+|签到已领",
+        whole,
+    ):
+        return True
     for node in root.xpath(
         "//input[@type='submit' or @type='button'] | //button | "
         "//*[@id='sign_in' or @id='signed' or @id='showup']"

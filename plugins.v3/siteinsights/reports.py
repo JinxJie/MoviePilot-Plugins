@@ -11,8 +11,8 @@ from .statistics import Point, Site, Snapshot
 # 手机通知单行最多 14 个全角字符，约 28 个半角列；流量行允许略宽以避免折断箭头组。
 LINE_WIDTH = 28
 TRAFFIC_WIDTH = 32
+MESSAGE_WIDTH = 1800
 SEVERE_ALERTS = ("分享率", "上传无增长", "下降", "失败", "无有效快照")
-STAGE_ICONS = {"overdue": "🔴", "pending": "❓"}
 
 
 def cell_width(text: str) -> int:
@@ -119,25 +119,9 @@ def alert_lines(sites: Iterable[Site]) -> list[str]:
     return lines
 
 
-def _short_reason(reason: str) -> str:
-    if "刷新站点数据" in reason or "更新站点数据" in reason:
-        return "请刷新站点数据"
-    if "最近动向" in reason or "最近一次有效登录" in reason:
-        return "请读取站点最近动向"
-    if "保留账号等级" in reason or "保留等级" in reason:
-        return "请核对站点保留等级"
-    return reason
-
-
 def retention_notice(name: str, status: Any) -> list[str]:
-    """生成单个站点的保号提醒行。"""
-    icon = STAGE_ICONS.get(status.state, "🟡")
-    if status.state == "pending":
-        lines = [f"{icon} {name} 待确认"]
-        reason = _short_reason(status.reason)
-        if reason:
-            lines.append(f"   {reason}")
-        return lines
+    """生成单个站点的保号提醒行（仅未保号且达到阈值时发送）。"""
+    icon = "🔴" if status.state == "overdue" else "🟡"
     line = f"{icon} {name} {status.label}"
     if cell_width(line) <= LINE_WIDTH:
         return [line]
@@ -185,6 +169,30 @@ def status_lines(data: Snapshot) -> list[str]:
     return lines
 
 
+def split_message(text: str, limit: int = MESSAGE_WIDTH) -> list[str]:
+    """按行拆分过长通知，避免渠道截断；不截断普通长度的消息。"""
+    if len(text) <= limit:
+        return [text]
+    chunks: list[str] = []
+    current: list[str] = []
+    size = 0
+    for line in text.splitlines():
+        while len(line) > limit:
+            if current:
+                chunks.append("\n".join(current))
+                current, size = [], 0
+            chunks.append(line[:limit])
+            line = line[limit:]
+        if current and size + len(line) + 1 > limit:
+            chunks.append("\n".join(current))
+            current, size = [], 0
+        current.append(line)
+        size += len(line) + 1
+    if current:
+        chunks.append("\n".join(current))
+    return chunks or [text]
+
+
 def report(data: Snapshot, start: date, end: date, limit: int) -> str:
     latest: list[Point] = []
     traffic_sites: list[tuple[str, float | None, float | None]] = []
@@ -195,6 +203,11 @@ def report(data: Snapshot, start: date, end: date, limit: int) -> str:
         ]
         if rows:
             latest.append(rows[-1])
+        else:
+            # 次日 00:00 尚未产生今日快照时，累计数据回退到截至窗口末尾的最近快照。
+            older = [p for p in site.history if p.day <= end.isoformat()]
+            if older:
+                latest.append(max(older, key=lambda p: p.day))
         up = total(p.up for p in rows)
         down = total(p.down for p in rows)
         if (up or 0) > 0 or (down or 0) > 0:
@@ -233,6 +246,8 @@ def report(data: Snapshot, start: date, end: date, limit: int) -> str:
             lines.append(f"   {detail}")
 
     lines.append("")
+    if start != end:
+        lines.append("📅 今日状态")
     lines += status_lines(data)
 
     if bonuses:

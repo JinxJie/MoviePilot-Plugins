@@ -50,7 +50,7 @@ def test_report_and_warning_use_host_routing(monkeypatch):
     )
     collect = Mock(return_value=data)
     monkeypatch.setattr(plugin, "collect", collect)
-    monkeypatch.setattr(instance, "_report_signins", Mock())
+    monkeypatch.setattr(instance, "_supplement_signins", Mock())
     send = Mock()
     monkeypatch.setattr(instance, "post_message", send)
     (job,) = instance.get_service()
