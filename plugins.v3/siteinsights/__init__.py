@@ -1027,7 +1027,8 @@ class SiteInsights(_PluginBase):
                 ]
             if self._stopped or generation != self._generation:
                 return
-            proxies = getattr(settings, "PROXY", None) if cfg.use_system_proxy else None
+            # 需要代理的检测目标默认使用宿主系统代理，不依赖插件「使用系统代理」开关。
+            proxies = getattr(settings, "PROXY", None)
             ua = str(
                 getattr(settings, "USER_AGENT", "")
                 or getattr(settings, "SITE_USER_AGENT", "")

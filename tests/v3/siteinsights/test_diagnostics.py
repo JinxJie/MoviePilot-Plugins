@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import app.plugins.siteinsights as plugin
@@ -124,17 +125,26 @@ def test_diagnosis_service_registration_and_notification(monkeypatch):
     monkeypatch.setattr(plugin, "ModuleManager", lambda: object())
     monkeypatch.setattr(
         plugin,
-        "check_system_modules",
-        lambda _manager: [{"name": "下载器", "ok": False, "detail": "连接失败"}],
+        "settings",
+        SimpleNamespace(PROXY="http://proxy.invalid:8080", USER_AGENT="ua"),
     )
     monkeypatch.setattr(
         plugin,
-        "check_network_connectivity",
-        lambda **kwargs: [{"name": "github.com", "ok": True, "detail": "10ms"}],
+        "check_system_modules",
+        lambda _manager: [{"name": "下载器", "ok": False, "detail": "连接失败"}],
     )
+    network_kwargs = {}
+
+    def fake_network(**kwargs):
+        network_kwargs.update(kwargs)
+        return [{"name": "github.com", "ok": True, "detail": "10ms"}]
+
+    monkeypatch.setattr(plugin, "check_network_connectivity", fake_network)
+    assert instance._cfg.use_system_proxy is False
     deliver = Mock()
     monkeypatch.setattr(instance, "_deliver_notice", deliver)
     instance._run_diagnosis(instance._generation)
+    assert network_kwargs["proxies"] == "http://proxy.invalid:8080"
     assert deliver.call_count == 1
     args = deliver.call_args.args
     assert args[0] == "【站点数仓·系统诊断】"
