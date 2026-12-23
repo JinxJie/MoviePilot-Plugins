@@ -410,17 +410,32 @@ def _preset_rules() -> dict[str, dict[str, tuple[FieldRule, ...]]]:
             )
             for label in NEXUS_SEED_LABELS
         ),
-        "join_time": tuple(
+        "join_time": (
+            *(
+                FieldRule(
+                    "join_time",
+                    (
+                        _label_row_xpath((label,), "rowhead"),
+                        _label_sibling_xpath((label,)),
+                    ),
+                    filters=("normalize_space",),
+                    source_kind="join",
+                )
+                for label in NEXUS_JOIN_LABELS
+            ),
+            # IPT 等站点在个人资料页直接显示「Joined 12 Nov 2025 · 1 year ago」。
             FieldRule(
                 "join_time",
                 (
-                    _label_row_xpath((label,), "rowhead"),
-                    _label_sibling_xpath((label,)),
+                    (
+                        "//*[self::span or self::td]["
+                        "starts-with(normalize-space(.), 'Joined') and "
+                        "contains(normalize-space(.), ' 20')]"
+                    ),
                 ),
                 filters=("normalize_space",),
                 source_kind="join",
-            )
-            for label in NEXUS_JOIN_LABELS
+            ),
         ),
         "bonus_per_hour": (
             FieldRule(

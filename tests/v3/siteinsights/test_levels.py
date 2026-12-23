@@ -667,3 +667,74 @@ def test_partial_refresh_keeps_previous_complete_cache(monkeypatch):
     assert [level.name for level in refreshed.levels] == ["Power User", "Veteran User"]
     assert "不完整" in refreshed.message
     assert len(storage["levels-rules"]["1"]["levels"]) == 2
+
+
+def test_level_info_cache_invalidates_on_adapter_or_domain_change(monkeypatch):
+    from app.plugins.siteinsights.site_routes import SiteAdapter, adapter_signature
+
+    assert adapter_signature(None, "One.Invalid") == adapter_signature(
+        None, "one.invalid"
+    )
+    assert adapter_signature(
+        SiteAdapter(engine="nexusphp"), "one.invalid"
+    ) != adapter_signature(SiteAdapter(engine="gazelle"), "one.invalid")
+    assert adapter_signature(
+        SiteAdapter(profile_url="https://one.invalid/user.php?id={userid}"),
+        "one.invalid",
+    ) != adapter_signature(SiteAdapter(profile_url=""), "one.invalid")
+    assert adapter_signature(
+        SiteAdapter(level_name_xpath="//span[@class='level']"), "one.invalid"
+    ) != adapter_signature(SiteAdapter(level_name_xpath=""), "one.invalid")
+
+    instance = plugin.SiteInsights()
+    instance.init_plugin({"enabled": True})
+    storage = {}
+    entries = [
+        LevelEntry(name="Power User", weeks=4, download=250 * 1024**3, ratio=2.0),
+        LevelEntry(name="Veteran User", weeks=60, download=2 * 1024**4, ratio=4.0),
+    ]
+    calls = _level_info(
+        instance,
+        monkeypatch,
+        storage,
+        levels_result=(entries, "FAQ", "https://one.invalid/faq.php", ""),
+        seed_result=(834658.8, "2026-12-16", ""),
+    )
+    site = Site(
+        id="1",
+        name="测试站",
+        level="Veteran User",
+        username="alice",
+        joined="2025-06-23",
+    )
+    site._domain = "one.invalid"
+    monkeypatch.setattr(plugin, "collect_site", lambda *_args, **_kwargs: site)
+
+    first = instance.level(None, 1)
+    assert first.parsed and calls == {"rules": 1, "seed": 1}
+    assert instance.level(None, 1).parsed and calls == {"rules": 1, "seed": 1}
+    first_signature = storage["levels-info"]["1"]["signature"]
+
+    adapter = SiteAdapter(
+        engine="nexusphp",
+        profile_url="https://one.invalid/user.php?id={userid}",
+        level_name_xpath="//span[@class='level']",
+    )
+    instance._cfg = instance._cfg.model_copy(update={"site_adapters": {"1": adapter}})
+    assert instance.level(None, 1).parsed and calls == {"rules": 1, "seed": 2}
+    second_signature = storage["levels-info"]["1"]["signature"]
+    assert second_signature != first_signature
+    assert instance.level(None, 1).parsed and calls == {"rules": 1, "seed": 2}
+
+    instance._cfg = instance._cfg.model_copy(
+        update={
+            "site_adapters": {
+                "1": adapter.model_copy(update={"level_name_xpath": "//b"})
+            }
+        }
+    )
+    assert instance.level(None, 1).parsed and calls == {"rules": 1, "seed": 3}
+
+    site._domain = "two.invalid"
+    assert instance.level(None, 1).parsed and calls == {"rules": 1, "seed": 4}
+    assert storage["levels-info"]["1"]["signature"] != second_signature

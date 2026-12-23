@@ -62,6 +62,8 @@ def test_default_candidate_order_matches_legacy():
     assert site_routes.profile_candidates(BASE, "42", "alice") == [
         BASE + "userdetails.php?id=42",
         BASE + "user.php?id=42",
+        BASE + "u/42",
+        BASE + "user.php?u=42",
         BASE + "users/alice",
     ]
     uuid = "12345678-1234-1234-1234-1234567890ab"
@@ -144,6 +146,9 @@ def test_fetch_discovered_profiles_follows_same_host_redirects_only():
     assert site_routes.fetch_discovered_profiles(
         LoginRedirect(), BASE, "42", "alice"
     ) == ([], 1)
+    assert site_routes.fetch_discovered_profiles(
+        LoginRedirect(), BASE, "42", "alice", with_reason=True
+    ) == ([], 1, "logged_out")
 
     class CrossHost(Client):
         def get_res(self, url, allow_redirects):

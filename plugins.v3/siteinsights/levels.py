@@ -63,7 +63,7 @@ _SPECIAL_GROUP = re.compile(
     r"vip|贵宾|貴賓|retiree|养老|養老|donor|捐赠|捐贈", re.IGNORECASE
 )
 _MANAGER_GROUP = re.compile(
-    r"uploader|发布员|發佈員|moderator|版主|admin|管理|staff|总版主|總版主",
+    r"uploader|发布员|發佈員|moderator|版主|admin|管理|staff|sysop|team leader|组长|組長|总版主|總版主",
     re.IGNORECASE,
 )
 _POINTS_LABEL = re.compile(

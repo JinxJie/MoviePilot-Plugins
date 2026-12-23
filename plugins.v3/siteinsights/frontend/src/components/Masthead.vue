@@ -2,10 +2,11 @@
 import SiteIcon from './SiteIcon.vue';
 import SiteRow from './SiteRow.vue';
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue';
-import type { Profile, Site } from '../model';
+import { pageAge, type Profile, type Site } from '../model';
 const props = defineProps<{
   sites: Site[];
   site?: Site;
+  today?: string;
   profile?: Profile | null;
   active: string;
   busy: boolean;
@@ -13,6 +14,7 @@ const props = defineProps<{
   ready: boolean;
   canClose: boolean;
 }>();
+const siteAge = computed(() => (props.site ? pageAge(props.site.joined, props.today || '') : ''));
 const emit = defineEmits<{
   navigate: [tab: string];
   open: [id: string];
@@ -73,7 +75,7 @@ function blur(event: FocusEvent) {
     </div>
     <nav class="si-segment" aria-label="工作台">
       <button
-        v-for="tab in ['总览', '站点', '签到', '分析']"
+        v-for="tab in ['总览', '站点', '签到']"
         :key="tab"
         :aria-pressed="active === tab && !site"
         @click="emit('navigate', tab)"
@@ -126,8 +128,13 @@ function blur(event: FocusEvent) {
             @click="emit('level', site.id)"
           >
             {{ site.level }}</button
-          ><template v-if="site.level && site.joined"> · </template
-          ><template v-if="site.joined">加入于 {{ site.joined }}</template></template
+          ><template v-if="site.level"> · </template
+          ><template v-if="site.joined"
+            >加入于 {{ site.joined.slice(0, 10)
+            }}<template v-if="siteAge">
+              · <span class="si-pageage-inline">P龄 {{ siteAge }}</span></template
+            ></template
+          ><span v-else class="si-muted">P龄 —</span></template
         ><template v-else>{{ date.format(now) }} · {{ sites.length }} 个站点</template>
       </div>
     </div>

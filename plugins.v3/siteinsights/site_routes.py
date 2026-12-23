@@ -110,6 +110,24 @@ def adapter_fingerprint(template: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest() if raw else ""
 
 
+def adapter_signature(adapter: Any = None, domain: str = "") -> str:
+    """Hash the full adapter configuration and site domain for cache validation."""
+    payload: dict[str, Any] = {"domain": str(domain or "").strip().lower()}
+    data: dict[str, Any] = {}
+    if adapter is not None:
+        dump = getattr(adapter, "model_dump", None)
+        if callable(dump):
+            raw = dump(mode="json")
+            data = dict(raw) if isinstance(raw, dict) else {}
+        elif isinstance(adapter, dict):
+            data = dict(adapter)
+    for key in sorted(data):
+        value = data[key]
+        payload[str(key)] = value if isinstance(value, str) else str(value or "")
+    raw_payload = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(raw_payload.encode("utf-8")).hexdigest()
+
+
 def _action_in_path(path: str) -> bool:
     decoded = unquote(path).lower()
     for segment in decoded.split("/"):
@@ -293,6 +311,9 @@ def profile_candidates(
             add(urljoin(base, f"userdetails.php?uuid={quoted}"))
         add(urljoin(base, f"userdetails.php?id={quoted}"))
         add(urljoin(base, f"user.php?id={quoted}"))
+        # IPTorrents 等站点使用 /u/<id> 或 user.php?u=<id> 的个人主页路径。
+        add(urljoin(base, f"u/{quoted}"))
+        add(urljoin(base, f"user.php?u={quoted}"))
     if username:
         add(urljoin(base, f"users/{quote(username, safe='')}"))
     if userid and not username:
@@ -478,50 +499,58 @@ def fetch_discovered_profiles(
     userid: str = "",
     username: str = "",
     seen: set[str] | None = None,
-) -> tuple[list[str], int]:
+    with_reason: bool = False,
+) -> tuple[list[str], int] | tuple[list[str], int, str]:
     """读取站点首页并发现当前账号个人中心链接，最多跟随 2 次同站 HTTPS 跳转。"""
     base_host = urlsplit(base).hostname or ""
     current = base
     requests = 0
+
+    def result(
+        links: list[str], count: int, reason: str
+    ) -> tuple[list[str], int] | tuple[list[str], int, str]:
+        return (links, count, reason) if with_reason else (links, count)
+
     if seen and base in seen:
-        return [], 0
+        return result([], 0, "unavailable")
     for _ in range(3):
         if seen:
             seen.add(current)
         try:
             response = client.get_res(url=current, allow_redirects=False)
         except _NETWORK_ERRORS:
-            return [], requests + 1
+            return result([], requests + 1, "unavailable")
         requests += 1
         if response is None:
-            return [], requests
+            return result([], requests, "unavailable")
         status = getattr(response, "status_code", 0)
         if status in (301, 302, 303, 307, 308):
             target = _location(response)
             if not target:
-                return [], requests
+                return result([], requests, "unavailable")
             try:
                 next_url = urljoin(current, target).split("#", 1)[0]
                 parts = urlsplit(next_url)
             except ValueError:
-                return [], requests
+                return result([], requests, "unavailable")
+            if _login_location(parts.path) or _login_location(target):
+                return result([], requests, "logged_out")
             if (
                 parts.scheme != "https"
                 or not _same_host(parts.hostname or "", base_host)
                 or parts.port not in (None, 443)
                 or parts.username
                 or parts.password
-                or _login_location(parts.path)
-                or _login_location(target)
             ):
-                return [], requests
+                return result([], requests, "unavailable")
             current = next_url
             continue
         if status != 200:
-            return [], requests
+            return result([], requests, "unavailable")
         html = response_text(response)
-        return discover_profile_links(html, base, userid, username), requests
-    return [], requests
+        links = discover_profile_links(html, base, userid, username)
+        return result(links, requests, "" if links else "no_profile")
+    return result([], requests, "unavailable")
 
 
 def fetch_gazelle_user(

@@ -94,6 +94,138 @@ _BUTTERFLY_PRESET: dict[str, Any] = {
     ],
 }
 
+_STAGEABOVE_PRESET: dict[str, Any] = {
+    "source_title": "站点等级与权限规则",
+    "source_url": "https://www.stageabove.top/rules",
+    "levels": [
+        _level(
+            "Peasant",
+            requirement="分享率触发布衣降级条件时降为布衣（Lv.0）；需改善分享率以恢复。",
+            privileges=["下载与部分互动权限受限。"],
+        ),
+        _level(
+            "User",
+            requirement="注册即获得（初始等级）；分享率低于 1 会按布衣规则处理。",
+            privileges=["基础浏览、下载、求种、候选、评论与集市权限。"],
+        ),
+        _level(
+            "Power User",
+            weeks=4,
+            seed_points=40000,
+            download=50 * _GIB,
+            ratio=1.05,
+            downgrade_ratio=0.95,
+            requirement="注册满 4 周；累计做种积分 ≥ 40,000；下载量 ≥ 50 GB；分享率 ≥ 1.05。",
+            privileges=["可发布种子。", "首次升级奖励：永久邀请 ×1。"],
+        ),
+        _level(
+            "Elite User",
+            weeks=8,
+            seed_points=80000,
+            download=120 * _GIB,
+            ratio=1.55,
+            downgrade_ratio=1.45,
+            requirement="注册满 8 周；累计做种积分 ≥ 80,000；下载量 ≥ 120 GB；分享率 ≥ 1.55。",
+        ),
+        _level(
+            "Crazy User",
+            weeks=15,
+            seed_points=150000,
+            download=300 * _GIB,
+            ratio=2.05,
+            downgrade_ratio=1.95,
+            requirement="注册满 15 周；累计做种积分 ≥ 150,000；下载量 ≥ 300 GB；分享率 ≥ 2.05。",
+            privileges=["首次升级奖励：永久邀请 ×2。"],
+        ),
+        _level(
+            "Insane User",
+            weeks=25,
+            seed_points=250000,
+            download=500 * _GIB,
+            ratio=2.55,
+            downgrade_ratio=2.45,
+            requirement="注册满 25 周；累计做种积分 ≥ 250,000；下载量 ≥ 500 GB；分享率 ≥ 2.55。",
+        ),
+        _level(
+            "Veteran User",
+            weeks=40,
+            seed_points=400000,
+            download=750 * _GIB,
+            ratio=3.05,
+            downgrade_ratio=2.95,
+            requirement="注册满 40 周；累计做种积分 ≥ 400,000；下载量 ≥ 750 GB；分享率 ≥ 3.05。",
+            privileges=["首次升级奖励：永久邀请 ×3。"],
+        ),
+        _level(
+            "Extreme User",
+            weeks=60,
+            seed_points=600000,
+            download=1024 * _GIB,
+            ratio=3.55,
+            downgrade_ratio=3.45,
+            requirement="注册满 60 周；累计做种积分 ≥ 600,000；下载量 ≥ 1024 GB；分享率 ≥ 3.55。",
+        ),
+        _level(
+            "Ultimate User",
+            weeks=80,
+            seed_points=800000,
+            download=1536 * _GIB,
+            ratio=4.05,
+            downgrade_ratio=3.95,
+            requirement="注册满 80 周；累计做种积分 ≥ 800,000；下载量 ≥ 1536 GB；分享率 ≥ 4.05。",
+            privileges=["首次升级奖励：永久邀请 ×5。"],
+        ),
+        _level(
+            "Stage Master",
+            weeks=100,
+            seed_points=1000000,
+            download=3072 * _GIB,
+            ratio=4.55,
+            downgrade_ratio=4.45,
+            requirement="注册满 100 周；累计做种积分 ≥ 1,000,000；下载量 ≥ 3072 GB；分享率 ≥ 4.55。",
+            privileges=["首次升级奖励：永久邀请 ×10。", "永久保号。"],
+        ),
+        _level(
+            "VIP",
+            requirement="特殊等级，不参与自动升级，按站点安排调整。",
+            privileges=["可使用资源界面、发送邀请与进入成人区。", "封存后永久保号。"],
+        ),
+        _level(
+            "Retiree",
+            requirement="特殊等级，不参与自动升级，按站点安排调整。",
+        ),
+        _level(
+            "Uploader",
+            requirement="特殊等级，不参与自动升级，按站点安排调整。",
+            privileges=["可发布官方区域，并设置促销、H&R、置顶与匿名发布。"],
+        ),
+        _level(
+            "Team Leader",
+            requirement="特殊等级，不参与自动升级，按站点安排调整。",
+        ),
+        _level(
+            "Moderator",
+            requirement="特殊等级，不参与自动升级，按站点安排调整。",
+            privileges=["可使用站点目录与内容管理权限。"],
+        ),
+        _level(
+            "Administrator",
+            requirement="特殊等级，不参与自动升级，按站点安排调整。",
+            privileges=["可访问管理面板并管理种子、内容与邀请。"],
+        ),
+        _level(
+            "Sysop",
+            requirement="特殊等级，不参与自动升级，按站点安排调整。",
+            privileges=["可管理用户与站点运维。"],
+        ),
+        _level(
+            "Staff Leader",
+            requirement="特殊等级，不参与自动升级，按站点安排调整。",
+            privileges=["拥有站点管理与设置权限。"],
+        ),
+    ],
+}
+
 PRESETS: dict[str, dict[str, Any]] = {
     "colapt.com": {
         "source_title": "站点等级与考核规则",
@@ -1264,6 +1396,7 @@ PRESETS: dict[str, dict[str, Any]] = {
             ),
         ],
     },
+    "stageabove.top": _STAGEABOVE_PRESET,
     "hudbt.hust.edu.cn": _BUTTERFLY_PRESET,
     "zeus.hamsters.space": _BUTTERFLY_PRESET,
 }

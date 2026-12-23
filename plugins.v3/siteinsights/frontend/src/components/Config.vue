@@ -29,6 +29,7 @@ const theme = computed(() => resolveTheme(form.value.theme, host.value.theme));
 provide('si-theme', theme);
 const cronError = ref('');
 const intervalError = ref('');
+const diagnoseError = ref('');
 const retryError = ref('');
 const validating = ref(false);
 const retentionSettings = ref<InstanceType<typeof RetentionSettings>>();
@@ -71,6 +72,7 @@ async function submit() {
   const cron = current.cron.trim().replace(/\s+/g, ' ');
   cronError.value = '';
   intervalError.value = '';
+  diagnoseError.value = '';
   retryError.value = '';
   const retryKeyword = current.signin_retry_keyword.trim();
   try {
@@ -86,6 +88,15 @@ async function submit() {
     current.refresh_interval_minutes > 1440
   ) {
     intervalError.value = '自动刷新间隔请填写 1 至 1440 的整数。';
+    return;
+  }
+  if (
+    current.diagnose_enabled &&
+    (!Number.isInteger(current.diagnose_interval_minutes) ||
+      current.diagnose_interval_minutes < 1 ||
+      current.diagnose_interval_minutes > 1440)
+  ) {
+    diagnoseError.value = '健康检查间隔请填写 1 至 1440 的整数。';
     return;
   }
   if (current.enabled && current.notify) {
@@ -416,6 +427,39 @@ function toggleSigninSite(key: 'signin_sites' | 'signin_login_sites', id: string
           >排行数量<input v-model.number="form.top_n" required type="number" min="1" max="20"
         /></label>
         <p class="si-muted">通知渠道跟随 MoviePilot 的「插件」消息设置。</p>
+        <div class="si-diagnose-config">
+          <h3>系统健康检查</h3>
+          <label class="si-line"
+            >自动健康检查<input
+              v-model="form.diagnose_enabled"
+              name="diagnose_enabled"
+              type="checkbox"
+          /></label>
+          <label class="si-line"
+            >检查间隔（分钟）<input
+              v-model.number="form.diagnose_interval_minutes"
+              name="diagnose_interval_minutes"
+              type="number"
+              min="1"
+              max="1440"
+              step="1"
+              required
+              :disabled="!form.diagnose_enabled"
+              @input="diagnoseError = ''"
+          /></label>
+          <label class="si-line"
+            >异常时发送通知<input
+              v-model="form.diagnose_notify"
+              name="diagnose_notify"
+              type="checkbox"
+              :disabled="!form.diagnose_enabled"
+          /></label>
+          <p class="si-muted">
+            启用后默认每 60 分钟自动检查宿主模块与常用网络服务连通性，可手动填写 1 至 1440
+            分钟；仅在发现异常时发送通知。
+          </p>
+          <p v-if="diagnoseError" role="alert" class="si-neg">{{ diagnoseError }}</p>
+        </div>
       </section>
       <section v-show="tab === '异常阈值'" data-settings-tab="thresholds" class="si-card">
         <h2 class="si-heading">异常阈值</h2>

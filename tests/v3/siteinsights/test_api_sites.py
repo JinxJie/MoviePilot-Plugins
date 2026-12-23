@@ -67,10 +67,38 @@ def test_colapt_api_user_and_missing_activity(monkeypatch):
     assert result.level == "迷你罐" and result.userid == "262778"
     assert result.upload == 3370841481 and result.seeding == 427
     assert result.last_active == "" and result.signed_today is None
+    assert result.api_only
     assert "未提供最近活跃时间" in result.profile_message
     method, url, kwargs, _ = calls[0]
     assert method == "GET" and url == "https://www.colapt.com/api/v1/me/stats"
     assert kwargs["headers"]["X-API-Key"] == "secret-key"
+
+
+def test_piggo_api_reads_last_access(monkeypatch):
+    payload = {
+        "data": {
+            "user": {
+                "id": 24630,
+                "username": "jiediao",
+                "last_access": "2026-12-18 17:47:07 (1天20小时前)",
+                "created_at": "2025-11-24 22:40:31",
+                "class": {"name": "猪仔"},
+                "stats": {"uploaded": 1231453023109, "downloaded": 251427385508},
+            }
+        }
+    }
+    calls = _client(
+        monkeypatch,
+        lambda url: SimpleNamespace(status_code=200, text=json.dumps(payload)),
+    )
+    result = api_sites.read_api_user(_site("https://piggo.me/", apikey="pigkey"))
+    assert result is not None and result.ok
+    assert result.username == "jiediao" and result.level == "猪仔"
+    assert result.join_at == "2025-11-24 22:40:31"
+    assert result.last_active == "2026-12-18 17:47:07"
+    assert "最近活跃" in result.profile_message
+    assert calls[0][0] == "POST"
+    assert calls[0][1] == "https://api.piggo.me/v1/api/me"
 
 
 def test_hdarea_and_mteam_api_fields(monkeypatch):

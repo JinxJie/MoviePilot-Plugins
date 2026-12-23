@@ -1,9 +1,8 @@
 import { mount } from '@vue/test-utils';
 import { describe, expect, it, vi } from 'vitest';
 import { type Point, type Site, fmt } from '../model';
-import { calendar, daily, efficiency, indexAt, plot, summarize } from './trend';
+import { daily, indexAt, plot, summarize } from './trend';
 import Trend from './Trend.vue';
-import Analysis from './Analysis.vue';
 
 const days = ['2024-02-27', '2024-02-28', '2024-02-29'];
 const today = days[2];
@@ -68,21 +67,6 @@ describe('趋势数据', () => {
     expect(indexAt(-1, 366)).toBe(0);
     expect(indexAt(1, 366)).toBe(365);
   });
-  it('日历包含今天，按星期一开始布局，覆盖闰日', () => {
-    const leap = calendar(today, 366);
-    expect(leap.days).toHaveLength(366);
-    expect(leap.days[0]).toBe('2023-03-01');
-    expect(leap.days.at(-1)).toBe(today);
-    expect(leap.offset).toBe(2);
-    expect(calendar('2025-02-28').days).toHaveLength(365);
-  });
-  it('做种效率以有效的体积天数加权，忽略缺失与零体积', () => {
-    expect(efficiency(a, new Set(days))).toMatchObject({ count: 2, perTiB: 10 });
-    expect(efficiency(b, new Set(days)).perTiB).toBeNull();
-    expect(
-      efficiency(site('C', [point(today, { size: 0, up: 1 })]), new Set(days)).perTiB,
-    ).toBeNull();
-  });
 });
 
 describe('趋势交互', () => {
@@ -129,69 +113,5 @@ describe('趋势交互', () => {
     await wrapper.get('[role=slider]').trigger('keydown', { key: 'ArrowRight' });
     await wrapper.get('[role=slider]').trigger('keydown', { key: 'Escape' });
     expect(wrapper.emitted('update:selected')).toEqual([[days[0]], ['']]);
-  });
-});
-
-describe('分析页', () => {
-  it('日历独立于短时段，可选单站、区分零与缺失、跳转总览并打开站点', async () => {
-    const wrapper = mount(Analysis, {
-      props: {
-        sites: [{ ...a, scarcity: [{ label: '独种', count: 1, size: 100 }] }, b],
-        days: [today],
-        today,
-      },
-    });
-    expect(wrapper.get('.si-legend').text()).toContain('75.0%');
-    expect(wrapper.get('.si-scarce').text()).toContain('独种');
-    expect(wrapper.findAll('.si-cell')).toHaveLength(365);
-    expect(wrapper.get('.si-cell').attributes('title')).toContain('2023-03-02');
-    expect(wrapper.get(`[title^="${days[0]}"]`).classes()).toContain('si-level-0');
-    expect(wrapper.get(`[title^="${days[1]}"]`).classes()).toContain('si-level--1');
-    await wrapper.get('[aria-label="上传日历站点"]').setValue('B');
-    const cell = wrapper.get(`[title^="${today}"]`);
-    expect(cell.attributes('title')).toContain(fmt(10));
-    await cell.trigger('click');
-    expect(wrapper.emitted('selectDay')).toEqual([[today]]);
-    await wrapper.get('.si-legend button').trigger('click');
-    expect(wrapper.emitted('open')).toEqual([['A']]);
-    await wrapper.setProps({ sites: [a] });
-    expect(wrapper.get('.si-key strong').text()).toBe(fmt(30));
-    expect(wrapper.find('.si-chart').exists()).toBe(false);
-  });
-  it('快照更新只移除失效站点，单选和清空后不补选', async () => {
-    const c = site('C');
-    const wrapper = mount(Analysis, { props: { sites: [a, b, c], days, today } });
-    const selected = () =>
-      wrapper.findAll('.si-choices input:checked').map((el) => el.attributes('value'));
-    try {
-      expect(selected()).toEqual(['A', 'B']);
-      await wrapper.get('input[value="A"]').setValue(false);
-      await wrapper.setProps({ sites: [c, b, a] });
-      expect(selected()).toEqual(['B']);
-      expect(wrapper.find('.si-chart').exists()).toBe(false);
-      await wrapper.get('input[value="B"]').setValue(false);
-      await wrapper.setProps({ sites: [a, b, c] });
-      expect(selected()).toEqual([]);
-      await wrapper.get('input[value="C"]').setValue(true);
-      await wrapper.get('input[value="A"]').setValue(true);
-      await wrapper.setProps({ sites: [a, b] });
-      expect(selected()).toEqual(['A']);
-      expect(wrapper.find('.si-chart').exists()).toBe(false);
-    } finally {
-      wrapper.unmount();
-    }
-  });
-  it('对比默认两站，最多五站，切换无数据指标不补零', async () => {
-    const sites = [a, b, ...['C', 'D', 'E', 'F'].map((id) => site(id))];
-    const wrapper = mount(Analysis, { props: { sites, days, today } });
-    const choices = wrapper.findAll('input');
-    expect(wrapper.findAll('.si-chart path')).toHaveLength(2);
-    for (const input of choices.slice(2, 5)) await input.setValue(true);
-    expect(choices[5].element.disabled).toBe(true);
-    expect(wrapper.findAll('.si-chart path')).toHaveLength(5);
-    await wrapper.get('[aria-label="对比指标"]').setValue('seeding');
-    expect(wrapper.text()).toContain('所选时段暂无记录');
-    await wrapper.get('[aria-label="占比指标"]').setValue('seeding');
-    expect(wrapper.get('.si-center strong').text()).toBe('—');
   });
 });

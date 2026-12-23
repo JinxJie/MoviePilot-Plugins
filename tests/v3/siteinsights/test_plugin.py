@@ -179,6 +179,62 @@ def test_level_rule_links_follow_site_navigation():
     assert "https://example.test/login.php" not in urls
 
 
+def test_cached_icon_falls_back_to_site_favicon(monkeypatch):
+    from io import BytesIO
+
+    from PIL import Image
+
+    image = Image.effect_noise((32, 32), 80).convert("RGB")
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    png = buffer.getvalue()
+
+    class Response:
+        def __init__(self, content):
+            self.status_code = 200
+            self.content = content
+
+    calls = []
+
+    class FakeHTTP:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def close(self):
+            pass
+
+        def get_res(self, url, allow_redirects=True):
+            calls.append(url)
+            return Response(png if "fallback.invalid" in url else b"not-image")
+
+    monkeypatch.setattr(stats, "RequestUtils", FakeHTTP)
+    oper = Mock()
+    oper.get_icon_by_domain.return_value = None
+    oper.get_by_domain.return_value = SimpleNamespace(
+        url="https://fallback.invalid/", cookie="c=1", ua="ua", proxy=False
+    )
+    icon = stats.cached_icon(oper, "fallback.invalid")
+    assert icon.startswith("data:image/webp;base64,")
+    assert calls == ["https://fallback.invalid/favicon.ico"]
+    assert stats.cached_icon(oper, "fallback.invalid") == icon
+    assert calls == ["https://fallback.invalid/favicon.ico"]
+
+    oper.get_icon_by_domain.return_value = SimpleNamespace(base64="")
+    oper.get_by_domain.return_value = SimpleNamespace(
+        url="https://broken.invalid/", cookie="c=1", ua="ua", proxy=False
+    )
+    assert stats.cached_icon(oper, "broken.invalid") == ""
+    assert calls[-1] == "https://broken.invalid/favicon.ico"
+    assert stats.cached_icon(oper, "broken.invalid") == ""
+    assert len(calls) == 2
+
+
 def test_cached_icon_compacts_large_icons(monkeypatch):
     import base64
     from io import BytesIO

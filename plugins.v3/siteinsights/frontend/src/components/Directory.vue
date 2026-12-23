@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import SiteIcon from './SiteIcon.vue';
 import { computed, ref } from 'vue';
-import { type Site, type Config, approx, flowDay, fmt } from '../model';
+import { type Site, type Config, approx, flowDay, fmt, pageAge } from '../model';
 import RetentionState from './RetentionState.vue';
 import { notExempt, urgentFirst } from './retention';
 const props = defineProps<{ sites: Site[]; config: Config; today: string; saving: boolean }>();
@@ -14,6 +14,36 @@ const query = ref(''),
 const groups = computed(() =>
   props.config.privacy ? [] : [...new Set(Object.values(props.config.groups).filter(Boolean))],
 );
+type Cell = {
+  label: string;
+  value: string;
+  sub?: string;
+  pageage?: boolean;
+  none?: boolean;
+  title?: string;
+};
+function cells(s: Site): Cell[] {
+  const p = s.history.at(-1);
+  const age = pageAge(s.joined, props.today);
+  return [
+    { label: '上传', value: fmt(p?.upload ?? null) },
+    { label: '下载', value: fmt(p?.download ?? null) },
+    { label: '分享率', value: fmt(p?.ratio ?? null, 'ratio') },
+    { label: '做种', value: fmt(p?.seeding ?? null, 'seeding') },
+    { label: '做种体积', value: fmt(p?.size ?? null) },
+    { label: '积分', value: fmt(p?.bonus ?? null, 'bonus') },
+    { label: '下载中', value: String(p?.leeching ?? '—') },
+    { label: '未读', value: String(p?.unread ?? '—') },
+    {
+      label: 'P龄',
+      value: age || '—',
+      sub: s.joined ? s.joined.slice(0, 10) : '注册时间未知',
+      pageage: true,
+      none: !age,
+      title: s.joined ? `注册于 ${s.joined}` : '未获取到注册时间',
+    },
+  ];
+}
 const rows = computed(() =>
   props.sites
     .map((s) => {
@@ -157,19 +187,12 @@ const rows = computed(() =>
         </span>
         <span v-if="view === 'cards'" class="si-grid"
           ><span
-            v-for="(v, label) in {
-              上传: fmt(p?.upload ?? null),
-              下载: fmt(p?.download ?? null),
-              分享率: fmt(p?.ratio ?? null, 'ratio'),
-              做种: fmt(p?.seeding ?? null, 'seeding'),
-              做种体积: fmt(p?.size ?? null),
-              积分: fmt(p?.bonus ?? null, 'bonus'),
-              下载中: p?.leeching ?? '—',
-              未读: p?.unread ?? '—',
-              注册: s.joined?.slice(0, 10) || '—',
-            }"
-            :key="label"
-            >{{ label }}<b>{{ v }}</b></span
+            v-for="c in cells(s)"
+            :key="c.label"
+            :class="{ 'si-pageage-cell': c.pageage }"
+            :title="c.title"
+            >{{ c.label }}<b :class="{ 'si-pageage-none': c.none }">{{ c.value }}</b
+            ><small v-if="c.sub">{{ c.sub }}</small></span
           ></span
         ><span class="si-row"
           ><template v-if="p && (p.up != null || p.down != null)"

@@ -5,6 +5,7 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 
 from app.sdk.config import settings
 from app.sdk.network import RequestUtils
@@ -313,6 +314,24 @@ def _parse_value_text(text: str, today: date) -> tuple[date, str] | None:
         return yesterday, _stamp(yesterday, head)
     if re.match(r"^(?:刚刚|剛剛|just\s+now)(?![A-Za-z])", head, re.IGNORECASE):
         return today, today.isoformat()
+    relative_en = _RELATIVE_EN_RE.match(head)
+    if relative_en:
+        raw_amount = relative_en["n"].lower()
+        amount = 1 if raw_amount in ("a", "an") else int(raw_amount)
+        unit = relative_en["unit"].lower()
+        if 0 <= amount <= 3650:
+            if unit in ("second", "minute", "hour"):
+                days = 0
+            elif unit == "day":
+                days = amount
+            elif unit == "week":
+                days = amount * 7
+            elif unit == "month":
+                days = amount * 30
+            else:
+                days = amount * 365
+            value = today - timedelta(days=days)
+            return value, value.isoformat()
     relative = _RELATIVE_RE.match(head)
     if relative:
         amount = int(relative["n"])
@@ -346,6 +365,11 @@ def _parse_value_text(text: str, today: date) -> tuple[date, str] | None:
 
 _RELATIVE_RE = re.compile(
     r"^(?P<n>\d{1,4})\s*(?P<unit>秒钟?|秒鐘?|分钟|分鐘|分|小时|小時|时|時|天|日|周|週|星期|个月|個月|月|年)\s*前"
+)
+_RELATIVE_EN_RE = re.compile(
+    r"^(?P<n>a|an|\d{1,4})\s*"
+    r"(?P<unit>second|minute|hour|day|week|month|year)s?\s+ago(?![A-Za-z])",
+    re.IGNORECASE,
 )
 
 
@@ -582,13 +606,58 @@ def _identity_matches(root: Any, expected_userid: str, expected_username: str) -
             return True
     if expected_userid:
         # 顶栏、侧栏或用户面板中的个人中心链接都算同一账号证据。
+        uid = re.escape(expected_userid)
         for href in root.xpath("//a/@href"):
             if re.search(
-                rf"(?:userdetails\.php|user\.php)\?(?:[^\"']*&(?:amp;)?)?(?:id|uuid)={re.escape(expected_userid)}(?:\D|$)",
+                rf"(?:userdetails\.php|user\.php)\?(?:[^\"']*&(?:amp;)?)?"
+                rf"(?:id|u|uid|user_id|userid|uuid)={uid}(?:\D|$)"
+                rf"|(?:^|/)(?:u|users?)/{uid}(?:[/?#]|$)",
                 href,
             ):
                 return True
     return False
+
+
+def _identity_from_profile_url(url: str) -> tuple[str, str]:
+    """从发现到的个人主页链接反推账号 ID 或用户名。"""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "", ""
+    path = unquote(parts.path or "")
+    params = parse_qs(parts.query or "")
+    if re.search(
+        r"/(?:userdetails\.php|user\.php|usercp\.php|control_panel|profile)(?:/|$)",
+        path,
+        re.IGNORECASE,
+    ):
+        for key in ("id", "uid", "user_id", "userid", "uuid", "u"):
+            values = params.get(key) or []
+            if values and values[0].strip():
+                return values[0].strip(), ""
+        return "", ""
+    match = re.fullmatch(r"/(?:u|user|users|profile|member)/([^/]+)/?", path)
+    if match:
+        value = match.group(1).strip()
+        if not value:
+            return "", ""
+        if value.isdigit() or _UUID_RE.fullmatch(value):
+            return value, ""
+        return "", value
+    return "", ""
+
+
+def _profile_alias(url: str, base: str) -> str:
+    """部分站点 /u/<id> 会跳转到 user.php?u=<id>，只读路径直接尝试后者。"""
+    try:
+        path = unquote(urlsplit(url).path or "")
+    except ValueError:
+        return ""
+    match = re.fullmatch(r"/u/(\d+)/?", path)
+    if not match:
+        return ""
+    alias = urljoin(base, f"user.php?u={match.group(1)}")
+    return alias if alias != url else ""
 
 
 def _looks_logged_in(root: Any, expected_userid: str, expected_username: str) -> bool:
@@ -704,8 +773,6 @@ def read_profile_page(
         profile_template or (getattr(adapter, "profile_url", "") if adapter else ""),
         preset_profile,
     )
-    if not candidates or (not userid and not username):
-        return ProfilePage(message=MESSAGE_NO_ACCOUNT)
     now = today or plugin_now().date()
     last_message = MESSAGE_NOT_SECURE if insecure else MESSAGE_UNAVAILABLE
     day: date | None = None
@@ -716,6 +783,7 @@ def read_profile_page(
     gazelle: dict[str, Any] = {}
     tried: set[str] = set()
     total = 0
+    discover_reason = ""
     max_requests = max(1, min(int(max_requests), 9))
 
     try:
@@ -787,14 +855,34 @@ def read_profile_page(
                 if inspect(url):
                     break
             if day is None and total < max_requests:
-                discovered, used = site_routes.fetch_discovered_profiles(
-                    client, base, userid, username, seen=tried
+                discovered, used, discover_reason = (
+                    site_routes.fetch_discovered_profiles(
+                        client,
+                        base,
+                        userid,
+                        username,
+                        seen=tried,
+                        with_reason=True,
+                    )
                 )
                 total += used
                 for url in discovered:
                     if total >= max_requests:
                         break
+                    if not userid and not username:
+                        found_uid, found_name = _identity_from_profile_url(url)
+                        if not found_uid and not found_name:
+                            continue
+                        userid, username = found_uid, found_name
                     if inspect(url):
+                        break
+                    alias = _profile_alias(url, base)
+                    if (
+                        alias
+                        and total < max_requests
+                        and alias not in tried
+                        and inspect(alias)
+                    ):
                         break
             if (
                 day is None
@@ -821,6 +909,13 @@ def read_profile_page(
         return ProfilePage(
             message=MESSAGE_NOT_SECURE if insecure else MESSAGE_UNAVAILABLE
         )
+    if day is None and not (userid or username):
+        if discover_reason == "logged_out":
+            last_message = MESSAGE_LOGGED_OUT
+        elif discover_reason == "unavailable":
+            last_message = MESSAGE_UNAVAILABLE
+        else:
+            last_message = MESSAGE_NO_ACCOUNT
     return ProfilePage(
         root=root_result,
         message=last_message,

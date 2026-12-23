@@ -23,9 +23,14 @@ from fastapi import Depends, Query
 from sqlalchemy.exc import SQLAlchemyError
 
 from . import tnode
-from .api_sites import read_api_user
+from .api_sites import is_api_only_domain, read_api_user
 from .attendance import Attendance, AttendanceChecks
 from .clock import checked_on, plugin_now
+from .diagnostics import (
+    build_diagnosis_message,
+    check_network_connectivity,
+    check_system_modules,
+)
 from .levels import (
     CACHE_VERSION,
     LevelEntry,
@@ -41,8 +46,14 @@ from .levels import (
     read_level_rules,
 )
 from .limit_rules import parse_limit_quotes
+from .notifications import (
+    message_notice_kwargs,
+    notice_type_kwargs,
+    notification_types,
+)
 from .official import Official, read_official, read_with_reason
 from .policy import RuleCache, assess, save_profile
+from .redaction import redact_sensitive_text
 from .reports import (
     alert_lines,
     previous,
@@ -68,6 +79,7 @@ from .retention import (
     suggestion,
 )
 from .retention_profile import (
+    MESSAGE_NO_DATE,
     MESSAGE_OK,
     MESSAGE_UNAVAILABLE,
     ProfileResult,
@@ -90,7 +102,7 @@ from .signin import (
     status_of as signin_status_of,
 )
 from .site_requests import site_slot
-from .site_routes import adapter_fingerprint
+from .site_routes import adapter_fingerprint, adapter_signature
 from .statistics import (
     CronCheck,
     Directory,
@@ -120,6 +132,9 @@ PROFILE_REFRESH_MINUTES = 60
 HOST_RETRY_MINUTES = 360
 HOST_REFRESH_TIMEOUT = 15
 HOST_REFRESH_MAX_INFLIGHT = REFRESH_WORKERS
+# 宿主用户数据缺失注册时间时，插件侧补读结果的有效期与失败重试间隔。
+JOIN_TIME_TTL = timedelta(days=7)
+JOIN_TIME_RETRY = timedelta(minutes=30)
 # 前端支持的周期；长周期快照缓存只保留这些周期并限制条目数。
 SNAPSHOT_PERIODS = (1, 7, 30, 365)
 SNAPSHOT_EXTRA_LIMIT = 4
@@ -132,7 +147,7 @@ class SiteInsights(_PluginBase):
         "汇总 PT 站点流量、做种与分享率，查看趋势、贡献排行、定期报告和保号提醒。"
     )
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/siteinsights.png?h=6264376a"
-    plugin_version = "3.0.14"
+    plugin_version = "3.0.15"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "siteinsights_"
@@ -168,9 +183,11 @@ class SiteInsights(_PluginBase):
             self._snapshot_cache: dict[str, Any] | None = None
             self._snapshot_epoch = getattr(self, "_snapshot_epoch", 0) + 1
             self._lock = Lock()
+            self._join_time_lock = getattr(self, "_join_time_lock", Lock())
             self._retention_lock = getattr(self, "_retention_lock", Lock())
             self._notice_lock = getattr(self, "_notice_lock", Lock())
             self._refresh_lock = getattr(self, "_refresh_lock", Lock())
+            self._diagnose_lock = getattr(self, "_diagnose_lock", Lock())
             self._signin_lock = getattr(self, "_signin_lock", Lock())
             self._signin_cancel = Event()
             self._signin_state = SigninStatus()
@@ -184,8 +201,16 @@ class SiteInsights(_PluginBase):
 
     def get_state(self) -> bool:
         return not getattr(self, "_stopped", True) and (
-            self._cfg.enabled or self._cfg.retention or self._cfg.signin_enabled
+            self._cfg.enabled
+            or self._cfg.retention
+            or self._cfg.signin_enabled
+            or self._cfg.diagnose_enabled
         )
+
+    @staticmethod
+    def get_notification_types() -> list[Any]:
+        """Declare SiteInsights notification types for MoviePilot notification templates."""
+        return notification_types()
 
     def stop_service(self) -> None:
         self._stopped = True
@@ -353,7 +378,137 @@ class SiteInsights(_PluginBase):
             ]
         result.profile = viewer(_, cfg)
         result.revision = str(cached.get("revision") or "")
+        self._apply_join_times(result, cfg)
         return result
+
+    def _join_time_cache(self) -> dict[str, Any]:
+        try:
+            stored = self.get_data(key="join-times")
+        except (
+            SQLAlchemyError,
+            RuntimeError,
+            AttributeError,
+            TypeError,
+            ValueError,
+        ):
+            return {}
+        return dict(stored) if isinstance(stored, dict) else {}
+
+    def _apply_join_times(self, data: Snapshot | Site | None, cfg: Preferences) -> None:
+        """宿主用户数据缺少注册时间时，用插件侧补全缓存填充。"""
+        if data is None or cfg.privacy:
+            return
+        sites = data.sites if isinstance(data, Snapshot) else [data]
+        cache: dict[str, Any] | None = None
+        for site in sites:
+            if site.joined:
+                continue
+            if cache is None:
+                cache = self._join_time_cache()
+            entry = cache.get(str(site.id))
+            if not isinstance(entry, dict):
+                continue
+            join_at = str(entry.get("join_at") or "").strip()
+            if not join_at:
+                continue
+            cached_user = str(entry.get("username") or "")
+            if cached_user and site.username and cached_user != site.username:
+                continue
+            site.joined = join_at
+
+    def _remember_join_time(
+        self, site_id: str, join_at: str, *, username: str = ""
+    ) -> None:
+        value = str(join_at or "").strip()[:19]
+        if not value:
+            return
+        try:
+            date.fromisoformat(value[:10])
+        except ValueError:
+            return
+        lock = getattr(self, "_join_time_lock", None)
+        if lock is None:
+            lock = Lock()
+            self._join_time_lock = lock
+        with lock:
+            cache = self._join_time_cache()
+            cache[str(site_id)] = {
+                "join_at": value,
+                "username": username,
+                "checked_at": plugin_now().isoformat(timespec="seconds"),
+            }
+            self.save_data(key="join-times", value=cache)
+
+    def _backfill_join_time(
+        self,
+        site_id: str,
+        host_site: Any,
+        cfg: Preferences,
+        now: datetime,
+        site: Site | None = None,
+        *,
+        force: bool = False,
+        guard: Any = None,
+    ) -> str:
+        """宿主用户数据没有注册时间时，从站点 API 或个人中心补读并缓存。"""
+        if cfg.privacy or host_site is None:
+            return ""
+        site_id = str(site_id)
+        username = str(getattr(site, "username", "") or "") if site else ""
+        lock = getattr(self, "_join_time_lock", None)
+        if lock is None:
+            lock = Lock()
+            self._join_time_lock = lock
+        with lock:
+            entry = self._join_time_cache().get(site_id)
+            if isinstance(entry, dict) and not force:
+                checked_at = None
+                try:
+                    checked_at = datetime.fromisoformat(
+                        str(entry.get("checked_at") or "")
+                    )
+                except ValueError:
+                    checked_at = None
+                if checked_at is not None and checked_at.tzinfo is None:
+                    checked_at = checked_at.replace(tzinfo=now.tzinfo)
+                cached_user = str(entry.get("username") or "")
+                same_user = not (cached_user and username and cached_user != username)
+                ttl = JOIN_TIME_TTL if entry.get("join_at") else JOIN_TIME_RETRY
+                if checked_at is not None and same_user:
+                    age = now - checked_at
+                    if timedelta(0) <= age < ttl:
+                        return str(entry.get("join_at") or "")
+        join_at = ""
+        api = read_api_user(host_site, cfg.use_system_proxy)
+        if api is not None and api.ok and api.join_at:
+            join_at = api.join_at
+        if not join_at and str(getattr(host_site, "cookie", "") or "").strip():
+            adapter = cfg.site_adapters.get(site_id)
+            try:
+                profile = read_level_profile(
+                    host_site,
+                    adapter=adapter,
+                    userid=str(getattr(site, "_userid", "") or "") if site else "",
+                    username=username,
+                    today=now.date(),
+                    need_bonus=False,
+                    use_system_proxy=cfg.use_system_proxy,
+                )
+            except (OSError, ValueError, TypeError, RuntimeError):
+                profile = {}
+            join_at = str(profile.get("join_time") or "")
+        value = join_at.strip()[:19]
+        if callable(guard) and not guard():
+            return value
+        with lock:
+            cache = self._join_time_cache()
+            cache[site_id] = {
+                "join_at": value,
+                "username": username,
+                "checked_at": now.isoformat(timespec="seconds"),
+            }
+            self.save_data(key="join-times", value=cache)
+        return value
 
     def _cache_snapshot(self, cfg: Preferences, revision: str) -> None:
         if self._stopped:
@@ -373,6 +528,7 @@ class SiteInsights(_PluginBase):
             logger.warning(f"{self.plugin_name}：刷新后生成缓存快照失败：{error}")
             return
         self._supplement_signins(result)
+        self._apply_join_times(result, cfg)
         if cfg.retention:
             with self._retention_lock:
                 if cfg is self._cfg and not self._stopped:
@@ -425,6 +581,7 @@ class SiteInsights(_PluginBase):
             AttributeError,
         ):
             fresh = None
+        self._apply_join_times(fresh, cfg)
         invalid = (
             fresh is None
             or not fresh.history
@@ -591,6 +748,7 @@ class SiteInsights(_PluginBase):
                         break
         try:
             result = collect(cfg, days)
+            self._apply_join_times(result, cfg)
             result.profile = viewer(_, cfg)
             self._supplement_signins(result)
             if cfg.retention:
@@ -655,7 +813,7 @@ class SiteInsights(_PluginBase):
         sites = []
         for entry, domain in entries(oper, cfg):
             if not cfg.privacy:
-                entry.icon = cached_icon(oper, domain)
+                entry.icon = cached_icon(oper, domain, cfg.use_system_proxy)
                 entry.suggestion = suggestion(domain)
             sites.append(entry)
         return Directory(sites=sites)
@@ -695,6 +853,7 @@ class SiteInsights(_PluginBase):
                 }
             )
         services.extend(self._signin_services())
+        services.extend(self._diagnose_services())
         return services
 
     def _signin_services(self) -> list[dict[str, Any]]:
@@ -817,6 +976,105 @@ class SiteInsights(_PluginBase):
                     return
         self.start_signin(SigninRunRequest(mode="both"))
 
+    def _diagnose_services(self) -> list[dict[str, Any]]:
+        cfg = self._cfg
+        if not self.get_state() or not cfg.diagnose_enabled:
+            return []
+        minutes = int(cfg.diagnose_interval_minutes or 60)
+        return [
+            {
+                "id": f"{self.__class__.__name__}.diagnose",
+                "name": f"{self.plugin_name} · 系统健康检查",
+                "trigger": "interval",
+                "func": self._run_diagnosis,
+                "func_kwargs": {"generation": self._generation},
+                "kwargs": {
+                    "minutes": minutes,
+                    "coalesce": True,
+                    "max_instances": 1,
+                },
+            }
+        ]
+
+    def _run_diagnosis(self, generation: int | None = None) -> None:
+        if self._stopped or generation != self._generation:
+            return
+        cfg = self._cfg
+        if not cfg.diagnose_enabled:
+            return
+        lock = self._diagnose_lock
+        if not lock.acquire(blocking=False):
+            return
+        try:
+            if self._stopped or generation != self._generation:
+                return
+            try:
+                module_results = check_system_modules(ModuleManager())
+            except (
+                RuntimeError,
+                AttributeError,
+                TypeError,
+                ValueError,
+                OSError,
+            ) as error:
+                module_results = [
+                    {
+                        "id": "module-manager",
+                        "name": "宿主模块",
+                        "ok": False,
+                        "detail": redact_sensitive_text(error),
+                    }
+                ]
+            if self._stopped or generation != self._generation:
+                return
+            proxies = getattr(settings, "PROXY", None) if cfg.use_system_proxy else None
+            ua = str(
+                getattr(settings, "USER_AGENT", "")
+                or getattr(settings, "SITE_USER_AGENT", "")
+                or ""
+            )
+            network_results = check_network_connectivity(
+                proxies=proxies,
+                ua=ua,
+                timeout=8,
+            )
+            if self._stopped or generation != self._generation:
+                return
+            has_issue, message = build_diagnosis_message(
+                module_results, network_results
+            )
+            if not message:
+                return
+            if has_issue:
+                logger.warning(f"{self.plugin_name}：{message}")
+            else:
+                logger.info(f"{self.plugin_name}：{message}")
+            if not has_issue or not cfg.diagnose_notify:
+                return
+            event = (
+                f"siteinsights:diagnose:{plugin_now().date().isoformat()}:"
+                f"{fingerprint(message)}"
+            )
+            try:
+                self._deliver_notice(
+                    "【站点数仓·系统诊断】",
+                    message,
+                    event,
+                    "siteinsights_diagnose",
+                )
+            except (
+                RuntimeError,
+                ValueError,
+                TypeError,
+                AttributeError,
+                OSError,
+            ) as error:
+                logger.warning(
+                    f"{self.plugin_name}：发送系统诊断通知失败：{redact_sensitive_text(error)}"
+                )
+        finally:
+            lock.release()
+
     def _report_service(self) -> list[dict[str, Any]]:
         if (
             not self.get_state()
@@ -876,7 +1134,11 @@ class SiteInsights(_PluginBase):
                 # 只使用当日签到任务落盘结果，避免把昨日页面状态或核验访问带入日报。
                 self._supplement_signins(data)
             messages = [
-                (report_title(label, start, end), report(data, start, end, cfg.top_n))
+                (
+                    report_title(label, start, end),
+                    report(data, start, end, cfg.top_n),
+                    "siteinsights_report",
+                )
                 for label, start, end in periods
             ]
             warn_sites = [s for s in data.sites if s.alerts]
@@ -885,9 +1147,10 @@ class SiteInsights(_PluginBase):
                     (
                         f"⚠️ 站点异常 · {len(warn_sites)} 站",
                         "\n".join(alert_lines(warn_sites)),
+                        "siteinsights_alert",
                     )
                 )
-            for title, body in messages:
+            for title, body, notice_type in messages:
                 if generation != self._generation or not self.get_state():
                     return
                 chunks = split_message(body)
@@ -896,12 +1159,13 @@ class SiteInsights(_PluginBase):
                         return
                     self.post_message(
                         mtype=MessageType.Plugin,
-                        title=(
+                        title=redact_sensitive_text(
                             title
                             if len(chunks) == 1
                             else f"{title} ({index}/{len(chunks)})"
                         ),
-                        text=chunk,
+                        text=redact_sensitive_text(chunk),
+                        **notice_type_kwargs(notice_type),
                     )
         finally:
             lock.release()
@@ -1141,6 +1405,9 @@ class SiteInsights(_PluginBase):
         use_system_proxy = self._cfg.use_system_proxy
         api = read_api_user(host_site, use_system_proxy)
         has_cookie = bool(str(getattr(host_site, "cookie", "") or "").strip())
+        api_only = bool(api and api.api_only) or is_api_only_domain(
+            str(getattr(host_site, "domain", "") or "")
+        )
         if api is not None:
             if api.last_active:
                 try:
@@ -1153,12 +1420,24 @@ class SiteInsights(_PluginBase):
                         at=api.last_active,
                         message=api.profile_message or "已读取站点 API 最近活跃时间。",
                     )
+            if api_only:
+                # 仅支持 API Key 的站点不尝试网页 Cookie，避免误报登录失效。
+                if api.error:
+                    return ProfileResult(message=api.error)
+                return ProfileResult(
+                    message=api.profile_message
+                    or "站点仅支持 API Key，开放接口未提供最近活跃时间。"
+                )
             if not has_cookie:
                 return ProfileResult(
                     message=api.error
                     or api.profile_message
                     or "站点 API 未提供最近活跃时间。"
                 )
+        elif api_only:
+            return ProfileResult(
+                message="站点仅支持 API Key，请检查 API Key 配置或权限。"
+            )
         if tnode.is_tnode(host_site):
             tnode_user = tnode.read_user(host_site, use_system_proxy)
             if tnode_user is not None:
@@ -1198,6 +1477,11 @@ class SiteInsights(_PluginBase):
             )
         if result.day is not None:
             return result
+        if result.message and result.message not in (
+            MESSAGE_UNAVAILABLE,
+            MESSAGE_NO_DATE,
+        ):
+            return result
         if api is not None:
             if api.error:
                 return ProfileResult(message=api.error)
@@ -1231,8 +1515,11 @@ class SiteInsights(_PluginBase):
         if cfg.privacy:
             result.message = "隐私模式下不显示等级信息。"
             return result
+        adapter = cfg.site_adapters.get(result.site_id)
+        site_domain = str(getattr(site, "_domain", "") or "")
+        signature = adapter_signature(adapter, site_domain)
         if not refresh:
-            cached = self._cached_level(result.site_id, now)
+            cached = self._cached_level(result.site_id, now, signature)
             if cached is not None and (
                 cached.levels or not preset_levels(site._domain)
             ):
@@ -1266,7 +1553,6 @@ class SiteInsights(_PluginBase):
         if not host or not host.is_active or not host.domain:
             result.message = "站点不可用或已停用。"
             return result
-        adapter = cfg.site_adapters.get(result.site_id)
         levels_url = adapter.levels_url if adapter else ""
         adapter_hash = adapter_fingerprint(levels_url)
         userid, username = site._userid, site._username
@@ -1385,7 +1671,7 @@ class SiteInsights(_PluginBase):
                     )
                 else:
                     result.message = "未解析到本站等级规则，请查看站点原文。"
-            self._save_level(result)
+            self._save_level(result, signature)
             return result
         current = site.level or ""
         if not current:
@@ -1476,6 +1762,10 @@ class SiteInsights(_PluginBase):
             result.message = "站点 API 未提供做种积分，需配置网页 Cookie 查看完整进度。"
         if not result.join_time:
             result.join_time = site.joined or ""
+        if result.join_time:
+            self._remember_join_time(
+                str(site_id), result.join_time, username=site.username
+            )
         result.current_level = current
         result.current_index = match_current(levels, current)
         latest = site.history[-1] if site.history else None
@@ -1503,15 +1793,19 @@ class SiteInsights(_PluginBase):
         )
         if result.progress and not current:
             result.progress.message = "当前等级尚未读取，暂无法计算升级缺口。"
-        self._save_level(result)
+        self._save_level(result, signature)
         return result
 
-    def _cached_level(self, site_id: str, now: datetime) -> LevelInfo | None:
+    def _cached_level(
+        self, site_id: str, now: datetime, signature: str = ""
+    ) -> LevelInfo | None:
         stored = self.get_data(key="levels-info")
         if not isinstance(stored, dict):
             return None
         record = stored.get(site_id)
         if not isinstance(record, dict):
+            return None
+        if not signature or record.get("signature") != signature:
             return None
         try:
             saved = LevelInfo.model_validate(record.get("data"))
@@ -1530,13 +1824,14 @@ class SiteInsights(_PluginBase):
             return None
         return saved
 
-    def _save_level(self, result: LevelInfo) -> None:
+    def _save_level(self, result: LevelInfo, signature: str = "") -> None:
         if not result.site_id:
             return
         stored = self.get_data(key="levels-info")
         cache = dict(stored) if isinstance(stored, dict) else {}
         cache[result.site_id] = {
             "saved_at": plugin_now().isoformat(timespec="seconds"),
+            "signature": signature,
             "data": result.model_dump(mode="json"),
         }
         self.save_data(key="levels-info", value=cache)
@@ -1574,7 +1869,7 @@ class SiteInsights(_PluginBase):
             result.message = "站点不在统计范围内。"
             return result
         site = collect_site(cfg, site_id, 1, now)
-        if not site or not site._account or not site._userid:
+        if not site:
             result.message = "缺少有效账号快照，请先刷新站点数据。"
             return result
         key = (today.isoformat(), site._account, site._userid)
@@ -1586,7 +1881,11 @@ class SiteInsights(_PluginBase):
                     update={"site_id": result.site_id, "updated": False}
                 )
         stored = self.get_data(key="retention-dates") or {}
-        record = stored.get(site._account) if isinstance(stored, dict) else None
+        record = (
+            stored.get(site._account)
+            if site._account and isinstance(stored, dict)
+            else None
+        )
         record = record if isinstance(record, dict) else {}
         if not refresh and checked_on(record.get("profile_checked_at", ""), today):
             result.ok = bool(record.get("profile"))
@@ -1600,7 +1899,9 @@ class SiteInsights(_PluginBase):
             )
             self._profile_cache[result.site_id] = (key, monotonic(), result)
             return result
-        profile = self._read_site_profile(site.id, site._userid, site._username, today)
+        profile = self._read_site_profile(
+            site.id, site._userid, site._username or site.username, today
+        )
         checked_at = now.isoformat(timespec="seconds")
         result.checked_at = checked_at
         result.message = profile.message or MESSAGE_UNAVAILABLE
@@ -1608,6 +1909,11 @@ class SiteInsights(_PluginBase):
         result.last_login = profile.day.isoformat() if profile.day else ""
         result.last_at = profile.at or result.last_login
         if profile.day is None:
+            self._profile_cache[result.site_id] = (key, monotonic(), result)
+            return result
+        if not site._account or not site._userid:
+            # 宿主暂无该站账号快照时仍展示最近动向，但不写回保号记录。
+            result.updated = False
             self._profile_cache[result.site_id] = (key, monotonic(), result)
             return result
         with self._retention_lock:
@@ -2068,6 +2374,7 @@ class SiteInsights(_PluginBase):
             site = None
         if not site:
             return False
+        self._apply_join_times(site, cfg)
         try:
             host_row = SiteOper().get(int(site_id))
         except (
@@ -2160,6 +2467,50 @@ class SiteInsights(_PluginBase):
             else:
                 ok = False
                 self._record_host_failure(site_id, True)
+        if not cfg.privacy:
+            # 宿主用户数据没有注册时间时，由插件从站点 API 或个人中心补读并缓存。
+            try:
+                latest = collect_site(cfg, int(site_id), 1, now)
+            except (
+                SQLAlchemyError,
+                RuntimeError,
+                ValueError,
+                TypeError,
+                OverflowError,
+            ):
+                latest = None
+            has_credentials = bool(
+                host_row is not None
+                and (
+                    str(getattr(host_row, "cookie", "") or "").strip()
+                    or str(getattr(host_row, "apikey", "") or "").strip()
+                )
+            )
+            if latest is not None and not latest.joined and has_credentials:
+                try:
+                    with site_slot():
+                        self._backfill_join_time(
+                            site_id,
+                            host_row,
+                            cfg,
+                            now,
+                            latest,
+                            force=fresh_profile,
+                            guard=lambda: (
+                                not self._stopped
+                                and generation == self._generation
+                                and cfg is self._cfg
+                            ),
+                        )
+                except (
+                    SQLAlchemyError,
+                    RuntimeError,
+                    AttributeError,
+                    TypeError,
+                    ValueError,
+                    OSError,
+                ):
+                    pass
         try:
             host = SiteOper().get(int(site_id))
             if host and host.is_active and host.domain:
@@ -2238,14 +2589,23 @@ class SiteInsights(_PluginBase):
         finally:
             self._notice_lock.release()
 
-    def _deliver_notice(self, title: str, text: str, event_key: str) -> None:
+    def _deliver_notice(
+        self,
+        title: str,
+        text: str,
+        event_key: str,
+        notice_type: str = "siteinsights_retention",
+    ) -> None:
         # 保号提醒需要可确认送达：优先使用宿主持久化同步投递，失败会抛错以保留重试。
+        title = redact_sensitive_text(title)
+        text = redact_sensitive_text(text)
         strict = getattr(getattr(self, "chain", None), "post_message_strict", None)
         if not callable(strict):
             self.post_message(
                 mtype=MessageType.Plugin,
                 title=title,
                 text=text,
+                **notice_type_kwargs(notice_type),
             )
             return
         from app.schemas.message import Message
@@ -2258,6 +2618,7 @@ class SiteInsights(_PluginBase):
                 link=settings.MP_DOMAIN(
                     f"#/plugins?tab=installed&id={self.__class__.__name__}"
                 ),
+                **message_notice_kwargs(self, notice_type),
             ),
             event_key=event_key,
         )

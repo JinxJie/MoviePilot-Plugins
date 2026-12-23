@@ -65,6 +65,8 @@ def page(body: str, who: str = "alice", uid: str = "42") -> str:
         ("<div>Last Login: Yesterday 21:00</div>", TODAY - timedelta(days=1)),
         ("<div>最近动向：刚刚</div>", TODAY),
         ("<div>最近动向：3天前</div>", TODAY - timedelta(days=3)),
+        ("<div>Last Login: 2 hours ago</div>", TODAY),
+        ("<div>Last seen: 3 days ago</div>", TODAY - timedelta(days=3)),
     ],
 )
 def test_explicit_login_date_formats(body, expected):
@@ -76,7 +78,7 @@ def test_explicit_login_date_formats(body, expected):
     [
         "<tr><th>Last Login IP</th><td>2026-12-13</td></tr>",
         "<tr><th>最近访问记录</th><td>共 26 条记录</td></tr>",
-        "<tr><th>最近登录</th><td>2 hours ago</td></tr>",
+        "<tr><th>最近登录</th><td>2 hours later</td></tr>",
         "<tr><th>最近登录</th><td>2027-01-10</td></tr>",
         '<tr style="display:none"><th>最近登录</th><td>2026-12-13</td></tr>',
         "<script>document.write('最近登录 2026-12-13')</script>",
@@ -306,6 +308,35 @@ def test_read_only_profile_requests_and_fallback(monkeypatch):
     assert FakeHTTP.kwargs["accept_type"] == "text/html"
 
 
+def test_discovered_iptorrents_profile_without_snapshot_id(monkeypatch):
+    class Redirect(FakeResponse):
+        headers: ClassVar[dict[str, str]] = {"Location": "/user.php?u=2216594"}
+
+    home = (
+        '<div class="user-panel"><a href="/u/2216594">jiediao</a></div>'
+        '<a href="/peers?u=2216594">Peers</a>'
+    )
+    profile_page = (
+        "<title>jiediao - IPTorrents - #1 Private Tracker</title>"
+        "<div>Joined 12 Nov 2025 · 1 year ago Last seen 1 minute ago</div>"
+        '<a href="/u/2216594">jiediao</a>'
+    )
+    FakeHTTP.calls = []
+    FakeHTTP.responses = [
+        FakeResponse(200, home),
+        Redirect(302),
+        FakeResponse(200, profile_page),
+    ]
+    monkeypatch.setattr(profile, "RequestUtils", FakeHTTP)
+    result = profile.read_last_login(site(), "", "", TODAY)
+    assert result.day == TODAY and result.message == profile.MESSAGE_OK
+    assert FakeHTTP.calls == [
+        ("https://one.invalid/", False),
+        ("https://one.invalid/u/2216594", False),
+        ("https://one.invalid/user.php?u=2216594", False),
+    ]
+
+
 def read_pages(monkeypatch, *pages):
     monkeypatch.setattr(profile, "RequestUtils", FakeHTTP)
     monkeypatch.setattr(
@@ -362,8 +393,17 @@ def test_profile_failures_report_safe_messages(monkeypatch):
         == profile.MESSAGE_NOT_SECURE
     )
     assert FakeHTTP.calls[0] == ("https://one.invalid/userdetails.php?id=42", False)
+    FakeHTTP.calls = []
+    FakeHTTP.responses = [FakeResponse(200, "<html><body>no links</body></html>")]
     no_account = profile.read_last_login(site(), "", "", TODAY)
     assert no_account.message == profile.MESSAGE_NO_ACCOUNT
+
+    FakeHTTP.calls = []
+    FakeHTTP.responses = []
+    assert (
+        profile.read_last_login(site(), "", "", TODAY).message
+        == profile.MESSAGE_UNAVAILABLE
+    )
 
     FakeHTTP.calls = []
     FakeHTTP.responses = []
@@ -515,6 +555,50 @@ def test_refresh_login_rejects_account_change_and_keeps_old_dates(monkeypatch):
     response = instance.refresh_login(None, ProfileRefreshRequest(site_id="1"))
     assert not response.saved and "账号" in response.message
     assert "retention-dates" not in storage
+
+
+def test_profile_without_snapshot_reads_recent_activity_without_saving(monkeypatch):
+    instance, _, storage, _ = harness(monkeypatch)
+    snapshot = Site(id="1", name="站点 1", alerts=["暂无有效快照"])
+    monkeypatch.setattr(
+        plugin,
+        "collect_site",
+        lambda cfg, sid, *a, **k: snapshot if str(sid) == "1" else None,
+    )
+    read = Mock(
+        return_value=profile.ProfileResult(
+            day=TODAY,
+            message=profile.MESSAGE_OK,
+            at=f"{TODAY.isoformat()} 09:30:00",
+        )
+    )
+    monkeypatch.setattr(plugin, "read_last_login", read)
+    result = instance.profile(None, 1)
+    assert result.ok and not result.updated
+    assert result.last_login == TODAY.isoformat()
+    assert result.last_at == f"{TODAY.isoformat()} 09:30:00"
+    assert result.message == profile.MESSAGE_OK
+    assert "retention-dates" not in storage
+    assert read.call_args.args[1:] == ("", "", TODAY)
+
+
+def test_api_only_site_skips_web_profile(monkeypatch):
+    from app.plugins.siteinsights.api_sites import ApiUser
+
+    instance, _, _, _ = harness(monkeypatch)
+    monkeypatch.setattr(
+        plugin,
+        "read_api_user",
+        lambda *_args: ApiUser(
+            api_only=True,
+            profile_message="SunnyPT 仅支持 API Key，开放接口未提供最近活跃时间，无法读取最近动向。",
+        ),
+    )
+    read = Mock()
+    monkeypatch.setattr(plugin, "read_last_login", read)
+    result = instance._read_site_profile("1", "42", "alice", TODAY)
+    assert result.day is None and "仅支持 API Key" in result.message
+    read.assert_not_called()
 
 
 def test_profile_endpoint_reads_caches_and_refreshes(monkeypatch):
@@ -687,6 +771,8 @@ def test_defaults_fail_then_homepage_link_discovered(monkeypatch):
     home = '<html><body><a href="profile/42">个人中心</a></body></html>'
     http = _fake_http(
         monkeypatch,
+        (404, ""),
+        (404, ""),
         (404, ""),
         (404, ""),
         (404, ""),

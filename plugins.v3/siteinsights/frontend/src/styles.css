@@ -692,6 +692,76 @@
   color: var(--text);
   margin-top: 3px;
 }
+.si-welcome {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+.si-pageage {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 11px 3px 8px;
+  border-radius: 999px;
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--blue) 12%, var(--card)),
+    color-mix(in srgb, var(--teal) 10%, var(--card))
+  );
+  border: 1px solid color-mix(in srgb, var(--blue) 26%, transparent);
+  color: var(--blue);
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.si-pageage svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+.si-pageage b {
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 750;
+}
+.si-pageage-inline {
+  color: var(--blue);
+  font-weight: 650;
+  background: color-mix(in srgb, var(--blue) 9%, transparent);
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+.si-grid .si-pageage-cell {
+  position: relative;
+  padding-left: 8px;
+}
+.si-grid .si-pageage-cell::before {
+  content: '';
+  position: absolute;
+  left: -4px;
+  top: 2px;
+  bottom: 2px;
+  width: 1px;
+  background: var(--sep);
+}
+.si-grid .si-pageage-cell b {
+  color: var(--blue);
+  font-weight: 750;
+}
+.si-grid .si-pageage-cell b.si-pageage-none {
+  color: var(--muted);
+  font-weight: 600;
+}
+.si-grid .si-pageage-cell small {
+  display: block;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+  margin-top: 1px;
+  white-space: nowrap;
+}
 .si-main .si-settings {
   padding: 0;
 }

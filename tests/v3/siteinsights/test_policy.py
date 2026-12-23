@@ -60,6 +60,15 @@ def test_condition_matrix(level, expected_state, expected_elapsed):
     assert status.policy_source == "站点官方规则"
 
 
+def test_api_only_site_pending_reason_mentions_api_limit():
+    cache = RuleCache(rules=rules(), verified=TODAY)
+    site = station()
+    site._domain = "sunnypt.top"
+    status = assess(site, TODAY, Preferences(retention_community=True), {}, cache)
+    assert status.state == "pending"
+    assert "仅支持 API Key" in status.reason
+
+
 @pytest.mark.parametrize(
     "days_ago,threshold,expected",
     [(19, 20, "ok"), (20, 20, "overdue"), (25, 30, "ok"), (30, 30, "overdue")],

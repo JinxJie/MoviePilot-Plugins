@@ -241,6 +241,9 @@ export interface Host {
 }
 export const defaults = {
   enabled: false,
+  diagnose_enabled: false,
+  diagnose_notify: false,
+  diagnose_interval_minutes: 60,
   retention: false,
   retention_notify: false,
   retention_notify_days: 20,
@@ -532,4 +535,46 @@ export function tile(sites: Site[], day: string, k: Tile, latest = false) {
 }
 export function tone(n: number | null) {
   return n == null || n === 0 ? '' : n > 0 ? 'si-pos' : 'si-neg';
+}
+
+function calendarDay(value: string) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec((value || '').trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const time = Date.UTC(year, month - 1, day);
+  const parsed = new Date(time);
+  if (
+    parsed.getUTCFullYear() !== year ||
+    parsed.getUTCMonth() !== month - 1 ||
+    parsed.getUTCDate() !== day
+  )
+    return null;
+  return { year, month, day, time };
+}
+export function pageAge(joined: string, today: string) {
+  const start = calendarDay(joined);
+  const end = calendarDay(today);
+  if (!start || !end || end.time < start.time) return '';
+  let months = (end.year - start.year) * 12 + (end.month - start.month);
+  if (end.day < start.day) months -= 1;
+  if (months <= 0) {
+    const days = Math.round((end.time - start.time) / 86400000);
+    return days > 0 ? `${days} 天` : '今天';
+  }
+  const years = Math.floor(months / 12);
+  const rest = months % 12;
+  if (!years) return `${rest} 个月`;
+  return rest ? `${years} 年 ${rest} 个月` : `${years} 年`;
+}
+export function totalPageAge(sites: Site[], today: string) {
+  let earliest: { site: Site; day: string; label: string } | null = null;
+  for (const site of sites) {
+    const day = (site.joined || '').slice(0, 10);
+    const label = pageAge(day, today);
+    if (!label) continue;
+    if (!earliest || day < earliest.day) earliest = { site, day, label };
+  }
+  return earliest;
 }

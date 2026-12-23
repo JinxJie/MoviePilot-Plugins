@@ -232,6 +232,7 @@ describe('等级入口', () => {
       props: {
         sites: [site],
         site,
+        today: '2026-12-23',
         active: '总览',
         busy: false,
         ready: true,
@@ -240,7 +241,8 @@ describe('等级入口', () => {
     });
     try {
       expect(masthead.text()).toContain('alice');
-      expect(masthead.text()).toContain('加入于 2025-06-23 23:22:04');
+      expect(masthead.text()).toContain('加入于 2025-06-23');
+      expect(masthead.text()).toContain('P龄 1 年 6 个月');
       await masthead.get('button.si-level-link').trigger('click');
       expect(masthead.emitted('level')).toEqual([['1']]);
     } finally {

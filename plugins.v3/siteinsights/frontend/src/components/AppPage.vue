@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import SiteIcon from './SiteIcon.vue';
 import SiteRow from './SiteRow.vue';
+import SiteScarcity from './SiteScarcity.vue';
 import {
   computed,
   defineAsyncComponent,
@@ -33,6 +34,7 @@ import {
   score,
   sum,
   periodLabel,
+  totalPageAge,
 } from '../model';
 import Trend from './Trend.vue';
 import SharePanel from './SharePanel.vue';
@@ -52,7 +54,6 @@ import ConfigPage from './Config.vue';
 import Summary from './Summary.vue';
 import Directory from './Directory.vue';
 import '../styles.css';
-const Analysis = defineAsyncComponent(() => import('./Analysis.vue'));
 const SigninPanel = defineAsyncComponent(() => import('./SigninPanel.vue'));
 const props = defineProps<Host>();
 const emit = defineEmits<{ close: [] }>();
@@ -102,6 +103,7 @@ const site = computed(() => data.value.sites.find((s) => s.id === detailId.value
 const levelSite = computed(() => data.value.sites.find((s) => s.id === levelId.value));
 const sites = computed(() => (site.value ? [site.value] : data.value.sites));
 const today = computed(() => data.value.today);
+const pageAgeInfo = computed(() => totalPageAge(data.value.sites, today.value));
 const earliest = computed(() => range(today.value, 365)[0]);
 const days = computed(() =>
   period.value
@@ -315,12 +317,6 @@ function openLevel(id: string) {
   statusDialog.value = false;
   levelId.value = id;
 }
-function choose(day: string) {
-  navigate('总览');
-  period.value = 365;
-  selected.value = day;
-  rankBy.value = 'up';
-}
 function open(id: string) {
   navigate(active.value, id);
 }
@@ -470,6 +466,7 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
           :key="pluginId"
           :sites="data.sites"
           :site="site"
+          :today="today"
           :active="active"
           :busy="loading || saving"
           :refreshing="refreshing"
@@ -485,7 +482,8 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
             settingsTab = '外观与显示';
             editing = true;
             top();
-          " />
+          "
+        />
         <p v-if="refreshStatusText" role="status" class="si-muted si-refresh-note">
           {{ refreshStatusText }}
         </p>
@@ -493,7 +491,27 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
         <template v-if="today">
           <div v-if="sites.length && (site || active === '总览')" class="si-intro">
             <div class="si-welcome">
-              {{ site ? '站点详情' : '数据总览' }}<small v-if="last">最近更新 {{ last }}</small>
+              {{ site ? '站点详情' : '数据总览' }}
+              <span
+                v-if="!site && pageAgeInfo"
+                class="si-pageage"
+                :title="`入圈自 ${pageAgeInfo.day}（${pageAgeInfo.site.name}），按最早注册站点起算`"
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <circle cx="12" cy="12" r="9" />
+                  <path d="M12 7v5l3 2" />
+                </svg>
+                总P龄 <b>{{ pageAgeInfo.label }}</b>
+              </span>
+              <small v-if="last">最近更新 {{ last }}</small>
             </div>
             <div class="si-segment">
               <button
@@ -621,13 +639,7 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
               @more="statusDialog = true"
               @refresh="requestRefresh"
             />
-            <section v-if="site" class="si-card">
-              <h2 class="si-heading">保种分布</h2>
-              <div v-for="row in site.scarcity" :key="row.label" class="si-line">
-                {{ row.label }}<b>{{ row.count }} 个 · {{ fmt(row.size) }}</b>
-              </div>
-              <p v-if="!site.scarcity.length" class="si-muted">没有可用的做种人数明细</p>
-            </section>
+            <SiteScarcity v-if="site" :rows="site.scarcity" />
             <section v-if="site" class="si-card">
               <h2 class="si-heading">历史记录</h2>
               <div class="si-scroll">
@@ -709,26 +721,8 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
               top();
             "
           />
-          <template v-else
-            ><div class="si-segment">
-              <button
-                v-for="d in [1, 7, 30, 365]"
-                :key="d"
-                :aria-pressed="period === d"
-                @click="period = d"
-              >
-                {{ periodLabel(d) }}
-              </button>
-            </div>
-            <Analysis
-              v-if="days.length"
-              :sites="sites"
-              :days="days"
-              :today="today"
-              @select-day="choose"
-              @open="open"
-          /></template> </template
-      ></template>
+        </template>
+      </template>
     </div>
     <RankingDialog
       v-if="rankDialog && !site"

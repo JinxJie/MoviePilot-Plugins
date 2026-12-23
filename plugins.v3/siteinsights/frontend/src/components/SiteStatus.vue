@@ -258,6 +258,7 @@ watch(
 function profileReason(message?: string) {
   if (!message) return '读取失败';
   if (/过期/.test(message)) return 'Key 过期';
+  if (/仅支持\s*API/i.test(message)) return 'API 无活跃';
   if (/未提供/.test(message)) return '接口无数据';
   if (/API Key/.test(message)) return 'Key 异常';
   if (/失效/.test(message)) return '登录失效';
@@ -331,16 +332,20 @@ const rows = computed(() =>
       ? profileActivity || (profile.ok ? '' : profile.message) || fallback
       : fallback;
     const label = activityLabel(activity, props.today);
-    const failed = !!profile && !profile.ok && !fallback;
+    const apiOnly =
+      !!profile && !profile.ok && !fallback && /仅支持\s*API/i.test(profile.message ?? '');
+    const failed = !!profile && !profile.ok && !fallback && !apiOnly;
     const activityText =
       label ||
       (pendingProfile
         ? '核验中'
         : failed
           ? profileReason(profile.message)
-          : profile
-            ? '未读取'
-            : '—');
+          : apiOnly
+            ? 'API 无活跃'
+            : profile
+              ? '未读取'
+              : '—');
     const activityTone =
       label && activity.slice(0, 10) === props.today ? 'si-pos' : failed ? 'si-warn' : 'si-muted';
     const signed = pending ? null : (direct.value[site.id] ?? site.signed_today);

@@ -149,6 +149,14 @@ def test_engine_detection_and_presets():
         first_value(nexus, field_rules.preset_rules("nexusphp", "join_time"))
         == "2025-06-23 23:22:04"
     )
+    joined_meta = LH.fromstring(
+        '<p class="upf-meta"><span>Joined  12 Nov 2025   · 1 year ago</span>'
+        "<span>Last seen just now</span></p>"
+    )
+    assert (
+        first_value(joined_meta, field_rules.preset_rules("nexusphp", "join_time"))
+        == "Joined 12 Nov 2025 · 1 year ago"
+    )
 
     unit3d = LH.fromstring(
         '<div class="content"><span class="badge-user" title="Power User">Power User</span>'

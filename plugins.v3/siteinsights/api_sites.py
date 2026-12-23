@@ -26,6 +26,14 @@ _API_HOSTS = {
     "uhddolby.com",
     "hddolby.com",
 }
+_API_ONLY_HOSTS = {"colapt.com", "sunnypt.top"}
+
+
+def is_api_only_domain(domain: str) -> bool:
+    host = str(domain or "").strip().lower().removeprefix("www.")
+    return any(host == item or host.endswith("." + item) for item in _API_ONLY_HOSTS)
+
+
 _MTEAM_ROLES = {
     "1": "User",
     "2": "Power User",
@@ -93,6 +101,8 @@ class ApiUser(BaseModel):
     signed_today: bool | None = None
     sign_message: str = ""
     profile_message: str = ""
+    # 站点仅允许 API Key 接入且开放接口不提供网页个人中心数据。
+    api_only: bool = False
 
     @property
     def ok(self) -> bool:
@@ -253,7 +263,8 @@ def _read_colapt(site: Any, key: str, use_system_proxy: bool) -> ApiUser:
         leeching=_integer(data.get("leeching")),
         unread=_integer(data.get("unread_messages")),
         sign_message="可乐PT 开放接口未提供最近活跃时间，无法判断自动签到状态",
-        profile_message="API Key 已连接，但可乐PT 开放接口未提供最近活跃时间；如需自动计算保号天数或自动签到状态，请配置有效网页 Cookie。",
+        profile_message="可乐PT 仅支持 API Key，开放接口未提供最近活跃时间，无法读取最近动向。",
+        api_only=True,
     )
 
 
@@ -379,7 +390,8 @@ def _read_sunnypt(site: Any, key: str, use_system_proxy: bool) -> ApiUser:
         leeching=_integer(info.get("leeching_count")),
         unread=_integer(info.get("unread_messages")),
         sign_message="SunnyPT 开放接口未提供签到状态",
-        profile_message="API Key 已连接，但 SunnyPT 开放接口未提供最近活跃时间；如需计算保号天数，请配置有效网页 Cookie。",
+        profile_message="SunnyPT 仅支持 API Key，开放接口未提供最近活跃时间，无法读取最近动向。",
+        api_only=True,
     )
 
 
@@ -451,16 +463,23 @@ def _read_piggo(site: Any, key: str, use_system_proxy: bool) -> ApiUser:
     user = info.get("user") if isinstance(info.get("user"), dict) else info
     stats = user.get("stats") if isinstance(user.get("stats"), dict) else {}
     level = user.get("class") if isinstance(user.get("class"), dict) else {}
+    last_active = _stamp(str(user.get("last_access") or "").split(" (")[0])
     return ApiUser(
         source="Piggo API",
         userid=str(user.get("id") or ""),
         username=str(user.get("username") or ""),
         level=str(level.get("name") or ""),
+        join_at=_stamp(user.get("created_at")),
         upload=_number(stats.get("uploaded")),
         download=_number(stats.get("downloaded")),
         bonus=_number(stats.get("bonus")),
+        last_active=last_active,
         sign_message="猪猪实验室开放接口未提供签到状态",
-        profile_message="API Key 已连接，但猪猪实验室开放接口未提供最近活跃时间；如需计算保号天数，请配置有效网页 Cookie。",
+        profile_message=(
+            "已读取站点 API 最近活跃时间。"
+            if last_active
+            else "API Key 已连接，但猪猪实验室开放接口未提供最近活跃时间；如需计算保号天数，请配置有效网页 Cookie。"
+        ),
     )
 
 

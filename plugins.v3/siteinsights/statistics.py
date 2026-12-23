@@ -4,21 +4,29 @@ import base64
 import binascii
 import re
 from collections.abc import Iterator
+from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
 from io import BytesIO
 from math import isfinite, ulp
+from threading import Lock
+from time import monotonic
 from typing import Any, Literal
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from anyio import NoEventLoopError, from_thread, run
 from app.db.oper.site import SiteOper
+from app.sdk.config import settings
+from app.sdk.network import RequestUtils
+from lxml import etree
 from PIL import Image
 from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_validator
 from sqlalchemy.exc import SQLAlchemyError
 
 from .clock import plugin_now
+from .proxy import proxy_for
 from .retention import Rule, Status, Suggestion, fingerprint, suggestion
+from .site_requests import site_slot
 from .site_routes import SiteAdapter
 
 # 与官方站点数据统计 v1.9.7 保持一致：基准最多向前回溯 7 天。
@@ -38,6 +46,9 @@ class Preferences(BaseModel):
     )
     retention_rules: dict[str, Rule] = {}
     enabled: bool = False
+    diagnose_enabled: bool = False
+    diagnose_notify: bool = False
+    diagnose_interval_minutes: int = Field(default=60, ge=1, le=1440)
     refresh_interval_minutes: int = Field(default=60, ge=1, le=1440)
     use_system_proxy: bool = False
     excluded: list[str] = []
@@ -475,9 +486,146 @@ def _compact_icon(icon: str) -> str:
         return icon
 
 
-def cached_icon(oper: SiteOper, domain: str) -> str:
+_ICON_FETCH_TTL = 6 * 3600
+_ICON_FETCH_TIMEOUT = 4
+_icon_fetch_lock = Lock()
+_icon_fallback: dict[str, tuple[str, float]] = {}
+_icon_failed: dict[str, float] = {}
+
+
+def _valid_cached_icon(raw: Any) -> str:
+    if not isinstance(raw, str) or not raw or len(raw) > 1048576:
+        return ""
+    icon = "".join(raw.split())
+    if not icon.startswith("data:"):
+        icon = f"data:image/png;base64,{icon}"
+    # MoviePilot 保存的站标通常为 image/ico，也兼容旧记录中的裸 Base64。
+    if not re.fullmatch(
+        r"data:image/(?:png|gif|webp|jpeg|jpg|ico|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/]+={0,2}",
+        icon,
+        re.IGNORECASE,
+    ):
+        return ""
+    return _compact_icon(icon.replace("data:image/ico;", "data:image/x-icon;"))
+
+
+def _icon_data_url(content: bytes) -> str:
+    if not content or len(content) > 1048576:
+        return ""
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        mime = "image/png"
+    elif content.startswith((b"GIF87a", b"GIF89a")):
+        mime = "image/gif"
+    elif content.startswith(b"\xff\xd8\xff"):
+        mime = "image/jpeg"
+    elif content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+        mime = "image/webp"
+    elif content.startswith(b"\x00\x00\x01\x00"):
+        mime = "image/x-icon"
+    else:
+        return ""
     try:
-        raw = getattr(oper.get_icon_by_domain(domain), "base64", None)
+        with Image.open(BytesIO(content)) as image:
+            image.verify()
+    except (OSError, ValueError, TypeError, AttributeError):
+        return ""
+    encoded = base64.b64encode(content).decode("ascii")
+    return _valid_cached_icon(f"data:{mime};base64,{encoded}")
+
+
+def _fallback_favicon(
+    oper: SiteOper, domain: str, use_system_proxy: bool = False
+) -> str:
+    """宿主未缓存站标时，读取站点 favicon 作为兜底，失败结果短暂缓存。"""
+    now = monotonic()
+    with _icon_fetch_lock:
+        cached = _icon_fallback.get(domain)
+        if cached and now - cached[1] < _ICON_FETCH_TTL:
+            return cached[0]
+        failed_at = _icon_failed.get(domain, 0.0)
+        if failed_at and now - failed_at < _ICON_FETCH_TTL:
+            return ""
+    try:
+        site = oper.get_by_domain(domain)
+    except (SQLAlchemyError, RuntimeError, ValueError, TypeError, AttributeError):
+        site = None
+    base = homepage(getattr(site, "url", None)) if site is not None else ""
+    if not base:
+        base = f"https://{domain}/"
+    elif base.startswith("http://"):
+        base = "https://" + base[len("http://") :]
+    cookie = str(getattr(site, "cookie", "") or "")
+    ua = str(getattr(site, "ua", "") or "") or settings.SITE_USER_AGENT
+    proxies = proxy_for(site, use_system_proxy) if site is not None else None
+    content = b""
+    try:
+        with (
+            closing(
+                RequestUtils(
+                    cookies=cookie,
+                    ua=ua,
+                    proxies=proxies,
+                    timeout=_ICON_FETCH_TIMEOUT,
+                    verify=True,
+                )
+            ) as client,
+            site_slot(),
+        ):
+            response = client.get_res(
+                url=urljoin(base, "favicon.ico"), allow_redirects=True
+            )
+            if response is not None and getattr(response, "status_code", None) == 200:
+                content = getattr(response, "content", b"") or b""
+            if not content:
+                page = client.get_res(url=base, allow_redirects=True)
+                if page is not None and getattr(page, "status_code", None) == 200:
+                    html = RequestUtils.get_decoded_html_content(page)
+                    root = etree.HTML(html) if isinstance(html, str) and html else None
+                    links = (
+                        root.xpath('//head/link[contains(@rel, "icon")]/@href')
+                        if root is not None
+                        else []
+                    )
+                    host = urlsplit(base).netloc.lower()
+                    for href in links[:1]:
+                        target = urljoin(base, str(href).strip())
+                        parts = urlsplit(target)
+                        if parts.scheme != "https" or parts.netloc.lower() != host:
+                            continue
+                        favicon = client.get_res(url=target, allow_redirects=True)
+                        if (
+                            favicon is not None
+                            and getattr(favicon, "status_code", None) == 200
+                        ):
+                            content = getattr(favicon, "content", b"") or b""
+                            break
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        RuntimeError,
+        AttributeError,
+        etree.LxmlError,
+    ):
+        content = b""
+    icon = _icon_data_url(content)
+    with _icon_fetch_lock:
+        if icon:
+            if len(_icon_fallback) >= 256:
+                _icon_fallback.pop(next(iter(_icon_fallback)))
+            _icon_fallback[domain] = (icon, monotonic())
+            _icon_failed.pop(domain, None)
+        else:
+            if len(_icon_failed) >= 256:
+                _icon_failed.pop(next(iter(_icon_failed)))
+            _icon_failed[domain] = monotonic()
+    return icon
+
+
+def cached_icon(oper: SiteOper, domain: str, use_system_proxy: bool = False) -> str:
+    try:
+        record = oper.get_icon_by_domain(domain)
+        raw = getattr(record, "base64", None)
     except (
         SQLAlchemyError,
         RuntimeError,
@@ -487,19 +635,15 @@ def cached_icon(oper: SiteOper, domain: str) -> str:
         AttributeError,
     ):
         return ""
-    if not isinstance(raw, str) or not raw or len(raw) > 1048576:
-        return ""
-    # MoviePilot 保存的站标通常为 image/ico，也兼容旧记录中的裸 Base64。
-    icon = "".join(raw.split())
-    if not icon.startswith("data:"):
-        icon = f"data:image/png;base64,{icon}"
-    if not re.fullmatch(
-        r"data:image/(?:png|gif|webp|jpeg|jpg|ico|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/]+={0,2}",
-        icon,
-        re.IGNORECASE,
-    ):
-        return ""
-    return _compact_icon(icon.replace("data:image/ico;", "data:image/x-icon;"))
+    missing = record is None or (isinstance(raw, str) and not raw.strip())
+    if not missing:
+        icon = _valid_cached_icon(raw)
+        if icon:
+            return icon
+        missing = isinstance(raw, str)
+    if missing:
+        return _fallback_favicon(oper, domain, use_system_proxy)
+    return ""
 
 
 def homepage(raw: Any) -> str:
@@ -602,7 +746,7 @@ def collect_site(
     if site._userid:
         site._account = fingerprint(site.id, target.domain.lower(), site._userid)
     if not cfg.privacy:
-        site.icon = cached_icon(oper, target.domain)
+        site.icon = cached_icon(oper, target.domain, cfg.use_system_proxy)
     return site
 
 
@@ -639,7 +783,7 @@ def collect(cfg: Preferences, days: int = 365, now: datetime | None = None) -> S
         if domain in access:
             site.reachable, site.checked_at = access[domain]
         if not cfg.privacy:
-            site.icon = cached_icon(oper, domain)
+            site.icon = cached_icon(oper, domain, cfg.use_system_proxy)
         sites.append(site)
     midnight = (now + timedelta(days=1)).replace(
         hour=0, minute=0, second=0, microsecond=0

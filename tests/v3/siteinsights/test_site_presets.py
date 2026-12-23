@@ -36,6 +36,7 @@ def test_presets_parse_levels_and_match_site_level_names():
     fans = levels.preset_levels("discfan.net")
     mteam = levels.preset_levels("kp.m-team.cc")
     cola = levels.preset_levels("www.colapt.com")
+    stage = levels.preset_levels("www.stageabove.top")
     assert cats and len(cats) == 17
     assert frogs and len(frogs) == 17
     assert fans and len(fans) == 16
@@ -48,6 +49,16 @@ def test_presets_parse_levels_and_match_site_level_names():
     assert levels.match_current(cola, "经典罐") == 1
     assert levels.match_current(cola, "可乐大亨") == 6
     assert cola[1].upload == 50 * 1024**3 and cola[1].snatches == 5
+    assert stage and len(stage) == 18
+    assert levels.match_current(stage, "Elite User") == 3
+    assert levels.match_current(stage, "Stage Master") == 9
+    assert levels.match_current(stage, "VIP") == 10
+    assert levels.match_current(stage, "Staff Leader") == 17
+    assert stage[3].weeks == 8 and stage[3].seed_points == 80000
+    assert stage[3].download == 120 * 1024**3 and stage[3].ratio == 1.55
+    assert stage[3].downgrade_ratio == 1.45
+    assert stage[10].group_type == "vip"
+    assert stage[13].group_type == "manager" and stage[16].group_type == "manager"
     assert levels.match_current(cats, "伯曼猫 USER") == 1
     assert levels.match_current(cats, "四川简州猫 NEXUS MASTER") == 9
     assert levels.match_current(frogs, "User") == 1
@@ -66,6 +77,11 @@ def test_presets_parse_levels_and_match_site_level_names():
         api_host("https://www.colapt.com/")
     )
     assert len(entries) == 7 and "等级" in title and url and not error
+    # 戏台之上使用 API Key，读取内置等级预设。
+    entries, title, url, error = levels.read_level_rules(
+        api_host("https://www.stageabove.top/")
+    )
+    assert len(entries) == 18 and "等级" in title and url and not error
 
 
 def test_presets_provide_official_retention_rules_without_network():

@@ -6,6 +6,7 @@ from typing import Self
 
 from pydantic import BaseModel, ValidationError, field_validator
 
+from .api_sites import is_api_only_domain
 from .clock import plugin_now
 from .official import Official, safe_failure_reason
 from .retention import Rule, Status, evaluate, normalized
@@ -339,6 +340,15 @@ def assess(
         notes.append("未读取到站点保留账号等级，请核对站规或填写保留等级。")
     effective = rule.model_copy(update={"exempt": exempt})
     status = evaluate(effective, today, threshold, site._account, level, record)
+    if (
+        status.state == "pending"
+        and site._account
+        and not record.get("profile")
+        and is_api_only_domain(site._domain)
+    ):
+        status.reason = (
+            "站点仅支持 API Key，开放接口未提供最近活跃时间，无法自动判断最近动向。"
+        )
     if status.state == "exempt":
         if rule.exempt:
             status.reason = "当前等级在自定义保留等级列表中，账号已保号。"

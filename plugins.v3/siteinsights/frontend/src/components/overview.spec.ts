@@ -264,6 +264,46 @@ describe('站点总览', () => {
       w.unmount();
     }
   });
+  it('仅支持 API Key 的站点显示无活跃数据且不标记为告警', async () => {
+    const rows = [
+      {
+        ...sites[0],
+        id: '1',
+        name: '站点1',
+        icon: '',
+        joined: '',
+        updated: '',
+        history: [],
+      },
+    ];
+    const get = vi.fn(async (path: string) => {
+      const site_id = new URLSearchParams(path.split('?')[1]).get('site_id') ?? '';
+      if (path.includes('/attendance?')) return { site_id, today, signed_today: null };
+      return {
+        site_id,
+        today,
+        ok: false,
+        updated: false,
+        last_login: '',
+        last_at: '',
+        checked_at: `${today} 12:00:00`,
+        message: 'SunnyPT 仅支持 API Key，开放接口未提供最近活跃时间，无法读取最近动向。',
+      };
+    });
+    const w = mount(SiteStatus, {
+      props: { sites: rows, today, api: { get, put: vi.fn() }, pluginId: 'Demo' },
+    });
+    try {
+      await flushPromises();
+      const badge = w.find('.status-badge');
+      expect(badge.text()).toBe('API 无活跃');
+      expect(badge.classes()).toContain('si-muted');
+      expect(badge.classes()).not.toContain('si-warn');
+      expect(badge.attributes('title')).toContain('仅支持 API Key');
+    } finally {
+      w.unmount();
+    }
+  });
   it('个人中心本次读取失败但快照已有最近动向时保留日期', async () => {
     const rows = [
       {
@@ -450,7 +490,6 @@ describe('站点总览', () => {
         '总览',
         '站点',
         '签到',
-        '分析',
       ]);
       for (const button of nav.findAll('button')) {
         await button.trigger('click');
@@ -704,7 +743,7 @@ describe('站点总览', () => {
     const w = await render(true);
     try {
       expect(w.text()).not.toContain('Alex');
-      await w.findAll('nav button')[3].trigger('click');
+      await w.findAll('nav button')[2].trigger('click');
       await flushPromises();
       const input = w.get('[aria-label="全局搜索"]');
       await input.setValue('未知站');
@@ -714,8 +753,7 @@ describe('站点总览', () => {
       expect(w.get('h1').text()).toBe('松林');
       expect(w.find('.si-results').exists()).toBe(false);
       await w.get('.si-back').trigger('click');
-      expect(w.find('[aria-label="上传日历站点"]').exists()).toBe(true);
-      expect(w.findAll('.si-cell')).toHaveLength(365);
+      expect(w.find('.si-signin').exists()).toBe(true);
     } finally {
       w.unmount();
     }

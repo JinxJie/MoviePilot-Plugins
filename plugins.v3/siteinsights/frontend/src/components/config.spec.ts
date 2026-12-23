@@ -123,6 +123,32 @@ describe('统计报告', () => {
       w.unmount();
     }
   });
+  it('系统健康检查开关与通知开关可保存', async () => {
+    const { w } = render();
+    try {
+      await w.get('nav[aria-label="设置分页"]').findAll('button')[4].trigger('click');
+      const enabled = w.get('input[name=diagnose_enabled]');
+      const notify = w.get('input[name=diagnose_notify]');
+      const interval = w.get('input[name=diagnose_interval_minutes]');
+      expect((notify.element as HTMLInputElement).disabled).toBe(true);
+      expect((interval.element as HTMLInputElement).disabled).toBe(true);
+      expect((interval.element as HTMLInputElement).value).toBe('60');
+      await enabled.setValue(true);
+      expect((notify.element as HTMLInputElement).disabled).toBe(false);
+      expect((interval.element as HTMLInputElement).disabled).toBe(false);
+      await interval.setValue('30');
+      await notify.setValue(true);
+      await w.get('form').trigger('submit');
+      await flushPromises();
+      expect(w.emitted('save')?.[0][0]).toMatchObject({
+        diagnose_enabled: true,
+        diagnose_notify: true,
+        diagnose_interval_minutes: 30,
+      });
+    } finally {
+      w.unmount();
+    }
+  });
   it('无效表达式阻止启用，但可以关闭通知', async () => {
     const { w } = render(false);
     try {

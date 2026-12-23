@@ -23,6 +23,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 
 from ..clock import plugin_now
+from ..notifications import notice_type_kwargs
+from ..redaction import redact_sensitive_text
 from ..site_requests import site_slot
 from . import sites as sites_package
 from .compat import PlaywrightHelper, secure_url, under_challenge
@@ -300,7 +302,7 @@ def _build_handler(url: str) -> type[_ISiteSigninHandler] | None:
 
 
 def _site_result(site_name: str, state: bool, message: str, action: str) -> SiteResult:
-    message = str(message or "").strip()
+    message = redact_sensitive_text(str(message or "").strip())
     success = state is True and bool(message)
     if not message:
         message = f"{action}失败，未返回可确认的结果"
@@ -329,8 +331,10 @@ def _login_result(site_info: dict[str, Any], handler: Any) -> SiteResult:
         try:
             state, message = handler().login(site_info)
         except Exception as error:  # noqa: BLE001
-            logger.warning(f"{site_info.get('name')} 模拟登录异常：{error}")
-            state, message = False, f"模拟登录失败：{error}"
+            logger.warning(
+                f"{site_info.get('name')} 模拟登录异常：{redact_sensitive_text(error)}"
+            )
+            state, message = False, f"模拟登录失败：{redact_sensitive_text(error)}"
     else:
         state, message = _login_base(site_info)
     return _site_result(str(site_info.get("name") or ""), state, message, "模拟登录")
@@ -388,8 +392,8 @@ def _login_base(site_info: dict[str, Any]) -> tuple[bool, str]:
             return False, "模拟登录失败，未识别到登录状态"
         return True, "模拟登录成功"
     except Exception as error:  # noqa: BLE001
-        logger.warning(f"{site} 模拟登录失败：{error}")
-        return False, f"模拟登录失败：{error}！"
+        logger.warning(f"{site} 模拟登录失败：{redact_sensitive_text(error)}")
+        return False, f"模拟登录失败：{redact_sensitive_text(error)}！"
 
 
 def _signin_base(site_info: dict[str, Any]) -> SiteResult:
@@ -449,8 +453,8 @@ def _signin_base(site_info: dict[str, Any]) -> SiteResult:
             return SiteResult(site, "签到成功", True, True)
         return SiteResult(site, "登录成功，签到未确认", False, True)
     except Exception as error:  # noqa: BLE001
-        logger.warning(f"{site} 签到失败：{error}")
-        return SiteResult(site, f"签到失败：{error}！", False)
+        logger.warning(f"{site} 签到失败：{redact_sensitive_text(error)}")
+        return SiteResult(site, f"签到失败：{redact_sensitive_text(error)}！", False)
 
 
 def signin_site(site_info: dict[str, Any]) -> SiteResult:
@@ -464,8 +468,10 @@ def signin_site(site_info: dict[str, Any]) -> SiteResult:
         try:
             state, message = handler().signin(site_info)
         except Exception as error:  # noqa: BLE001
-            logger.warning(f"{site_info.get('name')} 签到异常：{error}")
-            state, message = False, f"签到失败：{error}"
+            logger.warning(
+                f"{site_info.get('name')} 签到异常：{redact_sensitive_text(error)}"
+            )
+            state, message = False, f"签到失败：{redact_sensitive_text(error)}"
         result = _site_result(str(site_info.get("name") or ""), state, message, "签到")
     else:
         result = _signin_base(site_info)
@@ -566,10 +572,11 @@ def _notify(
         plugin.post_message(
             mtype=MessageType.Plugin,
             title="【站点数仓·自动签到】",
-            text="\n".join(lines),
+            text=redact_sensitive_text("\n".join(lines)),
+            **notice_type_kwargs("siteinsights_signin"),
         )
     except Exception as error:  # noqa: BLE001
-        logger.warning(f"发送自动签到通知失败：{error}")
+        logger.warning(f"发送自动签到通知失败：{redact_sensitive_text(error)}")
 
 
 def _run_mode(
@@ -615,7 +622,9 @@ def _run_mode(
             with site_slot():
                 return worker(site_info)
         except Exception as error:  # noqa: BLE001
-            logger.warning(f"{site_info.get('name')} 任务异常：{error}")
+            logger.warning(
+                f"{site_info.get('name')} 任务异常：{redact_sensitive_text(error)}"
+            )
             return SiteResult(
                 str(site_info.get("name") or ""), f"{mode}失败：{error}", False
             )

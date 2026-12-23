@@ -86,31 +86,3 @@ export function plot(rows: Samples[], bars = false) {
   });
   return { min, max, zero, lines, empty: !valid.length };
 }
-
-// Use UTC calendar arithmetic so a DST transition never duplicates or skips a day.
-export function calendar(today: string, length: 365 | 366 = 365) {
-  const end = new Date(`${today}T00:00:00Z`);
-  if (!Number.isFinite(end.getTime())) return { days: [] as string[], offset: 0 };
-  const cursor = new Date(end);
-  cursor.setUTCDate(end.getUTCDate() - length + 1);
-  const offset = (cursor.getUTCDay() + 6) % 7;
-  const days: string[] = [];
-  while (cursor <= end) {
-    days.push(cursor.toISOString().slice(0, 10));
-    cursor.setUTCDate(cursor.getUTCDate() + 1);
-  }
-  return { days, offset };
-}
-
-export function efficiency(site: Site, days: Set<string>) {
-  let uploaded = 0,
-    volume = 0,
-    count = 0;
-  for (const p of site.history) {
-    if (!days.has(p.day) || p.up === null || p.size === null || p.size <= 0) continue;
-    uploaded += p.up;
-    volume += p.size;
-    count++;
-  }
-  return { site, count, perTiB: volume ? (uploaded / volume) * 2 ** 40 : null };
-}
