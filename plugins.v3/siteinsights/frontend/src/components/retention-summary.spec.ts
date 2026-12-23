@@ -141,7 +141,7 @@ describe('站点状态保号概览', () => {
     }
     await flushPromises();
     expect(wrapper.get('.status-sign').text()).toBe('已签到');
-    expect(wrapper.text()).toContain('签到不算登录');
+    expect(wrapper.text()).not.toContain('签到不算登录');
     expect(button('待确认').get('b').text()).toBe('1');
     await select().setValue('not_exempt');
     expect(button('未保号').attributes('aria-pressed')).toBe('true');

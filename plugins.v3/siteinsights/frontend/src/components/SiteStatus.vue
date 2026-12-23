@@ -394,9 +394,6 @@ const rows = computed(() =>
       <h2 class="si-heading">站点状态</h2>
       <button type="button" @click="emit('more')">全部 {{ sites.length }} 站</button>
     </div>
-    <p v-if="!dialog" class="si-muted">
-      最近动向读取自站点个人中心的「最近动向/最近登录」。今日签到只读核验站点状态，不执行签到；签到不算登录。距上次动向达到阈值后发送提醒。
-    </p>
     <div v-if="counts.size" class="si-row retention-filter">
       <button type="button" :aria-pressed="filter === 'urgent'" @click="toggleFilter('urgent')">
         超过阈值 {{ urgentCount }} 站
@@ -514,6 +511,9 @@ const rows = computed(() =>
   </section>
 </template>
 <style scoped>
+.si-status:not(.si-status-dialog) > .si-row:first-child {
+  margin-bottom: 10px;
+}
 .retention-filter {
   flex-wrap: wrap;
   gap: 8px;

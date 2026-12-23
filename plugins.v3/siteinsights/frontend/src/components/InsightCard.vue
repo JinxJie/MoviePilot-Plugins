@@ -13,10 +13,7 @@ function alertTone(alert: string) {
 <template>
   <section v-if="insight || issues.length" class="si-card insight-card">
     <div class="si-row insight-head">
-      <div>
-        <h2 class="si-heading">数据洞察</h2>
-        <p class="si-muted insight-sub">汇总近期流量变化与需要关注的站点提示。</p>
-      </div>
+      <h2 class="si-heading">数据洞察</h2>
       <button v-if="issues.length" type="button" @click="emit('more')">
         全部 {{ issues.length }} 站
       </button>
@@ -54,12 +51,9 @@ function alertTone(alert: string) {
 </template>
 <style scoped>
 .insight-head {
-  align-items: flex-start;
+  align-items: center;
   gap: 12px;
   margin-bottom: 10px;
-}
-.insight-sub {
-  margin: 4px 0 0;
 }
 .insight-callout {
   display: flex;

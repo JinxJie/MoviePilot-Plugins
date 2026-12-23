@@ -70,6 +70,34 @@ async function render(
 }
 
 describe('站点总览', () => {
+  it('总览页不显示口径说明文字，数据洞察排在站点状态之前', async () => {
+    const rows = sites.map((s, i) => (i === 0 ? { ...s, alerts: ['暂无有效快照'] } : s));
+    const w = await render(false, {}, rows);
+    try {
+      const text = w.text();
+      for (const removed of [
+        '今日上传可计算',
+        '仅部分站点有数据',
+        '个站点数据不完整',
+        '最近动向读取自站点个人中心',
+        '汇总近期流量变化',
+        '根据站点自动补充',
+        '流量按站点记账',
+      ]) {
+        expect(text).not.toContain(removed);
+      }
+      const order = w.findAll('.si-main > *').map((n) => n.classes().join(' '));
+      const insight = order.findIndex((c) => c.includes('insight-card'));
+      const status = order.findIndex((c) => c.includes('si-status'));
+      const limit = order.findIndex((c) => c.includes('limit-card'));
+      expect(insight).toBeGreaterThan(-1);
+      expect(status).toBeGreaterThan(insight);
+      expect(limit).toBeGreaterThan(status);
+    } finally {
+      w.unmount();
+    }
+  });
+
   it('站点的明确状态优先，跨日、站点错配及访问失败时保留补充记录', async () => {
     const rows = Array.from({ length: 6 }, (_, i) => ({
       ...sites[i % 3],

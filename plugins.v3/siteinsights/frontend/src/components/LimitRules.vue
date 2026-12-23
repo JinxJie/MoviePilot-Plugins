@@ -137,9 +137,6 @@ function tone(value: string) {
       <h2 class="si-heading">站点限速规则</h2>
       <button type="button" @click="emit('more')">全部 {{ rows.length }} 站</button>
     </div>
-    <p class="si-muted limit-note">
-      根据站点自动补充，站点排名不分先后，数据仅供参考，具体以站点规则为准。
-    </p>
     <div class="limit-scroll">
       <table class="limit-table">
         <colgroup>
@@ -198,17 +195,12 @@ function tone(value: string) {
 .limit-head {
   align-items: center;
   gap: 12px;
-  margin-bottom: 6px;
-}
-.limit-note {
-  margin: 0 0 10px;
-  line-height: 1.6;
+  margin-bottom: 10px;
 }
 .limit-credit {
   margin: 10px 0 0;
   font-size: 12px;
 }
-.limit-note a,
 .limit-credit a {
   color: var(--blue);
   text-decoration: underline;

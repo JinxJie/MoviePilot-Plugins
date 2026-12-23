@@ -44,8 +44,9 @@ const step = computed(() => 100 / Math.max(props.days.length, 1));
 const barWidth = computed(() =>
   Math.min(9, (step.value * (props.days.length > 90 ? 0.88 : 0.72)) / rows.value.length),
 );
-const status = computed(() =>
-  rows.value
+const status = computed(() => {
+  if (!props.detail) return '';
+  return rows.value
     .map((row) => {
       const missing = props.days.length - row.count;
       const parts = [
@@ -62,8 +63,8 @@ const status = computed(() =>
       return parts.length ? `${labels[row.key]}${parts.join('，')}` : '';
     })
     .filter(Boolean)
-    .join(' · '),
-);
+    .join(' · ');
+});
 
 function pick(i: number) {
   emit('update:selected', props.days[i] ?? '');

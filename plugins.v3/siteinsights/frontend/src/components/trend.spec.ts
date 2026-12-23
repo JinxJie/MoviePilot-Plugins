@@ -74,7 +74,8 @@ describe('趋势交互', () => {
     const wrapper = mount(Trend, { props: { sites: [a, b], days, selected: '', metric: 'both' } });
     expect(wrapper.get('.si-values').text()).toContain(fmt(40));
     expect(wrapper.get('.si-values').text()).toContain(fmt(15));
-    expect(wrapper.text()).toContain('部分站点');
+    expect(wrapper.find('.si-note').exists()).toBe(false);
+    expect(wrapper.text()).not.toContain('部分站点');
     expect(wrapper.text()).not.toContain('积分');
     await wrapper.get('.si-trend-segment button:last-child').trigger('click');
     expect(wrapper.findAll('path')).toHaveLength(2);

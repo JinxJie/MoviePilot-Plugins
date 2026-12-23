@@ -152,7 +152,7 @@ const share = computed(() => {
         </p>
       </div>
     </div>
-    <p v-if="share.incomplete" class="si-hint">
+    <p v-if="share.incomplete && !compact" class="si-hint">
       {{ share.incomplete }} 个站点数据不完整，仅统计已有记录。
     </p>
     <button

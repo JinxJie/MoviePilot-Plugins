@@ -27,7 +27,6 @@ import {
   settings,
   load,
   range,
-  daily,
   approx,
   fmt,
   tone,
@@ -111,9 +110,6 @@ const days = computed(() =>
     : range(today.value, 365).filter((d) => d >= start.value && d <= end.value),
 );
 const scope = computed(() => (selected.value ? [selected.value] : days.value));
-const coverage = computed(
-  () => sites.value.filter((s) => daily(s, today.value)?.up != null).length,
-);
 const last = computed(() =>
   sites.value
     .map((s) => s.updated)
@@ -550,11 +546,6 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
               :day="selected"
               @metric="metric = $event"
             />
-            <div v-if="!selected && coverage < sites.length" class="si-muted">
-              今日上传可计算 {{ coverage }} /
-              {{ sites.length }} 站。累计值取各站最近快照；上传、下载分别与 7
-              天内最近一份有效快照比较，基线为零或缺失的方向不计入增量。
-            </div>
             <div v-if="!period" class="si-row si-dates">
               <input
                 v-model="start"
@@ -625,6 +616,13 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
                 </button>
               </section>
             </div>
+            <InsightCard
+              v-if="!site && (insight || issues.length)"
+              :insight="insight"
+              :issues="issues"
+              @open="open"
+              @more="insightDialog = true"
+            />
             <SiteStatus
               v-if="!site"
               :api="api"
@@ -672,13 +670,6 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
               </p>
               <p v-if="!history.length" class="si-muted">所选日期没有记录</p>
             </section>
-            <InsightCard
-              v-if="!site && (insight || issues.length)"
-              :insight="insight"
-              :issues="issues"
-              @open="open"
-              @more="insightDialog = true"
-            />
             <LimitRules
               v-if="!site"
               :api="api"
@@ -693,7 +684,7 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
               :site-id="site.id"
               :version="last || today"
             />
-            <div class="si-muted">
+            <div v-if="site" class="si-muted">
               流量按站点记账，做种体积按站相加，可能包含重复文件。综合分享率按有效站点总上传与总下载计算。
             </div>
           </template>

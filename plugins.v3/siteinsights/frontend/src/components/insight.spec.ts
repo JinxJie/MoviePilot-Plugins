@@ -81,9 +81,7 @@ describe('数据洞察与站点限速规则卡片', () => {
     try {
       expect(limitRules).toHaveLength(26);
       expect(w.findAll('.limit-table tbody tr')).toHaveLength(26);
-      expect(w.text()).toContain(
-        '根据站点自动补充，站点排名不分先后，数据仅供参考，具体以站点规则为准。',
-      );
+      expect(w.text()).not.toContain('根据站点自动补充');
       expect(w.text()).toContain('借鉴 guyuan 大佬博客');
       expect(w.text()).toContain('感谢大佬提供的数据');
       expect(w.get('a[href="https://guyuan.de"]').attributes('rel')).toContain('noopener');
