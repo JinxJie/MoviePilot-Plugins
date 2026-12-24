@@ -8,6 +8,34 @@ import { defineConfig } from 'vitest/config';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const outputDirectory = resolve(root, '../dist');
+function inlineRemoteStyles(remote: string, assetsDirectory: string): string {
+  // OriginJS 运行时用异步 <link> 注入样式：桌面端或 localhost 下可能加载过晚或路径拼错，
+  // 导致首屏无样式。这里把全部 CSS 内联进 remoteEntry，并在模块求值时立即写入 <style>。
+  const order: string[] = [];
+  for (const match of remote.matchAll(/c\(\[([^\]]*)\],/g)) {
+    for (const name of match[1].matchAll(/"([^"]+\.css)"/g)) {
+      if (!order.includes(name[1])) order.push(name[1]);
+    }
+  }
+  for (const name of readdirSync(assetsDirectory).sort()) {
+    if (name.endsWith('.css') && !order.includes(name)) order.push(name);
+  }
+  const css = order
+    .map((name) => {
+      const path = resolve(assetsDirectory, name);
+      return statSync(path).isFile() ? readFileSync(path, 'utf8') : '';
+    })
+    .filter(Boolean)
+    .join('\n');
+  const injector =
+    `;(()=>{try{const id="si-siteinsights-styles";if(document.getElementById(id))return;` +
+    `const style=document.createElement("style");style.id=id;style.textContent=${JSON.stringify(css)};` +
+    `document.head.appendChild(style)}catch{}})();`;
+  // OriginJS 以 `v.includes(".")` 判断基线是否包含点，localhost 等无点主机名会拼出 `assets./` 造成 404。
+  const fixed = remote.replace('v.includes(u)', '!!v');
+  if (fixed === remote) throw new Error('OriginJS 样式路径逻辑已变化，无法修正');
+  return injector + fixed;
+}
 const stableFederationPaths = {
   name: 'siteinsights-stable-federation-paths',
   enforce: 'post' as const,
@@ -24,7 +52,10 @@ const stableFederationPaths = {
   writeBundle() {
     const assetsDirectory = resolve(outputDirectory, 'assets');
     const remotePath = resolve(assetsDirectory, 'remoteEntry.js');
-    const remote = readFileSync(remotePath, 'utf8').replace(/^\/\* mp-bundle:[a-f0-9]+ \*\/\n/, '');
+    const remote = inlineRemoteStyles(
+      readFileSync(remotePath, 'utf8').replace(/^\/\* mp-bundle:[a-f0-9]+ \*\/\n/, ''),
+      assetsDirectory,
+    );
     const digest = createHash('sha256');
     const files = readdirSync(assetsDirectory, { recursive: true })
       .map(String)
