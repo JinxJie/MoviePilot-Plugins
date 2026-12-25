@@ -43,6 +43,10 @@ RANDOM_EXECUTIONS = 2
 RANDOM_BEGIN_HOUR = 9
 RANDOM_END_HOUR = 23
 _HANDLERS: list[type[_ISiteSigninHandler]] | None = None
+DEFAULT_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 
 class SigninStatus(BaseModel):
@@ -140,7 +144,19 @@ def _request_ua(site_info: dict[str, Any]) -> str:
     default = str(getattr(settings, "USER_AGENT", "") or "").strip()
     if site_ua and site_ua != default:
         return site_ua
-    return configured or site_ua or default
+    return configured or site_ua or default or DEFAULT_BROWSER_UA
+
+
+def _page_headers(ua: Any, *, referer: str = "") -> dict[str, str]:
+    """模拟浏览器请求头，避免缺少 Referer/Accept 或 GET 携带表单 Content-Type 被站点 WAF 403。"""
+    headers = {
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "User-Agent": str(ua or "").strip() or DEFAULT_BROWSER_UA,
+    }
+    if referer:
+        headers["Referer"] = referer
+    return headers
 
 
 def _with_site_ua(site_info: dict[str, Any]) -> dict[str, Any]:
@@ -369,8 +385,8 @@ def _login_base(site_info: dict[str, Any]) -> tuple[bool, str]:
             )
         else:
             res = RequestUtils(
+                headers=_page_headers(ua, referer=site_url),
                 cookies=cookie,
-                ua=ua,
                 proxies=proxies,
                 timeout=timeout,
                 verify=True,
@@ -428,8 +444,8 @@ def _signin_base(site_info: dict[str, Any]) -> SiteResult:
             )
         else:
             res = RequestUtils(
+                headers=_page_headers(ua, referer=site_url),
                 cookies=cookie,
-                ua=ua,
                 proxies=proxies,
                 timeout=timeout,
                 verify=True,
@@ -612,8 +628,17 @@ def _run_mode(
             logger.warning(f"自动签到重试关键词不是有效的正则表达式，已忽略：{error}")
             retry_pattern = None
     outcomes: dict[str, SiteResult] = {}
-    done = getattr(plugin, "_signin_state", SigninStatus()).done
-    failed = getattr(plugin, "_signin_state", SigninStatus()).failed
+    update_state(
+        plugin,
+        generation=generation,
+        cancel=cancel,
+        total=len(do_sites),
+        done=0,
+        failed=0,
+        current="",
+    )
+    done = 0
+    failed = 0
 
     def run_one(site_info: dict[str, Any]) -> SiteResult:
         if not _valid(plugin, generation, cancel):
@@ -710,6 +735,12 @@ def _run_mode(
     final_results = [
         outcomes[str(site["id"])] for site in do_sites if str(site["id"]) in outcomes
     ]
+    done_ids = [str(site["id"]) for site in do_sites if str(site["id"]) in outcomes]
+    failed_ids = [
+        str(site["id"])
+        for site in do_sites
+        if str(site["id"]) in outcomes and not outcomes[str(site["id"])].completed
+    ]
     issues: list[tuple[str, str]] = []
     for item in final_results:
         if item.completed:
@@ -726,6 +757,8 @@ def _run_mode(
         "selected": len(selected_ids),
         "do": len(do_sites),
         "retry": len(retry_sites),
+        "done_ids": done_ids,
+        "failed_ids": failed_ids,
         "success": sum(1 for item in final_results if item.success),
         "login_only": sum(
             1 for item in final_results if item.logged_in and not item.success
@@ -781,7 +814,7 @@ def execute(
             pending = _pending_sites(plugin, item, selected, clean)
             if pending:
                 plans.append((item, selected, pending))
-        total = sum(len(pending) for _, _, pending in plans)
+        total = len({str(site["id"]) for _, _, pending in plans for site in pending})
         update_state(
             plugin,
             generation=generation,
@@ -810,9 +843,19 @@ def execute(
             return
         if summaries:
             _notify(plugin, mode, summaries, privacy_names)
-        state = status_of(plugin)
+        done_ids: set[str] = set()
+        failed_ids: set[str] = set()
         if plans:
-            message = f"任务完成：{state.done} 站，失败 {state.failed} 站"
+            failed_by_mode: dict[str, set[str]] = {}
+            for summary in summaries:
+                done_ids.update(str(item) for item in summary.get("done_ids") or [])
+                failed_by_mode[str(summary.get("mode") or "")] = {
+                    str(item) for item in summary.get("failed_ids") or []
+                }
+            # 双模式按站点去重；失败数沿用签到结果，与页面统计卡片保持一致。
+            primary = "签到" if "签到" in failed_by_mode else "登录"
+            failed_ids = failed_by_mode.get(primary, set())
+            message = f"任务完成：{len(done_ids)} 站，失败 {len(failed_ids)} 站"
         else:
             message = "今日无需执行或未配置站点。"
         update_state(
@@ -821,6 +864,9 @@ def execute(
             cancel=cancel,
             running=False,
             current="",
+            total=len(done_ids),
+            done=len(done_ids),
+            failed=len(failed_ids),
             finished_at=plugin_now().isoformat(timespec="seconds"),
             message=message,
         )

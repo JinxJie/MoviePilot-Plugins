@@ -147,7 +147,7 @@ class SiteInsights(_PluginBase):
         "汇总 PT 站点流量、做种与分享率，查看趋势、贡献排行、定期报告和保号提醒。"
     )
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/siteinsights.png?h=6264376a"
-    plugin_version = "3.0.16"
+    plugin_version = "3.0.17"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "siteinsights_"

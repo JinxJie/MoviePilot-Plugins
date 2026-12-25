@@ -74,6 +74,86 @@ def test_signin_runner_dedup_retry_and_history(monkeypatch):
     assert calls == ["1", "2"]
 
 
+def test_generic_signin_uses_browser_headers_and_fallback_ua(monkeypatch):
+    from types import SimpleNamespace
+
+    calls: list[dict] = []
+
+    class Response:
+        status_code = 403
+        text = "Forbidden"
+
+    class Client:
+        def __init__(self, **kwargs):
+            calls.append(kwargs)
+
+        def get_res(self, url, **kwargs):
+            return Response()
+
+    monkeypatch.setattr(runner, "RequestUtils", Client)
+    monkeypatch.setattr(
+        runner,
+        "settings",
+        SimpleNamespace(
+            PROXY=None, PROXY_SERVER=None, USER_AGENT="", SITE_USER_AGENT=""
+        ),
+    )
+    site = runner._secure_site_info(
+        {"name": "站A", "url": "https://a.invalid/", "cookie": "sid=1", "ua": ""}
+    )
+    result = runner._signin_base(site)
+    assert result.message == "签到失败，状态码：403！"
+    headers = calls[0]["headers"]
+    assert headers["Referer"] == "https://a.invalid/"
+    assert "text/html" in headers["Accept"]
+    assert headers["User-Agent"].startswith("Mozilla/5.0")
+    assert "Content-Type" not in headers
+    assert calls[0]["cookies"] == "sid=1"
+
+    runner._login_base(site)
+    assert calls[1]["headers"]["Referer"] == "https://a.invalid/"
+
+
+def test_signin_both_mode_counts_unique_sites(monkeypatch):
+    instance = SiteInsights()
+    instance.init_plugin(
+        {
+            "signin_enabled": True,
+            "signin_sites": ["1", "2"],
+            "signin_login_sites": ["1", "2"],
+            "signin_notify": False,
+        }
+    )
+    infos = [
+        {"id": "1", "name": "站A", "url": "https://a.invalid/", "builtin": True},
+        {"id": "2", "name": "站B", "url": "https://b.invalid/", "builtin": True},
+    ]
+    monkeypatch.setattr(runner, "site_infos", lambda _: infos)
+    signin_calls: list[str] = []
+    login_calls: list[str] = []
+
+    def fake_signin(site):
+        signin_calls.append(site["id"])
+        if site["id"] == "1":
+            return SiteResult(site["name"], "签到成功", True, True)
+        return SiteResult(site["name"], "签到失败", False, False)
+
+    def fake_login(site):
+        login_calls.append(site["id"])
+        if site["id"] == "1":
+            return SiteResult(site["name"], "登录成功", True, True)
+        return SiteResult(site["name"], "登录失败", False, False)
+
+    monkeypatch.setattr(runner, "signin_site", fake_signin)
+    monkeypatch.setattr(runner, "login_site", fake_login)
+    runner.execute(instance, "both", None, True, instance._generation)
+    assert sorted(signin_calls) == ["1", "2"]
+    assert sorted(login_calls) == ["1", "2"]
+    state = instance.signin_status(None)
+    assert state.total == 2 and state.done == 2 and state.failed == 1
+    assert state.message == "任务完成：2 站，失败 1 站"
+
+
 def test_signin_services_cover_cron_interval_and_random(monkeypatch):
     instance = SiteInsights()
     instance.init_plugin({"signin_enabled": True, "signin_cron": "0 9 * * *"})
