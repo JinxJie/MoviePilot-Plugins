@@ -64,13 +64,12 @@ function render(sites: Site[], privacy = false, post = vi.fn()) {
   const names = () => wrapper.findAll('.status-site b').map((el) => el.text());
   const summary = () => wrapper.findAll('.retention-summary button');
   const button = (label: string) => summary().find((el) => el.text().startsWith(label))!;
-  const select = () => wrapper.get<HTMLSelectElement>('select[aria-label="保号筛选"]');
-  return { wrapper, get, post, names, summary, button, select };
+  return { wrapper, get, post, names, summary, button };
 }
 
 describe('站点状态保号概览', () => {
   it('按全部快照计数，已过阈值优先，卡片不分页且筛选不改变总数', async () => {
-    const { wrapper, summary, names, select, button } = render([
+    const { wrapper, summary, names, button } = render([
       site('A', 'ok', 3),
       site('B', 'ok', 19),
       site('C', 'overdue', 20),
@@ -82,8 +81,9 @@ describe('站点状态保号概览', () => {
       site('I', 'unconfigured'),
       site('J'),
     ]);
-    expect(wrapper.get('.retention-filter').text()).toContain('超过阈值 3 站');
+    expect(wrapper.get('.retention-filter').text()).toContain('超过阈值');
     expect(summary().map((el) => el.text().replace(/\s/g, ''))).toEqual([
+      '超过阈值3站',
       '未保号5',
       '待确认1',
       '已保号1',
@@ -98,30 +98,31 @@ describe('站点状态保号概览', () => {
     expect(wrapper.emitted('more')).toHaveLength(1);
     await button('未保号').trigger('click');
     expect(names()).toEqual(['G', 'D', 'C', 'B', 'A']);
-    expect(select().element.value).toBe('not_exempt');
     expect(button('未保号').attributes('aria-pressed')).toBe('true');
-    expect(button('待确认').get('b').text()).toBe('1');
+    expect(button('待确认').get('.stat-num').text()).toBe('1');
     await button('未保号').trigger('click');
-    expect(select().element.value).toBe('all');
+    expect(button('未保号').attributes('aria-pressed')).toBe('false');
     expect(names()[0]).toBe('G');
-    await select().setValue('urgent');
+    await button('超过阈值').trigger('click');
     expect(names()).toEqual(['G', 'D', 'C']);
-    await select().setValue('exempt');
+    expect(button('超过阈值').attributes('aria-pressed')).toBe('true');
+    await button('已保号').trigger('click');
     expect(names()).toEqual(['E']);
-    await select().setValue('pending');
+    await button('待确认').trigger('click');
     expect(names()).toEqual(['F']);
-    await select().setValue('unconfigured');
+    await button('未配置').trigger('click');
     expect(names()).toEqual(['I']);
-    await select().setValue('disabled');
+    await button('已停用').trigger('click');
     expect(names()).toEqual(['H']);
-    await wrapper.get('.retention-filter > button').trigger('click');
-    expect(select().element.value).toBe('urgent');
-    await wrapper.get('.retention-filter > button').trigger('click');
-    expect(select().element.value).toBe('all');
+    await button('超过阈值').trigger('click');
+    expect(names()).toEqual(['G', 'D', 'C']);
+    await button('超过阈值').trigger('click');
+    expect(button('超过阈值').attributes('aria-pressed')).toBe('false');
+    expect(names()[0]).toBe('G');
   });
 
   it('概览和原筛选双向联动，已签到仍待确认，切换不重复核验', async () => {
-    const { wrapper, names, select, button, get } = render([
+    const { wrapper, names, button, get } = render([
       site('A', 'ok', 4),
       site('B', 'exempt'),
       site('C', 'pending'),
@@ -129,24 +130,25 @@ describe('站点状态保号概览', () => {
     ]);
     await flushPromises();
     expect(get).toHaveBeenCalledTimes(8);
-    expect(wrapper.text()).toContain('未保号 · 距上次动向已过 27 天');
-    for (const [label, key, ids] of [
-      ['未保号', 'not_exempt', ['D', 'A']],
-      ['已保号', 'exempt', ['B']],
-      ['待确认', 'pending', ['C']],
+    expect(wrapper.text()).toContain('未保号');
+    expect(wrapper.get('.status-level .ret-detail').text()).toBe('距上次动向已过 27 天');
+    for (const [label, ids] of [
+      ['未保号', ['D', 'A']],
+      ['已保号', ['B']],
+      ['待确认', ['C']],
     ] as const) {
       await button(label).trigger('click');
-      expect(select().element.value).toBe(key);
       expect(names()).toEqual([...ids]);
+      expect(button(label).attributes('aria-pressed')).toBe('true');
+      expect(button('已停用').attributes('aria-pressed')).toBe('false');
     }
     await flushPromises();
     expect(wrapper.get('.status-sign').text()).toBe('已签到');
     expect(wrapper.text()).not.toContain('签到不算登录');
-    expect(button('待确认').get('b').text()).toBe('1');
-    await select().setValue('not_exempt');
-    expect(button('未保号').attributes('aria-pressed')).toBe('true');
+    expect(button('待确认').get('.stat-num').text()).toBe('1');
+    await button('已保号').trigger('click');
+    expect(button('未保号').attributes('aria-pressed')).toBe('false');
     expect(button('待确认').attributes('aria-pressed')).toBe('false');
-    await select().setValue('exempt');
     await flushPromises();
     expect(get).toHaveBeenCalledTimes(8);
     expect(wrapper.get('.si-icon').attributes('href')).toBe('https://private.invalid/');
@@ -160,7 +162,7 @@ describe('站点状态保号概览', () => {
   });
 
   it('隐私模式只显示状态，缺少保号数据时隐藏概览并恢复全部站点', async () => {
-    const { wrapper, names, button, select } = render([site('A', 'pending')], true);
+    const { wrapper, names, button } = render([site('A', 'pending')], true);
     expect(wrapper.html()).not.toMatch(/private-|private\.invalid/);
     expect(wrapper.get('.status-level').text()).toBe('待确认');
     await button('未保号').trigger('click');
@@ -170,7 +172,7 @@ describe('站点状态保号概览', () => {
     expect(wrapper.text()).not.toContain('保号');
     expect(names()).toEqual(['B']);
     await wrapper.setProps({ sites: [site('C', 'ok', 5)] });
-    expect(select().element.value).toBe('all');
+    expect(button('未保号').attributes('aria-pressed')).toBe('false');
     expect(names()).toEqual(['C']);
   });
 

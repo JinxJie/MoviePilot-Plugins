@@ -69,7 +69,7 @@ function resetReads() {
   checking.value = null;
   profileMessage.value = rulesMessage.value = '';
 }
-async function read(kind: 'login' | 'rules', automatic = false) {
+async function read(kind: 'login' | 'rules') {
   const login = kind === 'login';
   if (locked.value || !props.api.post || !(login ? canReadProfile.value : monitored.value)) return;
   const epoch = ++generation;
@@ -80,7 +80,6 @@ async function read(kind: 'login' | 'rules', automatic = false) {
   try {
     const raw = await props.api.post(`plugin/${props.pluginId}/refresh-${kind}`, {
       site_id: props.site.id,
-      ...(automatic ? { automatic: true } : {}),
     });
     if (epoch !== generation) return;
     const result = payload<{ saved: boolean; message: string }>(raw);
@@ -109,7 +108,6 @@ watch(
     if (locked.value || !props.today || checkedDay === props.today) return;
     checkedDay = props.today;
     if (canReadProfile.value) void read('login');
-    else if (retention.value?.verified_at?.slice(0, 10) !== props.today) void read('rules', true);
   },
   { immediate: true },
 );
@@ -187,7 +185,7 @@ watch(
         <div>
           <h3>官方站规</h3>
           <p v-if="retention?.verified_at && !config.privacy" class="si-muted">
-            核验日期 · {{ retention.verified_at.slice(0, 10) }}
+            核验日期 · {{ retention.verified_at.slice(0, 10) }} · 每周一自动读取
           </p>
         </div>
         <button v-if="api.post" type="button" :disabled="locked" @click="read('rules')">

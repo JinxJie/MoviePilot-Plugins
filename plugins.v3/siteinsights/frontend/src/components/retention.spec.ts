@@ -78,7 +78,10 @@ describe('保号总览和配置', () => {
     });
     try {
       await flushPromises();
-      expect(wrapper.get('.retention-filter').text()).toContain('超过阈值 2 站');
+      expect(wrapper.get('.retention-filter').text()).toContain('超过阈值');
+      expect(wrapper.findAll('.retention-summary button')).toHaveLength(6);
+      const tile = (label: string) =>
+        wrapper.findAll('.retention-summary button').find((b) => b.text().startsWith(label))!;
       const rows = () =>
         wrapper.findAll('.status-row').filter((row) => !row.classes('status-head'));
       expect(rows().map((row) => row.find('.status-site b').text())).toEqual([
@@ -88,17 +91,19 @@ describe('保号总览和配置', () => {
         '正常站',
         '豁免站',
       ]);
-      expect(rows()[0].text()).toContain('未保号 · 距上次动向已过 25 天');
-      expect(rows()[0].get('.status-level .ret-days').text()).toBe('25');
-      expect(rows()[0].get('.status-level .ret-days').classes()).toContain('ret-over');
+      const first = rows()[0];
+      expect(first.get('.status-level .ret-head').text()).toBe('未保号');
+      expect(first.get('.status-level .ret-detail').text()).toBe('距上次动向已过 25 天');
+      expect(first.get('.status-level .ret-days').text()).toBe('25');
+      expect(first.get('.status-level .ret-days').classes()).toContain('ret-over');
       expect(rows()[3].get('.status-level .ret-days').text()).toBe('3');
       expect(rows()[3].get('.status-level .ret-days').classes()).not.toContain('ret-over');
       expect(rows()[4].get('.status-level .ret-state-text').classes()).toContain('ret-exempt');
-      await wrapper.get('select[aria-label="保号筛选"]').setValue('urgent');
+      await tile('超过阈值').trigger('click');
       expect(rows()).toHaveLength(2);
-      await wrapper.get('select[aria-label="保号筛选"]').setValue('not_exempt');
+      await tile('未保号').trigger('click');
       expect(rows()).toHaveLength(3);
-      await wrapper.get('select[aria-label="保号筛选"]').setValue('exempt');
+      await tile('已保号').trigger('click');
       expect(rows()).toHaveLength(1);
       expect(rows()[0].text()).toContain('豁免站');
     } finally {

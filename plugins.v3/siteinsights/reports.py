@@ -8,11 +8,12 @@ from typing import Any
 
 from .statistics import Point, Site, Snapshot
 
-# 手机通知单行最多 14 个全角字符，约 28 个半角列；流量行允许略宽以避免折断箭头组。
+# 手机通知单行最多 14 个全角字符，约 28 个半角列。
 LINE_WIDTH = 28
-TRAFFIC_WIDTH = 32
 MESSAGE_WIDTH = 1800
 SEVERE_ALERTS = ("分享率", "上传无增长", "下降", "失败", "无有效快照")
+# 用制表线而不是连续短横，避免被 Markdown 渲染成带大段上下间距的 <hr>。
+TRAFFIC_SEPARATOR = "────────────"
 
 
 def cell_width(text: str) -> int:
@@ -236,14 +237,12 @@ def report(data: Snapshot, start: date, end: date, limit: int) -> str:
 
     scope = "今日" if start == end else "本期"
     lines.append(f"📋 {scope}流量 {len(traffic_sites)}/{len(data.sites)} 站")
-    for name, up, down in traffic_sites:
-        detail = f"↑{compact(up)} ↓{compact(down)}"
-        row = f"• {name} {detail}"
-        if cell_width(row) <= TRAFFIC_WIDTH:
-            lines.append(row)
-        else:
-            lines.append(f"• {name}")
-            lines.append(f"   {detail}")
+    for index, (name, up, down) in enumerate(traffic_sites):
+        if index:
+            lines.append(TRAFFIC_SEPARATOR)
+        lines.append(f"• {name}")
+        lines.append(f"上传：{compact(up)}")
+        lines.append(f"下载：{compact(down)}")
 
     lines.append("")
     if start != end:

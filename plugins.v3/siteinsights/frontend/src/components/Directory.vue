@@ -146,7 +146,12 @@ const rows = computed(() =>
   </div>
   <div v-if="!rows.length" class="si-empty">未找到符合条件的站点</div>
   <div :class="view === 'cards' ? 'si-sites' : 'si-list'">
-    <article v-for="{ s, p, favorite } in rows" :key="s.id" class="si-card">
+    <article
+      v-for="{ s, p, favorite } in rows"
+      :key="s.id"
+      class="si-card"
+      :data-directory-site="s.id"
+    >
       <div class="si-row">
         <SiteIcon :site="s" />
         <div class="si-flex si-name">

@@ -354,6 +354,7 @@ def test_api_models_and_admin(monkeypatch):
         "/refresh",
         "/refresh-login",
         "/refresh-rules",
+        "/limit-rules/refresh",
         "/signin/status",
         "/signin/history",
         "/signin/run",
@@ -378,6 +379,7 @@ def test_api_models_and_admin(monkeypatch):
         ("/refresh", {"site_id": "1"}),
         ("/refresh-login", {"site_id": "1"}),
         ("/refresh-rules", {"site_id": "1"}),
+        ("/limit-rules/refresh", {"site_id": "1"}),
     ):
         assert client.post(path, json=body).status_code == 403
     user.is_superuser = True

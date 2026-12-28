@@ -746,7 +746,9 @@ describe('站点总览', () => {
       expect(w.findAll('.si-tile')).toHaveLength(4);
       expect(w.get('.si-tiles').text()).toContain('综合分享率');
       expect(w.findAll('.si-plot path')).toHaveLength(2);
-      expect(w.get('.si-status .status-head').text()).toContain('最近动向');
+      expect(w.get('.si-status .status-head').text()).toContain('站点名称');
+      expect(w.get('.si-status .status-head').text()).toContain('状态');
+      expect(w.get('.si-status .status-head').text()).toContain('流量');
       expect(w.findAll('.si-status .status-badge').map((el) => el.text())).toEqual([
         '今天 09:12',
         '昨天 21:30',

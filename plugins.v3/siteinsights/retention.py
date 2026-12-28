@@ -62,6 +62,7 @@ class LimitRuleEntry(BaseModel):
     site_name: str = ""
     domain: str = ""
     verified_at: str = ""
+    checked_at: str = ""
     sources: list[Evidence] = []
     safety_sources: list[Evidence] = []
     parsed: LimitRuleFields = LimitRuleFields()
@@ -77,6 +78,11 @@ class ProfileRefreshRequest(BaseModel):
 
 class RuleRefreshRequest(ProfileRefreshRequest):
     automatic: bool = False
+
+
+class LimitRuleRefreshRequest(BaseModel):
+    site_id: str = Field(default="", pattern=r"^(?:[1-9]\d{0,18})?$")
+    site: str = Field(default="", max_length=100)
 
 
 class RefreshRequest(BaseModel):

@@ -219,7 +219,7 @@ defineExpose({ collect });
       /></label>
       <p v-if="notify" class="si-muted">
         每天 {{ time }} 检查，推送前刷新站点数据；距上次动向达到
-        {{ notifyDays || 20 }} 天时提醒，独立于统计报告。
+        {{ notifyDays || 20 }} 天时提醒，独立于统计报告。站规与限速规则每站每周一自动读取一次。
       </p>
       <label class="si-line"
         >采用社区保留等级建议<input v-model="community" name="retention_community" type="checkbox"

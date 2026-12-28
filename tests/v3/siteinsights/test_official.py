@@ -467,6 +467,26 @@ def test_limit_quotes_collected_separately_from_retention(pages):
     assert "为什么端口" not in quotes
 
 
+def test_limit_quotes_ignore_bare_sizes_and_generic_upper_limits(pages):
+    routes, _ = pages
+    routes[""] = RULES
+    routes["rules.php"] = (
+        "u = 无符号整数，就是非负整数，小心他有上限。<br>"
+        "下载：944.00 MB，上传：20.48 GB。<br>"
+        "本站单种上传限速 100 MB/s，超速封号。<br>"
+        "未封存账号30天不登录删除。"
+    )
+    result = official.read_official(SITE)
+    assert result is not None and result.normal_days == 30
+    assert result.limit_sources
+    quotes = " ".join(
+        quote for source in result.limit_sources for quote in source.quotes
+    )
+    assert "单种上传限速 100 MB/s" in quotes
+    assert "无符号整数" not in quotes
+    assert "下载：944.00 MB" not in quotes
+
+
 def test_safety_quotes_cover_hr_assessment_clients_and_keep_credentials_out(pages):
     routes, _ = pages
     routes[""] = RULES

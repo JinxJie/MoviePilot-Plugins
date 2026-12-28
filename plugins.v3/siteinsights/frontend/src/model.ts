@@ -165,6 +165,7 @@ export interface HostSdk {
   };
 }
 export type RefreshRequest = { site_id?: string; force?: boolean };
+export type LimitRuleRefreshRequest = { site_id?: string; site?: string };
 export type RefreshStatus = {
   revision?: string;
   started: boolean;
@@ -233,7 +234,11 @@ export interface Host {
     put(path: string, data: Config): Promise<unknown>;
     post?(
       path: string,
-      data: { site_id: string; automatic?: boolean } | RefreshRequest | SigninRunRequest,
+      data:
+        | { site_id: string; automatic?: boolean }
+        | RefreshRequest
+        | SigninRunRequest
+        | LimitRuleRefreshRequest,
     ): Promise<unknown>;
   };
   pluginId: string;

@@ -7,7 +7,11 @@ from app.plugins import siteinsights as plugin
 from app.plugins.siteinsights.clock import plugin_now
 from app.plugins.siteinsights.official import Evidence, Official
 from app.plugins.siteinsights.policy import RuleCache, assess, save_profile
-from app.plugins.siteinsights.retention import RuleRefreshRequest, fingerprint
+from app.plugins.siteinsights.retention import (
+    LimitRuleRefreshRequest,
+    RuleRefreshRequest,
+    fingerprint,
+)
 from app.plugins.siteinsights.retention_profile import ProfileResult
 from app.plugins.siteinsights.statistics import Preferences, Site, Snapshot
 
@@ -240,7 +244,9 @@ def runtime(monkeypatch):
     monkeypatch.setattr(
         plugin,
         "SiteOper",
-        lambda: SimpleNamespace(get=lambda _: host, list_active=lambda: [host]),
+        lambda: SimpleNamespace(
+            get=lambda _: host, list=lambda: [host], list_active=lambda: [host]
+        ),
     )
     monkeypatch.setattr(plugin, "read_official", read)
     monkeypatch.setattr(plugin, "collect", lambda *_: data)
@@ -312,8 +318,92 @@ def test_limit_rules_endpoint_and_cache(runtime):
     assert result.entries[0].safety_sources[0].quotes == [
         "本站全站开启 H&R，下载完成后需做种满足指定小时数。"
     ]
+    assert result.entries[0].parsed.limit72h == "3倍种子体积限制"
+    assert store["limit-rules"]["1"]["checked_at"] == "2026-12-15"
     instance.init_plugin({"retention": True, "privacy": True})
     assert instance.limit_rules(None).entries == []
+
+
+def test_limit_rules_follow_current_site_and_drop_deleted_sites(runtime):
+    instance, _, read, store = runtime
+    read.return_value = Official(
+        normal_days=30,
+        sources=[],
+        limit_sources=[
+            Evidence(
+                title="站规",
+                url="https://one.invalid/rules.php",
+                quotes=["盒子限速 100 MiB/s，72小时内上传量不超过3倍种子体积。"],
+            )
+        ],
+    )
+    assert instance.refresh_rules(None, REQUEST).saved
+    plugin.SiteOper().get(1).name = "改名站"
+    stale = dict(store["limit-rules"]["1"])
+    stale.update({"site_id": "99", "site_name": "旧站", "domain": "old.invalid"})
+    store["limit-rules"]["99"] = stale
+    result = instance.limit_rules(None)
+    assert [entry.site_name for entry in result.entries] == ["改名站"]
+    assert result.entries[0].domain == "one.invalid"
+
+
+def test_limit_rules_keep_last_excerpts_and_reparse_on_read(runtime):
+    instance, _, read, store = runtime
+    read.return_value = Official(
+        normal_days=30,
+        limit_sources=[
+            Evidence(
+                title="站规",
+                url="https://one.invalid/rules.php",
+                quotes=[
+                    "本站单种上传限速 100 MB/s，72小时内上传量不超过种子体积的3倍。"
+                ],
+            )
+        ],
+    )
+    assert instance.refresh_rules(None, REQUEST).saved
+    read.return_value = Official(normal_days=30)
+    assert instance.refresh_rules(None, REQUEST).saved
+    assert store["limit-rules"]["1"]["sources"]
+    entry = instance.limit_rules(None).entries[0]
+    assert entry.parsed.user == "100 MB/s"
+    assert entry.parsed.limit72h == "3倍种子体积限制"
+    # 模拟旧解析结果：读取时应按已存原文重新解析，而不是直接信任旧 parsed。
+    store["limit-rules"]["1"]["parsed"] = {}
+    entry = instance.limit_rules(None).entries[0]
+    assert entry.parsed.user == "100 MB/s"
+    assert entry.parsed.limit72h == "3倍种子体积限制"
+
+
+def test_limit_rules_refresh_works_without_retention_and_by_site(runtime):
+    instance, data, read, store = runtime
+    instance.init_plugin({"retention": False})
+    site = data.sites[0]
+    site._policy_key = ""
+    site._domain = "one.invalid"
+    read.return_value = Official(
+        normal_days=30,
+        limit_sources=[
+            Evidence(
+                title="站规",
+                url="https://one.invalid/rules.php",
+                quotes=["本站单种上传限速 100 MB/s。"],
+            )
+        ],
+    )
+    result = instance.refresh_limit_rules(None, LimitRuleRefreshRequest(site_id="1"))
+    assert result.saved and "已更新" in result.message
+    assert store["limit-rules"]["1"]["parsed"]["user"] == "100 MB/s"
+    assert instance.limit_rules(None).entries[0].site_name == "一站"
+
+    result = instance.refresh_limit_rules(None, LimitRuleRefreshRequest(site="一站"))
+    assert result.saved
+    assert read.call_count == 2
+    result = instance.refresh_limit_rules(None, LimitRuleRefreshRequest(site="不存在"))
+    assert not result.saved and "不在统计范围" in result.message
+    instance.init_plugin({"retention": False, "privacy": True})
+    result = instance.refresh_limit_rules(None, LimitRuleRefreshRequest(site_id="1"))
+    assert not result.saved and "隐私模式" in result.message
 
 
 def test_default_collection_without_notifications_and_manual_refresh(
@@ -323,6 +413,15 @@ def test_default_collection_without_notifications_and_manual_refresh(
     assert instance.get_state() and "retention_official" not in instance.get_form()[1]
     instance.snapshot(None)
     read.assert_not_called()
+    # 周二保号定时任务不抓取规则。
+    run(instance)
+    run(instance)
+    read.assert_not_called()
+    # 周一自动刷新一次，当天重复执行命中缓存。
+    monkeypatch.setattr(
+        plugin, "plugin_now", lambda: plugin_now().replace(year=2026, month=12, day=21)
+    )
+    data.today = "2026-12-21"
     run(instance)
     run(instance)
     read.assert_called_once()
@@ -337,11 +436,10 @@ def test_default_collection_without_notifications_and_manual_refresh(
     status = instance.snapshot(None).sites[0].retention
     assert status.official.normal_days == 60 and "读取失败" in status.policy_note
     assert "retention-dates" not in store
-    next_day = TODAY + timedelta(days=1)
-    data.today = next_day.isoformat()
     monkeypatch.setattr(
-        plugin, "plugin_now", lambda: plugin_now().replace(year=2026, month=12, day=16)
+        plugin, "plugin_now", lambda: plugin_now().replace(year=2026, month=12, day=28)
     )
+    data.today = "2026-12-28"
     read.return_value = Official(normal_days=14)
     run(instance)
     instance._snapshot_cache = None
@@ -360,6 +458,7 @@ def test_account_isolated_profile_and_zero_notice(runtime):
     site._retention_level = "User"
     site._zero_since = data.today
     last = today - timedelta(days=25)
+    assert instance.refresh_rules(None, REQUEST).saved
     instance._read_site_profile.return_value = ProfileResult(
         day=last, at=f"{last.isoformat()} 10:00:00"
     )
@@ -390,6 +489,7 @@ def test_exempt_site_is_not_notified(runtime):
     site = data.sites[0]
     site._retention_level = "Nexus Master"
     last = today - timedelta(days=40)
+    assert instance.refresh_rules(None, REQUEST).saved
     instance._read_site_profile.return_value = ProfileResult(
         day=last, at=f"{last.isoformat()} 10:00:00"
     )
@@ -399,32 +499,70 @@ def test_exempt_site_is_not_notified(runtime):
     assert status.state == "exempt" and status.label == "已保号"
 
 
-def test_auto_refresh_without_account_respects_daily_cache(runtime):
+def test_auto_rule_refresh_only_runs_on_monday_and_manual_bypasses(runtime):
     instance, data, read, _ = runtime
     data.sites[0]._account = ""
     auto = RuleRefreshRequest(site_id="1", automatic=True)
-    assert instance.refresh_rules(None, auto).saved
-    instance.refresh_rules(None, auto)
-    run(instance)
-    read.assert_called_once()
+    # 周二不自动抓取规则。
+    result = instance.refresh_rules(None, auto)
+    assert not result.saved and "每周一" in result.message
+    assert read.call_count == 0
+    # 手动「重新获取规则」不受日期限制。
     assert instance.refresh_rules(None, REQUEST).saved
+    assert read.call_count == 1
+    # 周日仍不自动抓取规则。
+    data.today = "2026-12-20"
+    result = instance.refresh_rules(None, auto)
+    assert not result.saved and "每周一" in result.message
+    assert read.call_count == 1
+    # 周一自动抓取一次，当天再次调用命中缓存。
+    data.today = "2026-12-21"
+    assert instance.refresh_rules(None, auto).saved
+    result = instance.refresh_rules(None, auto)
+    assert not result.saved and result.message == "本周已检查站规。"
     assert read.call_count == 2
+    # 下周一再自动抓取一次。
+    data.today = "2026-12-28"
+    assert instance.refresh_rules(None, auto).saved
+    assert read.call_count == 3
     status = instance.snapshot(None).sites[0].retention
     assert status.state == "pending" and status.official.normal_days == 60
 
 
-def test_failed_rule_check_is_not_retried_same_day_unless_forced(runtime):
-    instance, _, read, _ = runtime
+def test_failed_rule_check_is_not_retried_same_monday_unless_forced(runtime):
+    instance, data, read, _ = runtime
     instance.init_plugin({"retention": True})
     read.return_value = None
     auto = RuleRefreshRequest(site_id="1", automatic=True)
+    data.today = "2026-12-21"
     assert not instance.refresh_rules(None, auto).saved
     assert read.call_count == 1
-    # 同日自动刷新（含顶栏手动全量刷新）不再重复抓取规则。
-    assert not instance.refresh_rules(None, auto).saved
+    # 周一失败也算本周已检查，当天不再自动重复。
+    result = instance.refresh_rules(None, auto)
+    assert not result.saved and result.message == "本周已检查站规。"
     assert read.call_count == 1
+    # 周二自动刷新不抓取规则。
+    data.today = "2026-12-22"
+    result = instance.refresh_rules(None, auto)
+    assert not result.saved and "每周一" in result.message
+    assert read.call_count == 1
+    # 手动/强制刷新可立即绕过缓存重试。
     assert not instance.refresh_rules(None, RuleRefreshRequest(site_id="1")).saved
     assert read.call_count == 2
+    # 下周一允许自动重试一次。
+    data.today = "2026-12-28"
+    assert not instance.refresh_rules(None, auto).saved
+    assert read.call_count == 3
+
+
+def test_login_refresh_does_not_fetch_site_rules_even_on_monday(runtime, monkeypatch):
+    instance, data, read, _ = runtime
+    monkeypatch.setattr(
+        plugin, "plugin_now", lambda: plugin_now().replace(year=2026, month=12, day=21)
+    )
+    data.today = "2026-12-21"
+    assert not instance.refresh_login(None, REQUEST).saved
+    read.assert_not_called()
 
 
 def test_paused_reload_and_stop_do_not_write(runtime):
@@ -440,6 +578,18 @@ def test_paused_reload_and_stop_do_not_write(runtime):
     instance.stop_service()
     assert not instance.refresh_rules(None, REQUEST).saved
     assert not store
+
+
+def test_rule_freshness_window_covers_weekly_cache():
+    site = station("Nexus Master")
+    site._community_levels = ["Insane User"]
+    record = profile(5)
+    cache = RuleCache(rules=rules(), verified=date(2026, 12, 14))
+    for day in (date(2026, 12, 15), date(2026, 12, 21)):
+        status = assess(site, day, Preferences(), record, cache)
+        assert status.state == "exempt", status.policy_note
+    stale = assess(site, date(2026, 12, 22), Preferences(), record, cache)
+    assert stale.state != "exempt" and "未及时核验" in stale.policy_note
 
 
 def test_level_alias_order_resolves_threshold_and_conflict():

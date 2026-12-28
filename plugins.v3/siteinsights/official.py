@@ -405,9 +405,16 @@ _BOX_RE = re.compile(
     r"盒子|黑盒|白盒|SeedBox|家宽|发种|倍上传|倍下载|倍种子|倍体积|倍分享",
     re.IGNORECASE,
 )
+_SPEED_UNIT = (
+    r"(?:(?:MiB|MB|KiB|KB|GiB|GB|M|K|G)\s*/\s*s|"
+    r"(?:MiB|MB|KiB|KB|GiB|GB)ps|Mbps|Gbps|Kbps)"
+)
 _LIMIT_RE = re.compile(
-    r"MB/S|MB/s|MiB/s|KB/s|KBps|M/s|\d+(?:\.\d+)?\s*(?:MB|MiB|KB)\s*/?\s*s?|"
-    r"不得超过|不超过|限速|流控|上限|限制为|\d+\s*倍|72\s*(?:小时|h)",
+    rf"{_SPEED_UNIT}|不得超过|不超过|限速|流控|限制为|\d+\s*倍|72\s*(?:小时|h)",
+    re.IGNORECASE,
+)
+_LIMIT_QUANTITY = re.compile(
+    rf"(?:\d+(?:\.\d+)?\s*{_SPEED_UNIT}|\d+\s*倍|72\s*(?:小时|h))",
     re.IGNORECASE,
 )
 _LIMIT_NOISE = re.compile(
@@ -664,11 +671,7 @@ def _extract_limits(root: Any, source: Evidence, result: Official) -> None:
             continue
         seen.add(quote)
         score = 0
-        if re.search(
-            r"\d+(?:\.\d+)?\s*(?:MB|MiB|KB)\s*/?\s*s?|\d+\s*倍|72\s*(?:小时|h)",
-            quote,
-            re.IGNORECASE,
-        ):
+        if _LIMIT_QUANTITY.search(quote):
             score += 2
         if box:
             score += 1

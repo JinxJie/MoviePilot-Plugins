@@ -87,6 +87,8 @@ const active = ref('总览'),
   detailId = ref(''),
   selected = ref(''),
   metric = ref<Metric>('both');
+// 从站点目录进入详情时记住当前站点与滚动位置，返回站点页时恢复而不是跳回顶部第一站。
+const directoryReturn = ref<{ id: string; scrollTop: number } | null>(null);
 const settingsTab = ref('外观与显示');
 const rankBy = ref<Metric>('up'),
   rankDialog = ref(false),
@@ -294,6 +296,7 @@ function top() {
   });
 }
 function navigate(tab: string, id = '') {
+  const returning = !id && !!detailId.value && tab === active.value && tab === '站点';
   active.value = tab;
   detailId.value = id;
   selected.value = '';
@@ -305,7 +308,28 @@ function navigate(tab: string, id = '') {
   limitDialog.value = false;
   levelId.value = '';
   editing.value = false;
-  top();
+  if (returning) void nextTick(restoreDirectory);
+  else top();
+}
+function restoreDirectory() {
+  const container = root.value;
+  const saved = directoryReturn.value;
+  if (!container) return;
+  container.scrollTop = saved?.scrollTop ?? 0;
+  const id = saved?.id;
+  if (!id) return;
+  const card = [...container.querySelectorAll<HTMLElement>('[data-directory-site]')].find(
+    (el) => el.dataset.directorySite === id,
+  );
+  if (!card) return;
+  const view = container.getBoundingClientRect();
+  const mast = container.querySelector<HTMLElement>('.si-mast');
+  const covered = mast ? Math.max(0, mast.getBoundingClientRect().bottom - view.top) : 0;
+  const box = card.getBoundingClientRect();
+  // 数据刷新导致列表位置变化时，把当前站点重新滚入视口并避开粘性头部。
+  if (box.top < view.top + covered + 8 || box.bottom > view.bottom - 8) {
+    card.scrollIntoView?.({ block: 'center' });
+  }
 }
 function openLevel(id: string) {
   rankDialog.value = false;
@@ -314,6 +338,9 @@ function openLevel(id: string) {
   levelId.value = id;
 }
 function open(id: string) {
+  if (active.value === '站点' && !detailId.value && root.value) {
+    directoryReturn.value = { id, scrollTop: root.value.scrollTop };
+  }
   navigate(active.value, id);
 }
 watch([period, start, end], () => {
@@ -526,192 +553,202 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
           <div v-if="!sites.length" class="si-card si-empty">
             暂无可统计站点，请在站点管理中启用站点，并检查统计范围。
           </div>
-          <template v-else-if="site || active === '总览'">
-            <RetentionDetail
-              v-if="site?.retention"
-              ref="detail"
-              :key="site.id"
+          <template v-else>
+            <template v-if="site || active === '总览'">
+              <RetentionDetail
+                v-if="site?.retention"
+                ref="detail"
+                :key="site.id"
+                :api="api"
+                :plugin-id="pluginId"
+                :site="site"
+                :config="config"
+                :today="today"
+                :busy="saving || loading"
+                @refresh="requestRefresh"
+              />
+              <Summary
+                :sites="sites"
+                :metrics="config.metrics"
+                :today="today"
+                :day="selected"
+                @metric="metric = $event"
+              />
+              <div v-if="!period" class="si-row si-dates">
+                <input
+                  v-model="start"
+                  type="date"
+                  aria-label="起始日期"
+                  :min="earliest"
+                  :max="end"
+                />至<input
+                  v-model="end"
+                  type="date"
+                  aria-label="结束日期"
+                  :min="start"
+                  :max="today"
+                />
+              </div>
+              <div v-if="!days.length" class="si-empty">请选择最近一年内的有效起止日期</div>
+              <div v-else class="si-layout" :class="{ 'si-wide': site }">
+                <Trend
+                  v-model:metric="metric"
+                  v-model:selected="selected"
+                  :sites="sites"
+                  :days="days"
+                  :detail="!!site"
+                />
+                <SharePanel
+                  v-if="!site"
+                  :sites="sites"
+                  :days="scope"
+                  compact
+                  @open="open"
+                  @more="shareDialog = true"
+                />
+                <section v-if="!site" class="si-card si-ranking">
+                  <div class="si-row">
+                    <h2 class="si-heading">站点排行</h2>
+                    <select v-model="rankBy" aria-label="排行指标" class="si-select">
+                      <option v-for="(label, k) in rankLabels" :key="k" :value="k">
+                        {{ label }}
+                      </option>
+                    </select>
+                  </div>
+                  <p class="si-muted">{{ rankRange }} · {{ ranking.length }} 站有数据</p>
+                  <SiteRow
+                    v-for="(r, i) in ranking.slice(0, 5)"
+                    :key="r.site.id"
+                    :name="r.site.name"
+                    class="si-rank"
+                    @open="open(r.site.id)"
+                  >
+                    <span class="si-place">{{ String(i + 1).padStart(2, '0') }}</span>
+                    <SiteIcon :site="r.site" />
+                    <span class="si-flex"
+                      ><span class="si-row"
+                        ><b>{{ r.site.name }}</b
+                        ><strong :class="rankBy === 'net' ? tone(r.n) : ''">{{
+                          fmt(r.n, rankBy, rankBy === 'net')
+                        }}</strong></span
+                      >
+                      <span
+                        v-if="!['ratio', 'net', 'bonus'].includes(rankBy)"
+                        class="si-row si-muted"
+                        ><span class="si-bar"><i :style="{ width: r.part + '%' }" /></span
+                        >{{ r.part.toFixed(1) }}%</span
+                      ></span
+                    >
+                  </SiteRow>
+                  <div v-if="!ranking.length" class="si-empty">暂无可比较记录</div>
+                  <button v-if="ranking.length > 5" class="si-more" @click="rankDialog = true">
+                    全部站点
+                  </button>
+                </section>
+              </div>
+              <InsightCard
+                v-if="!site && (insight || issues.length)"
+                :insight="insight"
+                :issues="issues"
+                @open="open"
+                @more="insightDialog = true"
+              />
+              <SiteStatus
+                v-if="!site"
+                :api="api"
+                :plugin-id="pluginId"
+                :sites="sites"
+                :today="today"
+                :busy="loading || saving"
+                :paused="statusDialog"
+                :privacy="config.privacy"
+                @open="open"
+                @level="openLevel"
+                @more="statusDialog = true"
+                @refresh="requestRefresh"
+              />
+              <SiteScarcity v-if="site" :rows="site.scarcity" />
+              <section v-if="site" class="si-card">
+                <h2 class="si-heading">历史记录</h2>
+                <div class="si-scroll">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th
+                          v-for="h in ['日期', '上传', '下载', '做种变化', '积分变化', '备注']"
+                          :key="h"
+                        >
+                          {{ h }}
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="p in history" :key="p.day">
+                        <td>{{ p.day }}</td>
+                        <td>{{ approx(p.up, p.up_approx) }}</td>
+                        <td>{{ approx(p.down, p.down_approx) }}</td>
+                        <td :class="tone(p.seed_delta)">
+                          {{ fmt(p.seed_delta, 'seeding', true) }}
+                        </td>
+                        <td :class="tone(p.bonus_delta)">
+                          {{ fmt(p.bonus_delta, 'bonus', true) }}
+                        </td>
+                        <td>{{ p.issue }}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+                <p v-if="rounded" class="si-muted">
+                  ≈ 表示两期 PB 读数疑似按 0.001 PiB 舍入，差值误差可达约 1.02
+                  TiB；读数未变不代表没有流量。
+                </p>
+                <p v-if="!history.length" class="si-muted">所选日期没有记录</p>
+              </section>
+              <LimitRules
+                v-if="!site"
+                :api="api"
+                :plugin-id="pluginId"
+                :version="last || today"
+                @more="limitDialog = true"
+              />
+              <SiteRuleExcerpts
+                v-if="site"
+                :api="api"
+                :plugin-id="pluginId"
+                :site-id="site.id"
+                :version="last || today"
+              />
+              <div v-if="site" class="si-muted">
+                流量按站点记账，做种体积按站相加，可能包含重复文件。综合分享率按有效站点总上传与总下载计算。
+              </div>
+            </template>
+            <KeepAlive>
+              <Directory
+                v-if="!site && active === '站点'"
+                :sites="sites"
+                :config="config"
+                :today="today"
+                :saving="saving"
+                @open="open"
+                @level="openLevel"
+                @favorite="favorite"
+              />
+            </KeepAlive>
+            <SigninPanel
+              v-if="!site && active === '签到'"
               :api="api"
               :plugin-id="pluginId"
-              :site="site"
+              :sites="sites"
               :config="config"
               :today="today"
-              :busy="saving || loading"
-              @refresh="requestRefresh"
-            />
-            <Summary
-              :sites="sites"
-              :metrics="config.metrics"
-              :today="today"
-              :day="selected"
-              @metric="metric = $event"
-            />
-            <div v-if="!period" class="si-row si-dates">
-              <input
-                v-model="start"
-                type="date"
-                aria-label="起始日期"
-                :min="earliest"
-                :max="end"
-              />至<input
-                v-model="end"
-                type="date"
-                aria-label="结束日期"
-                :min="start"
-                :max="today"
-              />
-            </div>
-            <div v-if="!days.length" class="si-empty">请选择最近一年内的有效起止日期</div>
-            <div v-else class="si-layout" :class="{ 'si-wide': site }">
-              <Trend
-                v-model:metric="metric"
-                v-model:selected="selected"
-                :sites="sites"
-                :days="days"
-                :detail="!!site"
-              />
-              <SharePanel
-                v-if="!site"
-                :sites="sites"
-                :days="scope"
-                compact
-                @open="open"
-                @more="shareDialog = true"
-              />
-              <section v-if="!site" class="si-card si-ranking">
-                <div class="si-row">
-                  <h2 class="si-heading">站点排行</h2>
-                  <select v-model="rankBy" aria-label="排行指标" class="si-select">
-                    <option v-for="(label, k) in rankLabels" :key="k" :value="k">
-                      {{ label }}
-                    </option>
-                  </select>
-                </div>
-                <p class="si-muted">{{ rankRange }} · {{ ranking.length }} 站有数据</p>
-                <SiteRow
-                  v-for="(r, i) in ranking.slice(0, 5)"
-                  :key="r.site.id"
-                  :name="r.site.name"
-                  class="si-rank"
-                  @open="open(r.site.id)"
-                >
-                  <span class="si-place">{{ String(i + 1).padStart(2, '0') }}</span>
-                  <SiteIcon :site="r.site" />
-                  <span class="si-flex"
-                    ><span class="si-row"
-                      ><b>{{ r.site.name }}</b
-                      ><strong :class="rankBy === 'net' ? tone(r.n) : ''">{{
-                        fmt(r.n, rankBy, rankBy === 'net')
-                      }}</strong></span
-                    >
-                    <span v-if="!['ratio', 'net', 'bonus'].includes(rankBy)" class="si-row si-muted"
-                      ><span class="si-bar"><i :style="{ width: r.part + '%' }" /></span
-                      >{{ r.part.toFixed(1) }}%</span
-                    ></span
-                  >
-                </SiteRow>
-                <div v-if="!ranking.length" class="si-empty">暂无可比较记录</div>
-                <button v-if="ranking.length > 5" class="si-more" @click="rankDialog = true">
-                  全部站点
-                </button>
-              </section>
-            </div>
-            <InsightCard
-              v-if="!site && (insight || issues.length)"
-              :insight="insight"
-              :issues="issues"
-              @open="open"
-              @more="insightDialog = true"
-            />
-            <SiteStatus
-              v-if="!site"
-              :api="api"
-              :plugin-id="pluginId"
-              :sites="sites"
-              :today="today"
-              :busy="loading || saving"
-              :paused="statusDialog"
               :privacy="config.privacy"
-              @open="open"
-              @level="openLevel"
-              @more="statusDialog = true"
-              @refresh="requestRefresh"
+              @settings="
+                settingsTab = '自动签到';
+                editing = true;
+                top();
+              "
             />
-            <SiteScarcity v-if="site" :rows="site.scarcity" />
-            <section v-if="site" class="si-card">
-              <h2 class="si-heading">历史记录</h2>
-              <div class="si-scroll">
-                <table>
-                  <thead>
-                    <tr>
-                      <th
-                        v-for="h in ['日期', '上传', '下载', '做种变化', '积分变化', '备注']"
-                        :key="h"
-                      >
-                        {{ h }}
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr v-for="p in history" :key="p.day">
-                      <td>{{ p.day }}</td>
-                      <td>{{ approx(p.up, p.up_approx) }}</td>
-                      <td>{{ approx(p.down, p.down_approx) }}</td>
-                      <td :class="tone(p.seed_delta)">{{ fmt(p.seed_delta, 'seeding', true) }}</td>
-                      <td :class="tone(p.bonus_delta)">{{ fmt(p.bonus_delta, 'bonus', true) }}</td>
-                      <td>{{ p.issue }}</td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-              <p v-if="rounded" class="si-muted">
-                ≈ 表示两期 PB 读数疑似按 0.001 PiB 舍入，差值误差可达约 1.02
-                TiB；读数未变不代表没有流量。
-              </p>
-              <p v-if="!history.length" class="si-muted">所选日期没有记录</p>
-            </section>
-            <LimitRules
-              v-if="!site"
-              :api="api"
-              :plugin-id="pluginId"
-              :version="last || today"
-              @more="limitDialog = true"
-            />
-            <SiteRuleExcerpts
-              v-if="site"
-              :api="api"
-              :plugin-id="pluginId"
-              :site-id="site.id"
-              :version="last || today"
-            />
-            <div v-if="site" class="si-muted">
-              流量按站点记账，做种体积按站相加，可能包含重复文件。综合分享率按有效站点总上传与总下载计算。
-            </div>
           </template>
-          <Directory
-            v-else-if="active === '站点'"
-            :sites="sites"
-            :config="config"
-            :today="today"
-            :saving="saving"
-            @open="open"
-            @level="openLevel"
-            @favorite="favorite"
-          />
-          <SigninPanel
-            v-else-if="active === '签到'"
-            :api="api"
-            :plugin-id="pluginId"
-            :sites="sites"
-            :config="config"
-            :today="today"
-            :privacy="config.privacy"
-            @settings="
-              settingsTab = '自动签到';
-              editing = true;
-              top();
-            "
-          />
         </template>
       </template>
     </div>

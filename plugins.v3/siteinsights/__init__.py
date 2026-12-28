@@ -52,7 +52,7 @@ from .notifications import (
     notification_types,
 )
 from .official import Official, read_official, read_with_reason
-from .policy import RuleCache, assess, save_profile
+from .policy import RULE_REFRESH_WEEKDAY, RuleCache, assess, save_profile
 from .redaction import redact_sensitive_text
 from .reports import (
     alert_lines,
@@ -66,6 +66,8 @@ from .reports import report as report
 from .reports import traffic as traffic
 from .retention import (
     LimitRuleEntry,
+    LimitRuleFields,
+    LimitRuleRefreshRequest,
     LimitRules,
     ProfileInfo,
     ProfileRefresh,
@@ -147,7 +149,7 @@ class SiteInsights(_PluginBase):
         "汇总 PT 站点流量、做种与分享率，查看趋势、贡献排行、定期报告和保号提醒。"
     )
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/siteinsights.png?h=6264376a"
-    plugin_version = "3.0.17"
+    plugin_version = "3.0.18"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "siteinsights_"
@@ -309,6 +311,14 @@ class SiteInsights(_PluginBase):
                 "methods": ["POST"],
                 "auth": "bear",
                 "summary": "重新核验站点官方保号规则",
+                "response_model": Saved,
+            },
+            {
+                "path": "/limit-rules/refresh",
+                "endpoint": self.refresh_limit_rules,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "刷新单站限速与安全规则摘录",
                 "response_model": Saved,
             },
             {
@@ -1241,20 +1251,68 @@ class SiteInsights(_PluginBase):
                 site, cfg, date.fromisoformat(data.today), force=not body.automatic
             )
 
+    def refresh_limit_rules(self, _: Admin, body: LimitRuleRefreshRequest) -> Saved:
+        """从规则页独立刷新单站限速/安全规则摘录，不要求开启保号监控。"""
+        cfg = self._cfg
+        if self._stopped:
+            return Saved(message="插件已停止。")
+        if cfg.privacy:
+            return Saved(message="隐私模式下不读取站点规则。")
+        site_id = body.site_id.strip()
+        site_name = body.site.strip()
+        if not site_id and not site_name:
+            return Saved(message="缺少站点信息。")
+        data = collect(cfg, 1)
+        if site_id:
+            site = next((s for s in data.sites if s.id == site_id), None)
+        else:
+            site = next((s for s in data.sites if s.name == site_name), None)
+        if not site:
+            return Saved(message="站点不在统计范围内。")
+        with site_slot():
+            return self._update_rules(
+                site,
+                cfg,
+                date.fromisoformat(data.today),
+                force=True,
+                require_retention=False,
+            )
+
     def _update_rules(
-        self, site: Site, cfg: Preferences, today: date, *, force: bool = False
+        self,
+        site: Site,
+        cfg: Preferences,
+        today: date,
+        *,
+        force: bool = False,
+        require_retention: bool = True,
     ) -> Saved:
         key = site._policy_key
+        if not key and not require_retention:
+            domain = str(getattr(site, "_domain", "") or "") or (
+                urlsplit(site.url).hostname or ""
+            )
+            if domain:
+                key = fingerprint(site.id, domain.lower())
         with self._retention_lock:
             if (
                 self._stopped
                 or self._cfg is not cfg
-                or not cfg.retention
                 or not key
                 or site.id in cfg.excluded
-                or not cfg.retention_rules.get(site.id, Rule()).enabled
+                or (
+                    require_retention
+                    and (
+                        not cfg.retention
+                        or not cfg.retention_rules.get(site.id, Rule()).enabled
+                    )
+                )
             ):
-                return Saved(message="未启用该站保号监控。")
+                return Saved(
+                    message="未启用该站保号监控。"
+                    if require_retention
+                    else "站点不在统计范围内。"
+                )
             pending = self._reading_rules
             if key in pending:
                 return Saved(message="正在核验站规，请稍后刷新。")
@@ -1262,10 +1320,13 @@ class SiteInsights(_PluginBase):
             adapter = cfg.site_adapters.get(str(site.id))
             rules_url = adapter.rules_url if adapter else ""
             adapter_hash = adapter_fingerprint(rules_url)
-            # 站规与限速条款每天只读取一次（失败也不在当天重复重试），
-            # 仅手动「重新获取规则」或适配器变更时强制刷新。
-            if not force and cache.attempted == today and cache.adapter == adapter_hash:
-                return Saved(message="今日已检查站规。")
+            # 站规与限速条款每周一自动刷新一次（失败也算一次，当天不重复重试）；
+            # 其余日期不自动抓取，仅手动「重新获取规则」/「刷新规则」可绕过。
+            if not force:
+                if today.weekday() != RULE_REFRESH_WEEKDAY:
+                    return Saved(message="规则每周一自动刷新，可手动刷新。")
+                if cache.attempted == today and cache.adapter == adapter_hash:
+                    return Saved(message="本周已检查站规。")
             pending.add(key)
         try:
             # 站点请求期间不持有快照锁，旧实例不得回写新配置。
@@ -1322,6 +1383,16 @@ class SiteInsights(_PluginBase):
                 if reason and not cfg.privacy:
                     return Saved(message=f"{reason}。已有记录将保留。")
                 return Saved(message="未读到有效站规，请在站点核实。已有记录将保留。")
+            if not require_retention:
+                has_sources = bool(rules.limit_sources or rules.safety_sources)
+                return Saved(
+                    saved=True,
+                    message=(
+                        "已更新站点规则摘录。"
+                        if has_sources
+                        else "未发现新的限速或安全条款，已保留原有记录。"
+                    ),
+                )
             return Saved(
                 saved=True,
                 message="站规有冲突，请核对原文。"
@@ -1343,28 +1414,48 @@ class SiteInsights(_PluginBase):
             return
         stored = self.get_data(key="limit-rules")
         entries = dict(stored) if isinstance(stored, dict) else {}
-        if rules.limit_sources or rules.safety_sources:
+        key = str(site.id)
+        old = entries.get(key) if isinstance(entries.get(key), dict) else None
+        has_limits = bool(rules.limit_sources)
+        has_safety = bool(rules.safety_sources)
+        if old is None and not (has_limits or has_safety):
+            return
+        record = (
+            dict(old)
+            if old
+            else {
+                "site_id": key,
+                "site_name": site.name,
+                "domain": domain.removeprefix("www."),
+                "verified_at": today.isoformat(),
+                "sources": [],
+                "safety_sources": [],
+                "parsed": LimitRuleFields().model_dump(mode="json"),
+            }
+        )
+        record["site_id"] = key
+        record["site_name"] = site.name
+        record["domain"] = domain.removeprefix("www.")
+        record["checked_at"] = today.isoformat()
+        if has_limits:
             quotes = [
                 quote
                 for source in rules.limit_sources
                 for quote in source.quotes
                 if quote
             ]
-            entries[str(site.id)] = {
-                "site_id": str(site.id),
-                "site_name": site.name,
-                "domain": domain.removeprefix("www."),
-                "verified_at": today.isoformat(),
-                "sources": [
-                    source.model_dump(mode="json") for source in rules.limit_sources
-                ],
-                "safety_sources": [
-                    source.model_dump(mode="json") for source in rules.safety_sources
-                ],
-                "parsed": parse_limit_quotes(quotes),
-            }
-        else:
-            entries.pop(str(site.id), None)
+            record["sources"] = [
+                source.model_dump(mode="json") for source in rules.limit_sources
+            ]
+            record["parsed"] = parse_limit_quotes(quotes)
+            record["verified_at"] = today.isoformat()
+        if has_safety:
+            record["safety_sources"] = [
+                source.model_dump(mode="json") for source in rules.safety_sources
+            ]
+            if not has_limits:
+                record["verified_at"] = today.isoformat()
+        entries[key] = record
         self.save_data(key="limit-rules", value=entries)
 
     def limit_rules(self, _: Admin) -> LimitRules:
@@ -1374,16 +1465,52 @@ class SiteInsights(_PluginBase):
         raw = self.get_data(key="limit-rules")
         if not isinstance(raw, dict):
             return LimitRules()
+        try:
+            sites: dict[str, Any] | None = {
+                str(site.id): site for site in SiteOper().list()
+            }
+        except (
+            SQLAlchemyError,
+            RuntimeError,
+            AttributeError,
+            TypeError,
+            ValueError,
+            OverflowError,
+        ):
+            sites = None
         entries: list[LimitRuleEntry] = []
-        for item in raw.values():
+        for key, item in raw.items():
             if not isinstance(item, dict):
                 continue
             try:
                 entry = LimitRuleEntry.model_validate(item)
             except (ValueError, TypeError):
                 continue
-            if entry.sources or entry.safety_sources:
-                entries.append(entry)
+            if not (entry.sources or entry.safety_sources):
+                continue
+            quotes = [
+                str(quote)
+                for source in entry.sources
+                for quote in source.quotes
+                if quote
+            ]
+            # 读取时按当前解析规则重算，解析改进无需等待全站重新抓取。
+            if quotes:
+                entry.parsed = LimitRuleFields.model_validate(
+                    parse_limit_quotes(quotes)
+                )
+            if sites is not None:
+                host = sites.get(entry.site_id or str(key))
+                # 站点已删除时不再展示遗留条目，改名后跟随当前站点名称与域名。
+                if host is None:
+                    continue
+                host_name = str(getattr(host, "name", "") or "").strip()
+                if host_name:
+                    entry.site_name = host_name
+                host_domain = str(getattr(host, "domain", "") or "").strip().lower()
+                if host_domain:
+                    entry.domain = host_domain.removeprefix("www.")
+            entries.append(entry)
         entries.sort(key=lambda entry: entry.site_name or entry.site_id)
         return LimitRules(entries=entries)
 
@@ -1955,8 +2082,6 @@ class SiteInsights(_PluginBase):
         now = plugin_now()
         data = collect(cfg, 1, now)
         site = next((s for s in data.sites if s.id == body.site_id), None)
-        if site and site._policy_key:
-            self._update_rules(site, cfg, date.fromisoformat(data.today))
         if not site or not site._account or not site._userid:
             return ProfileRefresh(message="缺少有效账号快照，请先刷新站点数据。")
         rule = cfg.retention_rules.get(site.id)
@@ -2556,8 +2681,9 @@ class SiteInsights(_PluginBase):
         now = plugin_now()
         data = collect(cfg, 1, now)
         ids = [site.id for site in data.sites]
-        if ids:
-            # 保号提醒为低频任务，站规在此按需补抓，不阻塞日常刷新主流程。
+        if ids and now.weekday() == RULE_REFRESH_WEEKDAY:
+            # 官方站规与限速/安全条款共用同一份抓取解析结果，统一在每周一
+            # 随保号任务自动刷新一次；其余日期不自动抓取，手动刷新不受限。
             for site in data.sites:
                 try:
                     self._update_rules(site, cfg, now.date())

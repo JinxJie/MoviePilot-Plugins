@@ -6,7 +6,7 @@ from app.plugins import siteinsights as plugin
 from app.plugins.siteinsights import SiteInsights, report
 from app.plugins.siteinsights.reports import (
     LINE_WIDTH,
-    TRAFFIC_WIDTH,
+    TRAFFIC_SEPARATOR,
     alert_lines,
     cell_width,
     previous,
@@ -93,8 +93,13 @@ def test_daily_report():
         "🌱 做种数量 26 个",
         "📦 做种体积 4.0KiB",
         "📋 今日流量 2/3 站",
-        "• 甲 ↑40.0B ↓5.0B",
-        "• 乙 ↑20.0B ↓5.0B",
+        "• 甲",
+        "上传：40.0B",
+        "下载：5.0B",
+        TRAFFIC_SEPARATOR,
+        "• 乙",
+        "上传：20.0B",
+        "下载：5.0B",
         "✅ 签到 1/3|未确认 1",
         "⚠️ 未签到 乙",
         "🌐 在线 50.0%|未知 1",
@@ -102,6 +107,12 @@ def test_daily_report():
         "💎 魔力排行：乙 +25",
     ]:
         assert line in body, body
+    assert (
+        "📋 今日流量 2/3 站\n"
+        "• 甲\n上传：40.0B\n下载：5.0B\n"
+        f"{TRAFFIC_SEPARATOR}\n"
+        "• 乙\n上传：20.0B\n下载：5.0B\n"
+    ) in body
     assert "丙" not in body and "上传排行" not in body
     assert "净上传" not in body and "较昨日" not in body and "分享率" not in body
     assert "今日状态" not in body
@@ -220,7 +231,9 @@ def test_monthly_and_weekly_periods():
         "🌱 做种数量 59 个",
         "📦 做种体积 59.0KiB",
         "📋 本期流量 1/1 站",
-        "• 甲 ↑31.0B ↓31.0B",
+        "• 甲",
+        "上传：31.0B",
+        "下载：31.0B",
         "📅 今日状态",
         "✅ 签到 0/1|未确认 1",
         "💎 魔力排行：甲 +31",
@@ -229,7 +242,7 @@ def test_monthly_and_weekly_periods():
     assert all(cell_width(line) <= LINE_WIDTH for line in body.splitlines())
     weekly = report(data, date(2024, 3, 25), end, 2)
     assert "📋 本期流量 1/1 站" in weekly
-    assert "• 甲 ↑7.0B ↓7.0B" in weekly
+    assert "• 甲\n上传：7.0B\n下载：7.0B" in weekly
     assert "📅 今日状态" in weekly
 
 
@@ -342,20 +355,17 @@ def test_notice_lines_fit_mobile_width_and_split_long_values():
     data = Snapshot(today=str(today), sites=sites)
     body = report(data, today, today, 3)
     lines = body.splitlines()
-    assert all(
-        cell_width(line)
-        <= (TRAFFIC_WIDTH if "↑" in line and "↓" in line else LINE_WIDTH)
-        for line in lines
-    ), body
-    assert "↑999.99GiB ↓999.99GiB" in body
-    assert not any("上传:" in line or "下载:" in line for line in lines)
+    assert all(cell_width(line) <= LINE_WIDTH for line in lines), body
+    assert "上传：999.99GiB" in lines and "下载：999.99GiB" in lines
+    assert sum(line == TRAFFIC_SEPARATOR for line in lines) == 7
+    assert not any("↑" in line or "↓" in line for line in lines)
     assert "⚠️ 未签到 " in body and "\n   " in body
     alerts = alert_lines([s for s in sites if s.alerts])
     assert alerts == ["🔴 站点1 · 分享率偏低", "   上传停滞7天"]
     assert all(cell_width(line) <= LINE_WIDTH for line in alerts)
 
 
-def test_traffic_lines_stay_on_one_line_and_compact_alerts():
+def test_traffic_blocks_with_separator_and_compact_alerts():
     day = date(2026, 12, 16)
     history = [
         Point(
@@ -390,14 +400,11 @@ def test_traffic_lines_stay_on_one_line_and_compact_alerts():
     )
     body = report(Snapshot(today=str(day), sites=[longpt, panda]), day, day, 3)
     lines = body.splitlines()
-    assert "• LongPT ↑400.0GiB ↓200.0GiB" in lines
-    assert "• 熊猫高清 ↑40.96GiB ↓0.0B" in lines
-    assert all(
-        cell_width(line) <= TRAFFIC_WIDTH
-        for line in lines
-        if "↑" in line and "↓" in line
-    )
-    assert "上传:" not in body and "下载:" not in body
+    assert "• LongPT" in lines and "• 熊猫高清" in lines
+    assert "上传：400.0GiB" in lines and "下载：200.0GiB" in lines
+    assert "上传：40.96GiB" in lines and "下载：0.0B" in lines
+    assert TRAFFIC_SEPARATOR in lines
+    assert all(cell_width(line) <= LINE_WIDTH for line in lines)
     assert "400.00GiB" not in body and "0.00B" not in body
     alerts = alert_lines(
         [

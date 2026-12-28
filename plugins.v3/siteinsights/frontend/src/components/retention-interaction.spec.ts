@@ -91,14 +91,14 @@ describe('官方站规', () => {
     });
     return s;
   }
-  function render(s: Site, post = vi.fn()) {
+  function render(s: Site, post = vi.fn(), day = today) {
     return mount(RetentionDetail, {
       props: {
         config,
         api: { get: vi.fn(), put: vi.fn(), post },
         pluginId: 'Clone',
         site: s,
-        today,
+        today: day,
         busy: false,
       },
     });
@@ -143,25 +143,22 @@ describe('官方站规', () => {
       list.unmount();
     }
   });
-  it('达到保留等级的站点当天未核验时自动采集一次站规，手动刷新不带自动标志', async () => {
+  it('打开详情与跨日都不自动读取站规，仅手动刷新按钮请求', async () => {
     const s = monitored();
     s.retention!.verified_at = '';
     const post = vi.fn().mockResolvedValue({ saved: true, message: '已核验' });
-    const w = render(s, post);
+    const w = render(s, post, '2026-12-21');
     try {
       await flushPromises();
-      expect(post).toHaveBeenCalledWith('plugin/Clone/refresh-rules', {
-        site_id: '1',
-        automatic: true,
-      });
-      expect(w.emitted('refresh')).toHaveLength(1);
-      await w.setProps({ site: { ...s, retention: { ...s.retention!, verified_at: today } } });
+      await w.setProps({ today: '2026-12-22' });
+      await w.setProps({ today: '2026-12-28' });
       await flushPromises();
-      expect(post).toHaveBeenCalledTimes(1);
+      expect(post).not.toHaveBeenCalled();
       await w.get('.retention-official button').trigger('click');
       await flushPromises();
-      expect(post).toHaveBeenLastCalledWith('plugin/Clone/refresh-rules', { site_id: '1' });
-      expect(post).toHaveBeenCalledTimes(2);
+      expect(post).toHaveBeenCalledWith('plugin/Clone/refresh-rules', { site_id: '1' });
+      expect(post).toHaveBeenCalledTimes(1);
+      expect(w.emitted('refresh')).toHaveLength(1);
     } finally {
       w.unmount();
     }
@@ -178,7 +175,7 @@ describe('官方站规', () => {
       w.unmount();
     }
   });
-  it('跨日等手动站规请求完成再补核验，快照回读和忙碌切换不会重复触发', async () => {
+  it('手动刷新站规完成会刷新快照，跨周与忙碌切换不会补发自动请求', async () => {
     const s = monitored();
     s.retention!.verified_at = today;
     let finish!: (value: unknown) => void;
@@ -194,7 +191,7 @@ describe('官方站规', () => {
     try {
       await w.get('.retention-official button').trigger('click');
       await w.setProps({
-        today: '2026-12-15',
+        today: '2026-12-21',
         config: settings({ privacy: true, retention: true }),
       });
       expect(post).toHaveBeenCalledTimes(1);
@@ -206,19 +203,21 @@ describe('官方站规', () => {
       expect(post).toHaveBeenCalledTimes(1);
       await w.setProps({ busy: false });
       await flushPromises();
+      expect(post).toHaveBeenCalledTimes(1);
       expect(post).toHaveBeenLastCalledWith('plugin/Clone/refresh-rules', {
         site_id: '1',
-        automatic: true,
       });
+      expect(w.emitted('refresh')).toHaveLength(1);
       await w.setProps({ busy: true, site: { ...s } });
       await w.setProps({ busy: false });
-      expect(post).toHaveBeenCalledTimes(2);
+      expect(post).toHaveBeenCalledTimes(1);
       expect(w.html()).not.toMatch(/私密|example.invalid|Power User/);
       await w.setProps({
-        today: '2026-12-16',
-        site: { ...s, retention: { ...s.retention!, verified_at: '2026-12-16' } },
+        today: '2026-12-28',
+        site: { ...s, retention: { ...s.retention!, verified_at: '2026-12-21' } },
       });
-      expect(post).toHaveBeenCalledTimes(2);
+      await flushPromises();
+      expect(post).toHaveBeenCalledTimes(1);
     } finally {
       w.unmount();
     }
@@ -493,7 +492,10 @@ describe('逐站保号', () => {
     });
     try {
       await flushPromises();
-      await w.get('select[aria-label="保号筛选"]').setValue('urgent');
+      await w
+        .findAll('.retention-summary button')
+        .find((b) => b.text().startsWith('超过阈值'))!
+        .trigger('click');
       const names = w.findAll('.status-site b').map((el) => el.text());
       expect(names).toEqual(['测试站2', '测试站3']);
       expect(w.text()).not.toContain('测试站1');

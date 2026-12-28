@@ -16,6 +16,9 @@ from .statistics import Preferences, Site
 # 个人中心读取本身会把站点的「最近动向」刷新为当前时间，以下窗口用于识别这类自访问。
 SELF_WINDOW = timedelta(seconds=120)
 SNAPSHOT_WINDOW = timedelta(minutes=10)
+# 站规与限速条款统一在每周一自动刷新一次；缓存命中的核验结果在 7 天内视为有效。
+RULE_REFRESH_WEEKDAY = 0
+RULE_FRESH_DAYS = 7
 
 
 class RuleCache(BaseModel):
@@ -300,7 +303,7 @@ def assess(
         stale = (
             cache.failed
             or not cache.verified
-            or not 0 <= (today - cache.verified).days <= 1
+            or not 0 <= (today - cache.verified).days <= RULE_FRESH_DAYS
         )
         if stale:
             notes.append("站规未及时核验，暂不自动判定已保号。")

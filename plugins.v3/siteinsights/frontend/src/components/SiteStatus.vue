@@ -49,14 +49,18 @@ function count(state: Retention['state']) {
 const notExemptCount = computed(() => count('overdue') + count('ok'));
 const urgentCount = computed(() => count('overdue'));
 const summary = [
-  { key: 'not_exempt', label: '未保号', tone: 'si-neg' },
-  { key: 'pending', label: '待确认', tone: 'si-warn' },
-  { key: 'exempt', label: '已保号', tone: 'si-pos' },
-  { key: 'unconfigured', label: '未配置', tone: 'si-muted' },
-  { key: 'disabled', label: '已停用', tone: 'si-muted' },
+  { key: 'urgent', label: '超过阈值' },
+  { key: 'not_exempt', label: '未保号' },
+  { key: 'pending', label: '待确认' },
+  { key: 'exempt', label: '已保号' },
+  { key: 'unconfigured', label: '未配置' },
+  { key: 'disabled', label: '已停用' },
 ] as const;
-function summaryCount(key: (typeof summary)[number]['key']) {
-  return key === 'not_exempt' ? notExemptCount.value : count(key);
+type SummaryKey = (typeof summary)[number]['key'];
+function summaryCount(key: SummaryKey) {
+  if (key === 'urgent') return urgentCount.value;
+  if (key === 'not_exempt') return notExemptCount.value;
+  return count(key);
 }
 const filtered = computed(() => {
   let list = props.sites;
@@ -390,62 +394,66 @@ const rows = computed(() =>
 </script>
 <template>
   <section :class="dialog ? 'si-status si-status-dialog' : 'si-card si-status'">
-    <div v-if="!dialog" class="si-row">
+    <div v-if="!dialog" class="si-row si-status-head">
       <h2 class="si-heading">站点状态</h2>
-      <button type="button" @click="emit('more')">全部 {{ sites.length }} 站</button>
-    </div>
-    <div v-if="counts.size" class="si-row retention-filter">
-      <button type="button" :aria-pressed="filter === 'urgent'" @click="toggleFilter('urgent')">
-        超过阈值 {{ urgentCount }} 站
+      <button type="button" class="si-status-more" @click="emit('more')">
+        全部 {{ sites.length }} 站
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6" /></svg>
       </button>
+    </div>
+    <div v-if="counts.size" class="retention-filter">
       <div class="retention-summary" role="group" aria-label="保号概览">
         <button
-          v-for="{ key, label, tone } in summary"
+          v-for="{ key, label } in summary"
           :key="key"
           type="button"
+          class="stat-tile"
+          :class="{ 'is-urgent': key === 'urgent' }"
           :aria-pressed="filter === key"
           @click="toggleFilter(key)"
         >
-          {{ label }}
-          <b :class="tone">{{ summaryCount(key) }}</b>
+          <span class="stat-label">{{ label }}</span>
+          <b class="stat-num">{{ summaryCount(key) }}<small v-if="key === 'urgent'">站</small></b>
         </button>
       </div>
-      <select v-model="filter" aria-label="保号筛选">
-        <option value="all">全部 {{ sites.length }} · 未保号优先</option>
-        <option value="urgent">超过阈值 {{ urgentCount }}</option>
-        <option value="not_exempt">未保号 {{ notExemptCount }}</option>
-        <option value="pending">待确认 {{ count('pending') }}</option>
-        <option value="exempt">已保号 {{ count('exempt') }}</option>
-        <option value="unconfigured">未配置 {{ count('unconfigured') }}</option>
-        <option value="disabled">已停用 {{ count('disabled') }}</option>
-      </select>
     </div>
-    <div class="si-row status-actions">
-      <input
-        v-if="dialog"
-        v-model.trim="query"
-        type="search"
-        class="status-search"
-        placeholder="搜索站点"
-        aria-label="搜索站点"
-      />
-      <button type="button" :disabled="checking || !visible.length" @click="recheckShown">
-        {{ checking ? '核验中…' : '重新核验' }}
-      </button>
-      <button type="button" :disabled="checking || !props.sites.length" @click="recheckAllSites">
-        {{ recheckAll && checking ? '全站核验中…' : '核验全部站点' }}
-      </button>
-      <span v-if="dialog" class="si-muted status-count"
-        >显示 {{ visible.length }} / {{ filtered.length }} 站</span
-      >
+    <div class="status-tools" :class="{ 'no-sort': !counts.size }">
+      <span v-if="counts.size" class="status-sort" title="按保号优先级排序">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
+        未保号优先
+      </span>
+      <div class="status-actions">
+        <input
+          v-if="dialog"
+          v-model.trim="query"
+          type="search"
+          class="status-search"
+          placeholder="搜索站点"
+          aria-label="搜索站点"
+        />
+        <button type="button" :disabled="checking || !visible.length" @click="recheckShown">
+          {{ checking ? '核验中…' : '重新核验' }}
+        </button>
+        <button
+          type="button"
+          class="primary"
+          :disabled="checking || !props.sites.length"
+          @click="recheckAllSites"
+        >
+          {{ recheckAll && checking ? '全站核验中…' : '核验全部站点' }}
+        </button>
+        <span v-if="dialog" class="si-muted status-count"
+          >显示 {{ visible.length }} / {{ filtered.length }} 站</span
+        >
+      </div>
     </div>
     <p v-if="refreshNote" role="status" class="si-muted status-note">{{ refreshNote }}</p>
     <p v-if="!visible.length" class="si-muted">没有符合条件的站点</p>
     <div v-else ref="listEl" class="status-list status-list-scroll">
       <div class="status-row status-head" aria-hidden="true">
-        <span>站点名称</span><span>最近动向</span><span>今日签到</span
+        <span>站点名称</span><span>状态</span
         ><span>{{ counts.size ? (privacy ? '保号' : '等级 / 保号') : '账号等级' }}</span
-        ><span>累计上传</span><span>累计下载</span><span>分享率</span>
+        ><span>流量</span>
       </div>
       <SiteRow
         v-for="{
@@ -465,24 +473,30 @@ const rows = computed(() =>
         @open="emit('open', site.id)"
       >
         <span class="status-site"
-          ><SiteIcon :site="privacy ? { name: site.name } : site" /><b>{{ site.name }}</b
-          ><button
-            v-if="api.post"
-            type="button"
-            class="status-refresh"
-            :disabled="refreshing[site.id] || busy"
-            :aria-label="`刷新 ${site.name} 数据`"
-            :title="`刷新 ${site.name} 数据`"
-            @click.stop="onRefreshSite(site)"
-          >
-            {{ refreshing[site.id] ? '刷新中…' : '刷新' }}
-          </button></span
+          ><SiteIcon :site="privacy ? { name: site.name } : site" /><b>{{ site.name }}</b></span
         >
-        <span class="status-badge" :class="activityTone" :title="activityTitle"
-          ><span>{{ activityText }}</span></span
+        <button
+          v-if="api.post"
+          type="button"
+          class="status-refresh"
+          :disabled="refreshing[site.id] || busy"
+          :aria-label="`刷新 ${site.name} 数据`"
+          :title="`刷新 ${site.name} 数据`"
+          @click.stop="onRefreshSite(site)"
         >
-        <span class="status-sign" :title="source" :class="signTone">
-          {{ signText }}
+          {{ refreshing[site.id] ? '刷新中…' : '刷新' }}
+        </button>
+        <span class="status-state">
+          <span class="status-line">
+            <small>动向</small>
+            <span class="status-badge" :class="activityTone" :title="activityTitle">{{
+              activityText
+            }}</span>
+          </span>
+          <span class="status-line">
+            <small>签到</small>
+            <span class="status-sign" :title="source" :class="signTone">{{ signText }}</span>
+          </span>
         </span>
         <span class="status-level">
           <template v-if="!privacy"
@@ -494,18 +508,26 @@ const rows = computed(() =>
               @click.stop="emit('level', site.id)"
             >
               {{ site.level }}</button
-            ><template v-else>—</template></template
+            ><span v-else class="status-nolevel">—</span></template
           >
           <span
             v-if="site.retention"
             class="status-retention"
             :title="privacy ? undefined : site.retention.policy_note || site.retention.reason"
-            ><RetentionState :retention="site.retention" :privacy="privacy"
+            ><RetentionState stacked :retention="site.retention" :privacy="privacy"
           /></span>
         </span>
-        <span><small>上传</small>{{ fmt(p?.upload ?? null) }}</span
-        ><span><small>下载</small>{{ fmt(p?.download ?? null) }}</span
-        ><span><small>分享率</small>{{ fmt(p?.ratio ?? null, 'ratio') }}</span>
+        <span class="status-flow">
+          <span
+            ><small>累计上传</small><b>{{ fmt(p?.upload ?? null) }}</b></span
+          >
+          <span
+            ><small>累计下载</small><b>{{ fmt(p?.download ?? null) }}</b></span
+          >
+          <span
+            ><small>分享率</small><b>{{ fmt(p?.ratio ?? null, 'ratio') }}</b></span
+          >
+        </span>
       </SiteRow>
     </div>
   </section>
@@ -514,69 +536,161 @@ const rows = computed(() =>
 .si-status:not(.si-status-dialog) > .si-row:first-child {
   margin-bottom: 10px;
 }
-.retention-filter {
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-bottom: 10px;
+.si-status-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex: none;
+  color: var(--blue);
   font-size: 13px;
+  font-weight: 550;
+  line-height: 1.4;
 }
-.retention-filter button {
-  padding: 8px 10px;
-  border-radius: 10px;
-  background: var(--tint);
+.si-status-more svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.retention-filter {
+  margin-bottom: 10px;
+  min-width: 0;
 }
 .retention-summary {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  flex: 1 1 440px;
-  gap: 4px;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 7px;
 }
-.retention-summary button {
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  gap: 5px;
-  padding: 7px 2px;
-  background: var(--glass);
-  color: var(--text);
-}
-.retention-summary b {
-  font-size: 15px;
-}
-.retention-filter button[aria-pressed='true'] {
-  box-shadow: inset 0 0 0 1px currentColor;
-  background: var(--tint);
-}
-@container insights (max-width:880px) {
-  .retention-summary {
-    order: 1;
-    flex-basis: 100%;
-  }
-}
-@container insights (max-width:520px) {
-  .retention-summary button {
-    flex-direction: column;
-    gap: 0;
-    font-size: 12px;
-  }
-}
-.status-level {
+.stat-tile {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: 1px;
   min-width: 0;
-  line-height: 1.4;
+  padding: 8px 10px;
+  border-radius: 13px;
+  border: 1px solid color-mix(in srgb, var(--sep) 68%, var(--glass-line));
+  background: color-mix(in srgb, var(--card) 50%, transparent);
+  color: var(--text);
+  text-align: left;
+  transition:
+    border-color 0.16s,
+    background 0.16s;
 }
-.status-retention {
-  display: block;
-  font-size: 12.5px;
-  line-height: 1.45;
+.stat-tile:hover {
+  border-color: color-mix(in srgb, var(--blue) 26%, var(--glass-line));
+}
+.stat-label {
+  overflow: hidden;
+  max-width: 100%;
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.stat-num {
+  display: flex;
+  align-items: baseline;
+  gap: 3px;
+  color: var(--text);
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+}
+.stat-num small {
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 550;
+}
+.stat-tile.is-urgent {
+  border-color: color-mix(in srgb, var(--red) 22%, var(--glass-line));
+  background: radial-gradient(
+      120% 160% at 100% 0%,
+      color-mix(in srgb, var(--red) 12%, transparent),
+      transparent 60%
+    ),
+    color-mix(in srgb, var(--card) 64%, transparent);
+}
+.stat-tile.is-urgent .stat-label {
+  color: color-mix(in srgb, var(--red) 72%, var(--muted));
+}
+.stat-tile.is-urgent .stat-num {
+  color: var(--red);
+}
+.stat-tile[aria-pressed='true'] {
+  border-color: color-mix(in srgb, var(--blue) 34%, var(--glass-line));
+  background: color-mix(in srgb, var(--blue) 8%, var(--card));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--blue) 24%, transparent);
+}
+.stat-tile.is-urgent[aria-pressed='true'] {
+  border-color: color-mix(in srgb, var(--red) 38%, var(--glass-line));
+  background: color-mix(in srgb, var(--red) 9%, var(--card));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--red) 24%, transparent);
+}
+.status-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+  min-width: 0;
+}
+.status-tools.no-sort {
+  justify-content: flex-end;
+}
+.status-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.status-sort svg {
+  width: 13px;
+  height: 13px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 .status-actions {
+  display: flex;
   flex-wrap: wrap;
-  font-size: 13px;
-  margin-bottom: 8px;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+}
+.status-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--sep) 82%, transparent);
+  background: color-mix(in srgb, var(--card) 56%, transparent);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.status-actions button.primary {
+  color: var(--blue);
+  border-color: color-mix(in srgb, var(--blue) 22%, transparent);
+  background: color-mix(in srgb, var(--blue) 8%, var(--card));
+}
+.status-actions button:not(:disabled):hover {
+  color: var(--blue);
+  border-color: color-mix(in srgb, var(--blue) 28%, var(--sep));
 }
 .status-actions button:disabled {
   opacity: 0.55;
@@ -598,6 +712,10 @@ const rows = computed(() =>
 }
 .status-list {
   min-width: 0;
+  border-radius: 16px;
+  border: 1px solid color-mix(in srgb, var(--sep) 76%, transparent);
+  background: color-mix(in srgb, var(--card) 36%, transparent);
+  overflow: hidden;
 }
 .status-list-scroll {
   flex: 1 1 auto;
@@ -605,7 +723,7 @@ const rows = computed(() =>
   overflow: auto;
   scrollbar-width: thin;
   scrollbar-color: color-mix(in srgb, var(--muted) 45%, transparent) transparent;
-  padding-right: 4px;
+  padding-right: 0;
 }
 .status-list-scroll::-webkit-scrollbar {
   width: 7px;
@@ -618,107 +736,326 @@ const rows = computed(() =>
 .si-status:not(.si-status-dialog) .status-list-scroll {
   max-height: 430px;
 }
+.status-head,
+.status-row {
+  display: grid;
+  grid-template-columns: 1.34fr 1.2fr 1.32fr 1.12fr;
+  gap: 12px;
+  align-items: center;
+  padding: 0 12px;
+}
 .status-head {
   position: sticky;
   top: 0;
   z-index: 2;
-  background: var(--card);
+  height: 34px;
+  border: 0;
+  background: color-mix(in srgb, var(--card) 82%, var(--track));
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
 }
 .status-row {
-  display: grid;
-  grid-template-columns: 1.25fr 0.95fr 0.75fr 1.55fr 1fr 1fr 0.6fr;
-  gap: 10px;
-  align-items: center;
   width: 100%;
-  padding: 11px 0;
-  border-top: 1px solid var(--sep);
+  min-height: 58px;
+  padding: 9px 12px;
+  border-top: 1px solid color-mix(in srgb, var(--sep) 62%, transparent);
   text-align: left;
-  font-size: 14px;
+  font-size: 13.5px;
   color: var(--text);
+  transition: background 0.16s;
 }
-.status-head {
-  font-size: 12px;
-  color: var(--muted);
-  border: 0;
+.status-head + .status-row {
+  border-top: 0;
 }
-.status-site,
-.status-badge {
+.status-row:hover {
+  background: color-mix(in srgb, var(--teal) 4.5%, transparent);
+}
+.status-site {
+  grid-column: 1;
+  grid-row: 1;
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+  padding-right: 56px;
+}
+.status-site :deep(.si-icon) {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  font-size: 13px;
+}
+.status-site > b {
+  overflow: hidden;
+  font-size: 13.5px;
+  font-weight: 650;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.status-row:hover .status-site > b {
+  color: var(--blue);
 }
 .status-refresh {
   position: relative;
   z-index: 2;
-  min-height: 26px;
-  padding: 2px 8px;
-  border-radius: 8px;
-  background: var(--tint);
-  color: var(--blue);
-  font-size: 12px;
+  grid-column: 1;
+  grid-row: 1;
+  justify-self: end;
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  height: 23px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--sep) 78%, transparent);
+  background: color-mix(in srgb, var(--card) 46%, transparent);
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 550;
   white-space: nowrap;
+}
+.status-refresh:not(:disabled):hover {
+  color: var(--blue);
+  border-color: color-mix(in srgb, var(--blue) 28%, var(--sep));
 }
 .status-refresh:disabled {
   opacity: 0.55;
+}
+.status-state {
+  grid-column: 2;
+  grid-row: 1;
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+.status-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1.35;
+}
+.status-line > small {
+  flex: none;
+  width: 22px;
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 550;
+}
+.status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 550;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.status-badge::before {
+  content: '';
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.status-sign {
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 550;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.status-level {
+  grid-column: 3;
+  grid-row: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  min-width: 0;
+  line-height: 1.4;
+}
+.status-level .si-level-link {
+  text-decoration: none;
+  font-size: 12.5px;
+  font-weight: 550;
+}
+.status-level .si-level-link:hover,
+.status-level .si-level-link:focus-visible {
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+}
+.status-nolevel {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.status-retention {
+  display: block;
+  max-width: 100%;
+  min-width: 0;
+}
+.status-flow {
+  grid-column: 4;
+  grid-row: 1;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  min-width: 0;
+}
+.status-flow > span {
+  min-width: 0;
+}
+.status-flow small {
+  display: block;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.status-flow b {
+  display: block;
+  overflow: hidden;
+  font-size: 12.5px;
+  font-weight: 650;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .status-note {
   margin: 0 0 8px;
   font-size: 12px;
 }
-.status-badge {
-  font-size: 12px;
-}
-.status-sign {
-  font-size: 13px;
-  font-weight: 650;
-  white-space: nowrap;
-}
-.status-badge time {
-  display: block;
-  font-size: 11px;
-  color: var(--muted);
-}
-.status-badge::before {
-  content: '';
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: currentColor;
-}
-.status-row small {
-  display: none;
-}
-.status-row:hover b {
-  color: var(--blue);
-}
-@container insights (max-width:760px) {
+@container insights (max-width: 760px) {
   .status-head {
     display: none;
   }
   .status-row {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 9px 6px;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      'site refresh'
+      'level level'
+      'state state'
+      'flow flow';
+    gap: 7px;
+    min-height: 0;
+    padding: 11px 12px;
     font-size: 13px;
   }
   .status-site {
-    grid-column: 1/3;
+    grid-area: site;
+    padding-right: 8px;
   }
-  .status-badge {
-    justify-self: end;
-    text-align: end;
+  .status-site :deep(.si-icon) {
+    width: 28px;
+    height: 28px;
+    border-radius: 9px;
+    font-size: 12px;
   }
-  .status-sign {
-    grid-area: 2 / 3;
-    justify-self: end;
+  .status-refresh {
+    grid-area: refresh;
+    height: 24px;
   }
   .status-level {
-    grid-column: 1/3;
-    font-size: 12px;
-    color: var(--muted);
+    grid-area: level;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
   }
-  .status-row small {
-    display: block;
-    color: var(--muted);
+  .status-level > .si-level-link,
+  .status-level > .status-nolevel {
+    display: none;
+  }
+  .status-retention :deep(.ret-state-text) {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 6px;
+  }
+  .status-retention :deep(.ret-head) {
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: color-mix(in srgb, currentColor 10%, transparent);
+    font-size: 11px;
+    line-height: 1.5;
+  }
+  .status-retention :deep(.ret-detail) {
+    display: inline;
+    overflow: visible;
+    font-size: 11.5px;
+    white-space: normal;
+  }
+  .status-state {
+    grid-area: state;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .status-line {
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, var(--sep) 64%, transparent);
+    background: color-mix(in srgb, var(--card) 56%, transparent);
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+  .status-line > small {
+    width: auto;
+    font-size: 10.5px;
+    font-weight: 500;
+  }
+  .status-badge,
+  .status-sign {
+    font-size: 11.5px;
+  }
+  .status-flow {
+    grid-area: flow;
+    padding-top: 7px;
+    border-top: 1px dashed color-mix(in srgb, var(--sep) 82%, transparent);
+  }
+  .status-flow small {
+    font-size: 10px;
+  }
+  .status-flow b {
+    font-size: 12px;
+  }
+}
+@container insights (max-width: 760px) and (min-width: 561px) {
+  .retention-summary {
+    gap: 6px;
+  }
+  .stat-tile {
+    padding: 7px 9px;
+  }
+}
+@container insights (max-width: 560px) {
+  .retention-summary {
+    display: flex;
+    gap: 6px;
+    margin: 0 -2px;
+    padding: 2px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .retention-summary::-webkit-scrollbar {
+    display: none;
+  }
+  .stat-tile {
+    flex: none;
+    min-width: 66px;
+    padding: 7px 9px;
+  }
+  .status-actions button {
+    height: 30px;
+    padding: 0 10px;
+    font-size: 11.5px;
   }
 }
 </style>
