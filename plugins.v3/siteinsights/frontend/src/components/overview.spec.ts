@@ -834,15 +834,15 @@ describe('站点总览', () => {
         await flushPromises();
         expect(post).toHaveBeenCalledWith('plugin/Demo/refresh', { force: false });
         expect(w.get('[role="status"]').text()).toBe('正在刷新站点数据… 0/2 · 站点A');
-        // 刷新未完成前不并发读取快照，避免与后台快照构建重复采集。
+        // 首屏立即读取现有快照，不等待后台自动刷新完成。
         expect(get.mock.calls.filter(([path]) => String(path).includes('/snapshot?'))).toHaveLength(
-          0,
+          1,
         );
         await vi.advanceTimersByTimeAsync(1000);
         await flushPromises();
         expect(w.find('.si-refresh-note').exists()).toBe(false);
         expect(get.mock.calls.filter(([path]) => String(path).includes('/snapshot?'))).toHaveLength(
-          1,
+          2,
         );
         await w.get('[aria-label="刷新全部站点数据"]').trigger('click');
         expect(post).toHaveBeenLastCalledWith('plugin/Demo/refresh', { force: true });
@@ -851,7 +851,7 @@ describe('站点总览', () => {
         await flushPromises();
         expect(w.get('.si-refresh-note').text()).toBe('刷新完成：2 站');
         expect(get.mock.calls.filter(([path]) => String(path).includes('/snapshot?'))).toHaveLength(
-          2,
+          3,
         );
         await w.get('[aria-label="刷新全部站点数据"]').trigger('click');
         await vi.advanceTimersByTimeAsync(1000);

@@ -273,21 +273,15 @@ async function runRefresh(force: boolean, auto = false) {
         return;
       }
       if (!auto) refreshNote.value = status?.message || '刷新完成。';
-      // 首次加载尚无数据时，刷新完成后必须读取一次快照。
-      if (!data.value.today || !status?.revision || status.revision !== data.value.revision) {
+      if (!status?.revision || status.revision !== data.value.revision) {
         await refresh(!today.value);
       }
-    } else {
-      if (!auto && status?.message) {
-        refreshNote.value = status.message;
-      }
-      // 自动刷新被节流或未启动时，直接读取现有快照完成首屏。
-      if (!data.value.today) await refresh(true);
+    } else if (!auto && status?.message) {
+      refreshNote.value = status.message;
     }
   } catch {
-    if (alive && token === refreshToken) {
-      if (!auto) refreshNote.value = '刷新失败，请稍后重试。';
-      if (!data.value.today) await refresh(true);
+    if (alive && token === refreshToken && !auto) {
+      refreshNote.value = '刷新失败，请稍后重试。';
     }
   } finally {
     if (token === refreshToken) {
@@ -417,9 +411,15 @@ watch(
     config.value = settings();
     configLoaded.value = false;
     navigate('总览');
-    // 首次打开只走刷新链路（刷新完成后再读取快照），避免与快照读取并发采集。
-    if (props.api.post) autoRefresh();
-    else requestRefresh();
+    // 冷启动先完成一次快照读取并显示首页，再开始全站刷新，避免两条全站采集并发争用。
+    if (props.api.post) {
+      const pluginId = props.pluginId;
+      void refresh(true).finally(() => {
+        if (alive && props.pluginId === pluginId) autoRefresh();
+      });
+    } else {
+      requestRefresh();
+    }
   },
   { immediate: true },
 );
