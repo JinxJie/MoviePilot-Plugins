@@ -253,7 +253,7 @@ def runtime(monkeypatch):
     monkeypatch.setattr(
         plugin,
         "collect_site",
-        lambda cfg, sid, days=1, now=None: (
+        lambda cfg, sid, days=1, now=None, **kwargs: (
             data.sites[0] if str(sid) == data.sites[0].id else None
         ),
     )

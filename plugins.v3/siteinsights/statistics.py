@@ -3,13 +3,15 @@
 import base64
 import binascii
 import re
+from collections import deque
 from collections.abc import Iterator
 from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
-from functools import lru_cache
+from functools import lru_cache, partial
+from inspect import iscoroutinefunction, signature
 from io import BytesIO
 from math import isfinite, ulp
-from threading import Lock
+from threading import Lock, Thread
 from time import monotonic
 from typing import Any, Literal
 from urllib.parse import urljoin, urlsplit
@@ -17,6 +19,7 @@ from urllib.parse import urljoin, urlsplit
 from anyio import NoEventLoopError, from_thread, run
 from app.db.oper.site import SiteOper
 from app.sdk.config import settings
+from app.sdk.logging import logger
 from app.sdk.network import RequestUtils
 from lxml import etree
 from PIL import Image
@@ -31,6 +34,10 @@ from .site_routes import SiteAdapter
 
 # 与官方站点数据统计 v1.9.7 保持一致：基准最多向前回溯 7 天。
 BASELINE_DAYS = 7
+# 按新到旧分页读取用户历史，避免一次性加载站点全部历史记录。
+USERDATA_PAGE_SIZE = 200
+USERDATA_MAX_PAGES = 50
+USERDATA_TRUNCATED_ALERT = "历史记录超过读取上限，仅读取最近部分记录"
 # 部分站点页面只显示三位小数的 PB 流量，最小步长 0.001 PiB（约 1.02 TiB）。
 PB_STEP = 1024**5 / 1000
 PB_MIN = 1000 * 1024**4
@@ -488,9 +495,13 @@ def _compact_icon(icon: str) -> str:
 
 _ICON_FETCH_TTL = 6 * 3600
 _ICON_FETCH_TIMEOUT = 4
+_ICON_FETCH_WORKERS = 2
 _icon_fetch_lock = Lock()
 _icon_fallback: dict[str, tuple[str, float]] = {}
 _icon_failed: dict[str, float] = {}
+_icon_queue: deque[tuple[str, bool]] = deque()
+_icon_pending: set[tuple[str, bool]] = set()
+_icon_workers = 0
 
 
 def _valid_cached_icon(raw: Any) -> str:
@@ -622,7 +633,7 @@ def _fallback_favicon(
     return icon
 
 
-def cached_icon(oper: SiteOper, domain: str, use_system_proxy: bool = False) -> str:
+def _host_icon(oper: SiteOper, domain: str) -> tuple[str, bool]:
     try:
         record = oper.get_icon_by_domain(domain)
         raw = getattr(record, "base64", None)
@@ -634,13 +645,93 @@ def cached_icon(oper: SiteOper, domain: str, use_system_proxy: bool = False) -> 
         OverflowError,
         AttributeError,
     ):
-        return ""
+        return "", False
     missing = record is None or (isinstance(raw, str) and not raw.strip())
     if not missing:
         icon = _valid_cached_icon(raw)
         if icon:
-            return icon
+            return icon, False
         missing = isinstance(raw, str)
+    return "", missing
+
+
+def _remembered_icon(domain: str) -> str:
+    now = monotonic()
+    with _icon_fetch_lock:
+        cached = _icon_fallback.get(domain)
+        if cached and now - cached[1] < _ICON_FETCH_TTL:
+            return cached[0]
+        failed_at = _icon_failed.get(domain, 0.0)
+        if failed_at and now - failed_at < _ICON_FETCH_TTL:
+            return ""
+    return ""
+
+
+def _icon_worker() -> None:
+    global _icon_workers
+    while True:
+        with _icon_fetch_lock:
+            if not _icon_queue:
+                _icon_workers -= 1
+                return
+            domain, use_system_proxy = _icon_queue.popleft()
+        try:
+            _fallback_favicon(SiteOper(), domain, use_system_proxy)
+        except (
+            SQLAlchemyError,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            OSError,
+            AttributeError,
+        ):
+            pass
+        finally:
+            with _icon_fetch_lock:
+                _icon_pending.discard((domain, use_system_proxy))
+
+
+def _queue_icon_fetch(domain: str, use_system_proxy: bool) -> None:
+    global _icon_workers
+    key = (domain, bool(use_system_proxy))
+    with _icon_fetch_lock:
+        if key in _icon_pending:
+            return
+        _icon_pending.add(key)
+        _icon_queue.append(key)
+        if _icon_workers >= _ICON_FETCH_WORKERS:
+            return
+        _icon_workers += 1
+    try:
+        Thread(target=_icon_worker, name="siteinsights-icon", daemon=True).start()
+    except RuntimeError:
+        with _icon_fetch_lock:
+            _icon_workers -= 1
+            _icon_pending.discard(key)
+            try:
+                _icon_queue.remove(key)
+            except ValueError:
+                pass
+
+
+def stored_icon(oper: SiteOper, domain: str, use_system_proxy: bool = False) -> str:
+    """快照路径只读取已有站标；缺失时登记后台补取，不在请求线程访问站点。"""
+    icon, missing = _host_icon(oper, domain)
+    if icon:
+        return icon
+    if not missing:
+        return ""
+    remembered = _remembered_icon(domain)
+    if remembered:
+        return remembered
+    _queue_icon_fetch(domain, use_system_proxy)
+    return ""
+
+
+def cached_icon(oper: SiteOper, domain: str, use_system_proxy: bool = False) -> str:
+    icon, missing = _host_icon(oper, domain)
+    if icon:
+        return icon
     if missing:
         return _fallback_favicon(oper, domain, use_system_proxy)
     return ""
@@ -712,25 +803,121 @@ def access_records(
     return result
 
 
+def _row_day(row: Any) -> str:
+    return str(getattr(row, "updated_day", "") or "")
+
+
+def _valid_success(row: Any, now: datetime) -> bool:
+    return (
+        not getattr(row, "err_msg", None)
+        and bool(getattr(row, "userid", None))
+        and _row_time(row, now) is not None
+    )
+
+
+def _history_enough(rows: list[Any], cutoff_text: str, now: datetime) -> bool:
+    """按新到旧读取时判断已覆盖窗口与最近成功基线。"""
+    recent = [row for row in rows if _row_day(row) >= cutoff_text]
+    if recent:
+        if any(_valid_success(row, now) for row in recent):
+            # 窗口内已有成功记录，读到窗口边界即可停止。
+            return _row_day(rows[-1]) < cutoff_text
+        # 窗口内只有失败记录时，继续找到窗口外最近一次有效成功记录。
+        return any(
+            _row_day(row) < cutoff_text and _valid_success(row, now) for row in rows
+        )
+    # 全部记录都早于窗口：最新一条有效成功记录即可作为基线。
+    return any(_valid_success(row, now) for row in rows)
+
+
+async def _async_userdata_window(
+    oper: SiteOper,
+    domain: str,
+    cutoff_text: str,
+    now: datetime,
+) -> tuple[list[Any], bool]:
+    rows: list[Any] = []
+    for page in range(1, USERDATA_MAX_PAGES + 1):
+        batch = await oper.async_get_userdata_by_domain(
+            domain, page=page, count=USERDATA_PAGE_SIZE
+        )
+        if not batch:
+            return rows, False
+        rows.extend(batch)
+        if len(batch) < USERDATA_PAGE_SIZE or _history_enough(rows, cutoff_text, now):
+            return rows, False
+    return rows, True
+
+
+def _run_async(fn: Any) -> Any:
+    try:
+        return from_thread.run(fn)
+    except NoEventLoopError:
+        return run(fn)
+
+
+def userdata_window(
+    oper: SiteOper, domain: str, cfg: Preferences, now: datetime, days: int
+) -> tuple[list[Any], bool]:
+    """优先按宿主分页接口读取所需窗口；返回 (rows, 是否达到分页上限被截断)。"""
+    cutoff_text = (now.date() - timedelta(days=max(days, cfg.idle_days))).isoformat()
+    fetch = getattr(oper, "async_get_userdata_by_domain", None)
+    if iscoroutinefunction(fetch):
+        try:
+            params = signature(fetch).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "page" in params and "count" in params:
+            return _run_async(
+                partial(_async_userdata_window, oper, domain, cutoff_text, now)
+            )
+    return oper.get_userdata_by_domain(domain), False
+
+
+def userdata_rows(
+    oper: SiteOper, domain: str, cfg: Preferences, now: datetime, days: int
+) -> list[Any]:
+    return userdata_window(oper, domain, cfg, now, days)[0]
+
+
+def _mark_truncated(site: Site) -> None:
+    if USERDATA_TRUNCATED_ALERT in site.alerts:
+        return
+    site.alerts.append(USERDATA_TRUNCATED_ALERT)
+    logger.warning(
+        f"站点数仓：{site.name} 历史记录超过读取上限"
+        f"（{USERDATA_PAGE_SIZE * USERDATA_MAX_PAGES} 条），仅使用最近部分记录"
+    )
+
+
 def collect_site(
-    cfg: Preferences, site_id: int, days: int = 1, now: datetime | None = None
+    cfg: Preferences,
+    site_id: int,
+    days: int = 1,
+    now: datetime | None = None,
+    *,
+    active: list[Any] | None = None,
 ) -> Site | None:
     """只构建单个站点的快照，供个人中心按需核验使用，避免读取全部站点数据。"""
     now = now or plugin_now()
     oper = SiteOper()
-    active = sorted(oper.list_active(), key=lambda s: s.id)
-    target = next((s for s in active if s.id == site_id), None)
+    active_sites = (
+        active if active is not None else sorted(oper.list_active(), key=lambda s: s.id)
+    )
+    target = next((s for s in active_sites if s.id == site_id), None)
     if target is None or not target.domain or target.id is None:
         return None
-    index = next((i for i, s in enumerate(active, 1) if s.id == site_id), 1)
+    index = next((i for i, s in enumerate(active_sites, 1) if s.id == site_id), 1)
     entry = Entry(
         id=str(target.id),
         name=f"站点 {index}" if cfg.privacy else target.name or target.domain,
         url="" if cfg.privacy else homepage(getattr(target, "url", None)),
     )
     site = Site(**entry.model_dump())
+    truncated = False
     try:
-        project(site, oper.get_userdata_by_domain(target.domain), cfg, now, days)
+        rows, truncated = userdata_window(oper, target.domain, cfg, now, days)
+        project(site, rows, cfg, now, days)
     except (
         SQLAlchemyError,
         RuntimeError,
@@ -740,13 +927,15 @@ def collect_site(
         AttributeError,
     ):
         return Site(**entry.model_dump(), alerts=["读取站点快照失败"])
+    if truncated:
+        _mark_truncated(site)
     site._domain = str(target.domain or "").lower()
     if cfg.retention:
         site._policy_key = fingerprint(site.id, target.domain.lower())
     if site._userid:
         site._account = fingerprint(site.id, target.domain.lower(), site._userid)
     if not cfg.privacy:
-        site.icon = cached_icon(oper, target.domain, cfg.use_system_proxy)
+        site.icon = stored_icon(oper, target.domain, cfg.use_system_proxy)
     return site
 
 
@@ -760,8 +949,10 @@ def collect(cfg: Preferences, days: int = 365, now: datetime | None = None) -> S
         if entry.id in cfg.excluded:
             continue
         site = Site(**entry.model_dump())
+        truncated = False
         try:
-            project(site, oper.get_userdata_by_domain(domain), cfg, now, days)
+            rows, truncated = userdata_window(oper, domain, cfg, now, days)
+            project(site, rows, cfg, now, days)
         except (
             SQLAlchemyError,
             RuntimeError,
@@ -771,6 +962,9 @@ def collect(cfg: Preferences, days: int = 365, now: datetime | None = None) -> S
             AttributeError,
         ):
             site = Site(**entry.model_dump(), alerts=["读取站点快照失败"])
+            truncated = False
+        if truncated:
+            _mark_truncated(site)
         site._domain = str(domain or "").lower()
         if cfg.retention:
             site._policy_key = fingerprint(site.id, domain.lower())
@@ -783,7 +977,7 @@ def collect(cfg: Preferences, days: int = 365, now: datetime | None = None) -> S
         if domain in access:
             site.reachable, site.checked_at = access[domain]
         if not cfg.privacy:
-            site.icon = cached_icon(oper, domain, cfg.use_system_proxy)
+            site.icon = stored_icon(oper, domain, cfg.use_system_proxy)
         sites.append(site)
     midnight = (now + timedelta(days=1)).replace(
         hour=0, minute=0, second=0, microsecond=0

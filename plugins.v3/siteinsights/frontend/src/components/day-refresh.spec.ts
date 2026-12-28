@@ -134,7 +134,7 @@ describe('MoviePilot 跨日刷新', () => {
     try {
       await flushPromises();
       await w.get('[aria-label="设置"]').trigger('click');
-      await flushPromises();
+      await vi.waitFor(() => expect(w.find('[name="retention"]').exists()).toBe(true));
       await w.get('[name="retention"]').setValue(true);
       await w.get('[name="retention_notify_days"]').setValue('42');
       expect(w.text()).toContain('距上次动向达到该天数后发送保号提醒');

@@ -134,7 +134,7 @@ describe('签到入口联动', () => {
         .findAll('.si-signin-actions button')
         .find((button) => button.text() === '设置')!
         .trigger('click');
-      await flushPromises();
+      await vi.waitFor(() => expect(w.find('nav[aria-label="设置分页"]').exists()).toBe(true));
       const nav = w.get('nav[aria-label="设置分页"]');
       expect(
         nav

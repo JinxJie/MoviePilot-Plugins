@@ -43,17 +43,17 @@ import LimitRules from './LimitRules.vue';
 import SiteRuleExcerpts from './SiteRuleExcerpts.vue';
 import RetentionDetail from './RetentionDetail.vue';
 import Masthead from './Masthead.vue';
-import LevelDialog from './LevelDialog.vue';
-import LimitRulesDialog from './LimitRulesDialog.vue';
-import InsightDialog from './InsightDialog.vue';
-import StatusDialog from './StatusDialog.vue';
-import ShareDialog from './ShareDialog.vue';
-import RankingDialog from './RankingDialog.vue';
-import ConfigPage from './Config.vue';
 import Summary from './Summary.vue';
 import Directory from './Directory.vue';
 import '../styles.css';
 const SigninPanel = defineAsyncComponent(() => import('./SigninPanel.vue'));
+const ConfigPage = defineAsyncComponent(() => import('./Config.vue'));
+const LevelDialog = defineAsyncComponent(() => import('./LevelDialog.vue'));
+const LimitRulesDialog = defineAsyncComponent(() => import('./LimitRulesDialog.vue'));
+const InsightDialog = defineAsyncComponent(() => import('./InsightDialog.vue'));
+const StatusDialog = defineAsyncComponent(() => import('./StatusDialog.vue'));
+const ShareDialog = defineAsyncComponent(() => import('./ShareDialog.vue'));
+const RankingDialog = defineAsyncComponent(() => import('./RankingDialog.vue'));
 const props = defineProps<Host>();
 const emit = defineEmits<{ close: [] }>();
 const canClose = typeof getCurrentInstance()?.vnode.props?.onClose === 'function';
@@ -273,13 +273,22 @@ async function runRefresh(force: boolean, auto = false) {
         return;
       }
       if (!auto) refreshNote.value = status?.message || '刷新完成。';
-      if (status?.revision && status.revision === data.value.revision) return;
-      await refresh(!today.value);
-    } else if (!auto && status?.message) {
-      refreshNote.value = status.message;
+      // 首次加载尚无数据时，刷新完成后必须读取一次快照。
+      if (!data.value.today || !status?.revision || status.revision !== data.value.revision) {
+        await refresh(!today.value);
+      }
+    } else {
+      if (!auto && status?.message) {
+        refreshNote.value = status.message;
+      }
+      // 自动刷新被节流或未启动时，直接读取现有快照完成首屏。
+      if (!data.value.today) await refresh(true);
     }
   } catch {
-    if (alive && token === refreshToken && !auto) refreshNote.value = '刷新失败，请稍后重试。';
+    if (alive && token === refreshToken) {
+      if (!auto) refreshNote.value = '刷新失败，请稍后重试。';
+      if (!data.value.today) await refresh(true);
+    }
   } finally {
     if (token === refreshToken) {
       refreshing.value = false;
@@ -408,8 +417,9 @@ watch(
     config.value = settings();
     configLoaded.value = false;
     navigate('总览');
-    requestRefresh();
-    autoRefresh();
+    // 首次打开只走刷新链路（刷新完成后再读取快照），避免与快照读取并发采集。
+    if (props.api.post) autoRefresh();
+    else requestRefresh();
   },
   { immediate: true },
 );

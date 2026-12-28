@@ -255,6 +255,229 @@ def test_cached_icon_compacts_large_icons(monkeypatch):
     assert stats.cached_icon(oper, "small.invalid") == "data:image/png;base64,YWJj"
 
 
+def test_collect_uses_stored_icons_and_prefetches_missing_in_background(monkeypatch):
+    from threading import Event
+    from time import monotonic, sleep
+
+    with stats._icon_fetch_lock:
+        stats._icon_fallback.clear()
+        stats._icon_failed.clear()
+        stats._icon_queue.clear()
+        stats._icon_pending.clear()
+    started, release = Event(), Event()
+    fetched = []
+
+    def fake_favicon(oper, domain, use_system_proxy=False):
+        fetched.append(domain)
+        started.set()
+        assert release.wait(3)
+        return "data:image/png;base64,YWJj"
+
+    monkeypatch.setattr(stats, "_fallback_favicon", fake_favicon)
+    oper = Mock()
+    oper.list_active.return_value = [
+        SimpleNamespace(id=1, domain="one.invalid", name="一站"),
+        SimpleNamespace(id=2, domain="two.invalid", name="二站"),
+    ]
+    oper.get_userdata_by_domain.return_value = [row(14)]
+    oper.get_icon_by_domain.side_effect = lambda domain: (
+        SimpleNamespace(base64="YWJj") if domain == "one.invalid" else None
+    )
+    monkeypatch.setattr(stats, "SiteOper", lambda: oper)
+    try:
+        # 缺失站标不会在 collect 中同步访问站点，只登记后台补取。
+        result = stats.collect(stats.Preferences())
+        assert result.sites[0].icon.startswith("data:image/")
+        assert result.sites[1].icon == ""
+        assert started.wait(2)
+        assert fetched == ["two.invalid"]
+        # 同一站标仍在排队时不重复投递。
+        assert stats.stored_icon(oper, "two.invalid") == ""
+    finally:
+        release.set()
+        deadline = monotonic() + 2
+        while monotonic() < deadline and stats._icon_workers:
+            sleep(0.01)
+    assert fetched == ["two.invalid"]
+    with stats._icon_fetch_lock:
+        stats._icon_fallback.clear()
+        stats._icon_failed.clear()
+        stats._icon_queue.clear()
+        stats._icon_pending.clear()
+
+
+def test_stored_icon_reuses_remembered_fallback(monkeypatch):
+    from time import monotonic
+
+    with stats._icon_fetch_lock:
+        stats._icon_fallback.clear()
+        stats._icon_failed.clear()
+        stats._icon_fallback["remembered.invalid"] = (
+            "data:image/png;base64,YWJj",
+            monotonic(),
+        )
+    queued = []
+    monkeypatch.setattr(
+        stats, "_queue_icon_fetch", lambda domain, proxy: queued.append(domain)
+    )
+    oper = Mock()
+    oper.get_icon_by_domain.return_value = None
+    try:
+        assert (
+            stats.stored_icon(oper, "remembered.invalid")
+            == "data:image/png;base64,YWJj"
+        )
+        assert queued == []
+        assert stats.stored_icon(oper, "missing.invalid") == ""
+        assert queued == ["missing.invalid"]
+    finally:
+        with stats._icon_fetch_lock:
+            stats._icon_fallback.clear()
+
+
+def test_collect_paginates_history_window_and_skips_old_rows(monkeypatch):
+    rows = [row(day) for day in range(14, 4, -1)]
+
+    class AsyncOper:
+        def __init__(self):
+            self.calls = []
+
+        def list_active(self):
+            return [SimpleNamespace(id=1, domain="one.invalid", name="一站")]
+
+        def get_icon_by_domain(self, domain):
+            return SimpleNamespace(base64="YWJj")
+
+        async def async_get_userdata_by_domain(
+            self, domain, workdate=None, *, page=None, count=None
+        ):
+            self.calls.append((domain, page, count))
+            start = (page - 1) * count
+            return rows[start : start + count]
+
+    oper = AsyncOper()
+    monkeypatch.setattr(stats, "SiteOper", lambda: oper)
+    monkeypatch.setattr(stats, "USERDATA_PAGE_SIZE", 2)
+    result = stats.collect(stats.Preferences(privacy=True, idle_days=0), 1, NOW)
+    assert oper.calls == [("one.invalid", 1, 2), ("one.invalid", 2, 2)]
+    assert [point.day for point in result.sites[0].history] == ["2026-12-14"]
+
+
+def test_userdata_rows_keeps_latest_success_baseline_when_window_failed(monkeypatch):
+    rows = [
+        row(14, err_msg="failed"),
+        row(13, err_msg="failed"),
+        row(12, userid="9"),
+        row(11, userid="9"),
+        row(10, userid="9"),
+    ]
+
+    class AsyncOper:
+        def __init__(self):
+            self.calls = []
+
+        async def async_get_userdata_by_domain(
+            self, domain, workdate=None, *, page=None, count=None
+        ):
+            self.calls.append(page)
+            start = (page - 1) * count
+            return rows[start : start + count]
+
+    oper = AsyncOper()
+    monkeypatch.setattr(stats, "USERDATA_PAGE_SIZE", 2)
+    selected = stats.userdata_rows(
+        oper, "one.invalid", stats.Preferences(idle_days=0), NOW, 1
+    )
+    assert oper.calls == [1, 2]
+    assert [item.updated_day for item in selected] == [
+        "2026-12-14",
+        "2026-12-13",
+        "2026-12-12",
+        "2026-12-11",
+    ]
+    full = stats.project(
+        stats.Site(id="1", name="A"), rows, stats.Preferences(idle_days=0), NOW, 1
+    )
+    paged = stats.project(
+        stats.Site(id="1", name="A"),
+        selected,
+        stats.Preferences(idle_days=0),
+        NOW,
+        1,
+    )
+    assert paged.alerts == full.alerts
+    assert paged.updated == full.updated == "2026-12-12 12:00:00"
+    assert [p.day for p in paged.history] == [p.day for p in full.history]
+
+
+def test_userdata_rows_falls_back_for_old_host_without_pagination():
+    rows = [row(14), row(13)]
+
+    class SyncOper:
+        def __init__(self):
+            self.calls = []
+
+        def get_userdata_by_domain(self, domain):
+            self.calls.append(domain)
+            return rows
+
+    sync_oper = SyncOper()
+    assert (
+        stats.userdata_rows(sync_oper, "old.invalid", stats.Preferences(), NOW, 7)
+        == rows
+    )
+    assert sync_oper.calls == ["old.invalid"]
+
+    class LegacyAsyncOper:
+        def __init__(self):
+            self.calls = []
+
+        def get_userdata_by_domain(self, domain):
+            self.calls.append(("sync", domain))
+            return rows
+
+        async def async_get_userdata_by_domain(self, domain, workdate=None):
+            return rows
+
+    legacy = LegacyAsyncOper()
+    assert (
+        stats.userdata_rows(legacy, "legacy.invalid", stats.Preferences(), NOW, 7)
+        == rows
+    )
+    assert legacy.calls == [("sync", "legacy.invalid")]
+
+
+def test_history_pagination_cap_marks_truncated(monkeypatch):
+    rows = [row(day, err_msg="failed") for day in range(14, 6, -1)]
+
+    class AsyncOper:
+        def __init__(self):
+            self.calls = []
+
+        def list_active(self):
+            return [SimpleNamespace(id=1, domain="one.invalid", name="一站")]
+
+        async def async_get_userdata_by_domain(
+            self, domain, workdate=None, *, page=None, count=None
+        ):
+            self.calls.append(page)
+            start = (page - 1) * count
+            return rows[start : start + count]
+
+    oper = AsyncOper()
+    monkeypatch.setattr(stats, "SiteOper", lambda: oper)
+    monkeypatch.setattr(stats, "USERDATA_PAGE_SIZE", 2)
+    monkeypatch.setattr(stats, "USERDATA_MAX_PAGES", 2)
+    result = stats.collect(stats.Preferences(privacy=True, idle_days=0), 1, NOW)
+    assert oper.calls == [1, 2]
+    assert stats.USERDATA_TRUNCATED_ALERT in result.sites[0].alerts
+    selected, truncated = stats.userdata_window(
+        oper, "one.invalid", stats.Preferences(idle_days=0), NOW, 1
+    )
+    assert truncated is True and len(selected) == 4
+    assert oper.calls == [1, 2, 1, 2]
+
+
 def test_private_collect_and_excluded(monkeypatch):
     oper = Mock()
     oper.list_active.return_value = [

@@ -299,7 +299,7 @@ describe('等级入口', () => {
     try {
       await flushPromises();
       await wrapper.get('.si-status button.si-level-link').trigger('click');
-      await flushPromises();
+      await vi.waitFor(() => expect(wrapper.find('[role="dialog"]').exists()).toBe(true));
       expect(wrapper.get('[role="dialog"]').text()).toContain('等级信息 · 熊猫高清');
       expect(api.get).toHaveBeenCalledWith('plugin/SiteInsights/level?site_id=1');
       await wrapper.get('button[aria-label="关闭等级信息"]').trigger('click');

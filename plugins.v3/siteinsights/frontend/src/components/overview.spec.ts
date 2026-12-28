@@ -178,8 +178,7 @@ describe('站点总览', () => {
     const app = await render(false, {}, rows);
     try {
       await app.get('.si-status .si-row > button').trigger('click');
-      await flushPromises();
-      await flushPromises();
+      await vi.waitFor(() => expect(app.find('[role="dialog"]').exists()).toBe(true));
       const dialog = app.get('[role="dialog"]');
       expect(dialog.text()).toContain('站点状态');
       expect(dialog.findAll('.status-row:not(.status-head)')).toHaveLength(7);
@@ -603,8 +602,7 @@ describe('站点总览', () => {
       expect(w.get('.si-ranking').findAll('.si-rank')).toHaveLength(5);
       expect(w.find('[role="dialog"]').exists()).toBe(false);
       await w.get('.si-ranking .si-more').trigger('click');
-      await flushPromises();
-      await flushPromises();
+      await vi.waitFor(() => expect(w.find('[role="dialog"]').exists()).toBe(true));
       const dialog = w.get('[role="dialog"]');
       expect(dialog.text()).toContain('全部站点排行');
       expect(dialog.text()).toContain('上传量');
@@ -636,8 +634,7 @@ describe('站点总览', () => {
     });
     try {
       await w.get('.si-ranking .si-more').trigger('click');
-      await flushPromises();
-      await flushPromises();
+      await vi.waitFor(() => expect(w.find('[role="dialog"]').exists()).toBe(true));
       const dialog = () => w.get('[role="dialog"]');
       expect(dialog().findAll('.si-rank')).toHaveLength(6);
       const filter = dialog().get('select[aria-label="筛选排行"]');
@@ -723,8 +720,7 @@ describe('站点总览', () => {
       expect(panel.findAll('.si-legend .si-analysis-row')).toHaveLength(9);
       expect(panel.text()).toContain('其他 2 站');
       await panel.get('.si-more').trigger('click');
-      await flushPromises();
-      await flushPromises();
+      await vi.waitFor(() => expect(w.find('[role="dialog"]').exists()).toBe(true));
       const dialog = w.get('[role="dialog"]');
       expect(dialog.text()).toContain('流量占比');
       expect(dialog.findAll('.si-legend .si-analysis-row')).toHaveLength(10);
@@ -783,7 +779,7 @@ describe('站点总览', () => {
       expect(w.get('h1').text()).toBe('松林');
       expect(w.find('.si-results').exists()).toBe(false);
       await w.get('.si-back').trigger('click');
-      expect(w.find('.si-signin').exists()).toBe(true);
+      await vi.waitFor(() => expect(w.find('.si-signin').exists()).toBe(true));
     } finally {
       w.unmount();
     }
@@ -838,11 +834,15 @@ describe('站点总览', () => {
         await flushPromises();
         expect(post).toHaveBeenCalledWith('plugin/Demo/refresh', { force: false });
         expect(w.get('[role="status"]').text()).toBe('正在刷新站点数据… 0/2 · 站点A');
+        // 刷新未完成前不并发读取快照，避免与后台快照构建重复采集。
+        expect(get.mock.calls.filter(([path]) => String(path).includes('/snapshot?'))).toHaveLength(
+          0,
+        );
         await vi.advanceTimersByTimeAsync(1000);
         await flushPromises();
         expect(w.find('.si-refresh-note').exists()).toBe(false);
         expect(get.mock.calls.filter(([path]) => String(path).includes('/snapshot?'))).toHaveLength(
-          2,
+          1,
         );
         await w.get('[aria-label="刷新全部站点数据"]').trigger('click');
         expect(post).toHaveBeenLastCalledWith('plugin/Demo/refresh', { force: true });
@@ -851,7 +851,7 @@ describe('站点总览', () => {
         await flushPromises();
         expect(w.get('.si-refresh-note').text()).toBe('刷新完成：2 站');
         expect(get.mock.calls.filter(([path]) => String(path).includes('/snapshot?'))).toHaveLength(
-          3,
+          2,
         );
         await w.get('[aria-label="刷新全部站点数据"]').trigger('click');
         await vi.advanceTimersByTimeAsync(1000);

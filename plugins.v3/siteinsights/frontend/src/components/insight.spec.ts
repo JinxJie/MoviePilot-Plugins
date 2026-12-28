@@ -295,6 +295,11 @@ describe('数据洞察与站点限速规则卡片', () => {
       const rainbow = mobile()
         .findAll('.m-row')
         .find((row) => row.text().includes('彩虹岛'));
+      const frds = mobile()
+        .findAll('.m-row')
+        .find((row) => row.text().includes('FRDS'));
+      expect(frds?.find('.m-meta').exists()).toBe(true);
+      expect(frds?.find('.m-meta small').text()).toBe('12.5 MiB/s (EU及以下) / 25 MiB/s (UU)');
       await rainbow!.trigger('click');
       const selected = mobile().get('.m-card.open');
       expect(selected.text()).toContain('彩虹岛');

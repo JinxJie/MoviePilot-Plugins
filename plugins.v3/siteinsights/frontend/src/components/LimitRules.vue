@@ -469,10 +469,12 @@ watch(
           <button v-else type="button" class="m-card m-row" @click="select(row)">
             <span class="rule-fav" :class="favClass(row.site)">{{ initial(row.site) }}</span>
             <b>{{ row.site }}</b>
-            <span v-if="row.box === '黑盒'" class="box-pill black"><i></i>黑盒</span>
-            <span v-else-if="row.box === '白盒'" class="box-pill white"><i></i>白盒</span>
-            <span v-else class="cell-none">—</span>
-            <small :class="{ 'is-free': row.user === '无限制' }">{{ row.user }}</small>
+            <span class="m-meta">
+              <span v-if="row.box === '黑盒'" class="box-pill black"><i></i>黑盒</span>
+              <span v-else-if="row.box === '白盒'" class="box-pill white"><i></i>白盒</span>
+              <span v-else class="cell-none">—</span>
+              <small :class="{ 'is-free': row.user === '无限制' }">{{ row.user }}</small>
+            </span>
             <svg class="m-chev" viewBox="0 0 24 24" aria-hidden="true">
               <path d="m9 6 6 6-6 6" />
             </svg>
@@ -1090,23 +1092,29 @@ watch(
     overflow: hidden;
   }
   .m-row {
-    display: flex;
+    display: grid;
+    grid-template-columns: 23px minmax(0, 1fr) 14px;
+    grid-template-areas:
+      'fav name chev'
+      'meta meta meta';
     align-items: center;
-    gap: 7px;
+    column-gap: 7px;
+    row-gap: 5px;
     width: 100%;
-    height: 46px;
-    padding: 0 10px;
+    min-height: 46px;
+    padding: 7px 10px;
     color: var(--text);
     text-align: left;
   }
   .m-row .rule-fav {
+    grid-area: fav;
     width: 23px;
     height: 23px;
     border-radius: 7px;
     font-size: 10.5px;
   }
   .m-row b {
-    flex: 1;
+    grid-area: name;
     min-width: 0;
     font-size: 13px;
     font-weight: 650;
@@ -1114,14 +1122,26 @@ watch(
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .m-row .m-meta {
+    grid-area: meta;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px 7px;
+    min-width: 0;
+  }
+  .m-row .m-chev {
+    grid-area: chev;
+  }
   .m-row small {
-    flex: none;
-    max-width: 34%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
     color: var(--muted);
     font-size: 11px;
+    line-height: 1.35;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
   .m-row small.is-free {
     color: var(--green);

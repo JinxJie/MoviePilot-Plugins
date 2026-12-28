@@ -465,6 +465,96 @@ def test_full_refresh_does_not_read_profile(monkeypatch):
     assert [kind for _, kind in log].count("host") == 6
 
 
+def test_refresh_publishes_snapshot_before_finishing(monkeypatch):
+    instance, _, _ = refresh_env(monkeypatch)
+    started, release = Event(), Event()
+    calls = []
+
+    def slow_collect(_cfg, days, *_args, **_kwargs):
+        calls.append(days)
+        started.set()
+        assert release.wait(5)
+        return Snapshot(
+            today=TODAY.isoformat(),
+            sites=[Site(id="1", name="新快照", history=[])],
+        )
+
+    monkeypatch.setattr(plugin, "collect", slow_collect)
+    instance.start_refresh(RefreshRequest(force=True))
+    assert started.wait(3)
+    # 快照构建期间仍报告进行中，且前端请求会等待刷新构建而不是自行 collect。
+    status = instance.refresh_status(None)
+    assert status.running and status.current == "正在生成快照"
+    assert instance._snapshot_cache is None
+    results = []
+    reader = Thread(target=lambda: results.append(instance.snapshot(None, days=7)))
+    reader.start()
+    try:
+        sleep(0.05)
+        assert calls == [7]
+        assert results == []
+    finally:
+        release.set()
+        reader.join(3)
+    status = wait_refresh(instance)
+    assert not status.running and status.revision
+    assert calls == [7]
+    assert len(results) == 1
+    assert results[0].sites[0].name == "新快照"
+    assert results[0].revision == status.revision
+
+
+def test_failed_refresh_build_still_releases_snapshot_request(monkeypatch):
+    instance, _, _ = refresh_env(monkeypatch)
+    calls = []
+
+    def broken_collect(*_args, **_kwargs):
+        calls.append("broken")
+        raise RuntimeError("collect failed")
+
+    monkeypatch.setattr(plugin, "collect", broken_collect)
+    instance.start_refresh(RefreshRequest(force=True))
+    status = wait_refresh(instance)
+    assert not status.running and status.revision == ""
+
+    def ok_collect(_cfg, days, *_args, **_kwargs):
+        calls.append(days)
+        return Snapshot(today=TODAY.isoformat(), sites=[])
+
+    monkeypatch.setattr(plugin, "collect", ok_collect)
+    result = instance.snapshot(None, days=7)
+    assert result.today == TODAY.isoformat()
+    assert calls == ["broken", 7]
+
+
+def test_full_refresh_prefetches_active_sites_once(monkeypatch):
+    instance, _, _ = refresh_env(monkeypatch)
+    calls = []
+    hosts = [
+        SimpleNamespace(
+            id=i,
+            is_active=True,
+            domain=f"site{i}.invalid",
+            name=f"站点 {i}",
+            url=f"https://site{i}.invalid/",
+            cookie="",
+        )
+        for i in (1, 2, 3)
+    ]
+    monkeypatch.setattr(
+        plugin,
+        "SiteOper",
+        lambda: SimpleNamespace(
+            get=lambda sid: next((h for h in hosts if h.id == sid), None),
+            list_active=lambda: calls.append(1) or list(hosts),
+        ),
+    )
+    assert instance.start_refresh(RefreshRequest(force=True)).started
+    wait_refresh(instance)
+    # 活动站点在刷新开始时预取一次，工作线程不再逐站重复查询。
+    assert calls == [1]
+
+
 def test_refresh_status_reports_current_site(monkeypatch):
     instance, _, _ = refresh_env(monkeypatch)
     started, finish = Event(), Event()
