@@ -12,8 +12,9 @@ const props = withDefaults(
     };
     pluginId?: string;
     version?: string;
+    sites?: { id?: string; name: string; icon?: string; url?: string }[];
   }>(),
-  { embedded: false, api: undefined, pluginId: '', version: '' },
+  { embedded: false, api: undefined, pluginId: '', version: '', sites: () => [] },
 );
 const emit = defineEmits<{ more: [] }>();
 
@@ -36,7 +37,7 @@ type LimitExtract = {
   sources?: LimitSource[];
   parsed?: LimitFields;
 };
-type DisplayRule = LimitRule & { auto: boolean; siteId?: string };
+type DisplayRule = LimitRule & { auto: boolean; siteId?: string; icon?: string };
 type RuleFilter = 'all' | 'black' | 'white' | 'auto';
 
 const extracted = ref<LimitExtract[]>([]);
@@ -68,6 +69,50 @@ const fieldMap: Record<string, keyof LimitFields> = {
   note: 'note',
 };
 const extraKeys = ['box', 'user', 'vip', 'limit72h', 'upload', 'home', 'boxUpload', 'note'];
+function hostOf(raw?: string) {
+  if (!raw) return '';
+  try {
+    return new URL(raw).hostname.toLowerCase().replace(/^www\./, '');
+  } catch {
+    return '';
+  }
+}
+const snapshotIcons = computed(() => {
+  const byId = new Map<string, string>();
+  const byName = new Map<string, string>();
+  const byDomain = new Map<string, string>();
+  for (const site of props.sites ?? []) {
+    if (!site.icon) continue;
+    if (site.id) byId.set(String(site.id), site.icon);
+    const name = (site.name || '').trim().toLowerCase();
+    if (name) byName.set(name, site.icon);
+    const host = hostOf(site.url);
+    if (host) byDomain.set(host, site.icon);
+  }
+  return { byId, byName, byDomain };
+});
+function iconFor(row: DisplayRule): string {
+  const { byId, byName, byDomain } = snapshotIcons.value;
+  if (row.siteId) {
+    const icon = byId.get(String(row.siteId));
+    if (icon) return icon;
+  }
+  const name = row.site.trim().toLowerCase();
+  const direct = byName.get(name);
+  if (direct) return direct;
+  const match = siteMatches[row.site];
+  for (const alias of match?.aliases ?? []) {
+    const icon = byName.get(alias.toLowerCase());
+    if (icon) return icon;
+  }
+  for (const domain of match?.domains ?? []) {
+    const target = domain.toLowerCase();
+    for (const [host, icon] of byDomain) {
+      if (host === target || host.endsWith('.' + target)) return icon;
+    }
+  }
+  return '';
+}
 const rows = computed<DisplayRule[]>(() => {
   const base: DisplayRule[] = limitRules.map((row) => ({ ...row, auto: false }));
   // 同一站点的自动识别条目（如重新添加站点留下的多个 id）按站名合并为一行。
@@ -140,7 +185,7 @@ const rows = computed<DisplayRule[]>(() => {
     auto: true,
   }));
   extraRows.sort((a, b) => a.site.localeCompare(b.site, 'zh-CN'));
-  return [...base, ...extraRows];
+  return [...base, ...extraRows].map((row) => ({ ...row, icon: iconFor(row) }));
 });
 
 const filters: { key: RuleFilter; label: string }[] = [
@@ -231,6 +276,14 @@ function select(row: DisplayRule) {
 function initial(name: string) {
   return Array.from(name.trim())[0]?.toUpperCase() ?? '?';
 }
+const failedIcons = ref<Record<string, boolean>>({});
+function favIcon(row: DisplayRule) {
+  const icon = row.icon || '';
+  return icon && !failedIcons.value[row.site] ? icon : '';
+}
+function markIconFailed(site: string) {
+  failedIcons.value = { ...failedIcons.value, [site]: true };
+}
 function favClass(name: string) {
   const index = rows.value.findIndex((row) => row.site === name);
   return `f${(index < 0 ? 0 : index) % 6}`;
@@ -313,7 +366,17 @@ watch(
             :aria-pressed="isActive(row)"
             @click="select(row)"
           >
-            <span class="rule-fav" :class="favClass(row.site)">{{ initial(row.site) }}</span>
+            <span class="rule-fav" :class="favClass(row.site)">
+              <img
+                v-if="favIcon(row)"
+                :src="favIcon(row)"
+                alt=""
+                decoding="async"
+                referrerpolicy="no-referrer"
+                @error="markIconFailed(row.site)"
+              />
+              <template v-else>{{ initial(row.site) }}</template>
+            </span>
             <b>{{ row.site }}</b>
             <span v-if="row.auto" class="tag-auto">自动</span>
             <small :class="{ 'is-free': row.user === '无限制' }" :title="row.user">{{
@@ -326,9 +389,17 @@ watch(
 
       <section v-if="activeRow" class="rule-detail" aria-live="polite">
         <div class="detail-head">
-          <span class="rule-fav big" :class="favClass(activeRow.site)">{{
-            initial(activeRow.site)
-          }}</span>
+          <span class="rule-fav big" :class="favClass(activeRow.site)">
+            <img
+              v-if="favIcon(activeRow)"
+              :src="favIcon(activeRow)"
+              alt=""
+              decoding="async"
+              referrerpolicy="no-referrer"
+              @error="markIconFailed(activeRow.site)"
+            />
+            <template v-else>{{ initial(activeRow.site) }}</template>
+          </span>
           <b>{{ activeRow.site }}</b>
           <span class="detail-tags">
             <span v-if="activeRow.box === '黑盒'" class="box-pill black"><i></i>黑盒</span>
@@ -415,7 +486,17 @@ watch(
         <template v-for="row in filteredRows" :key="row.site">
           <article v-if="isActive(row)" class="m-card open">
             <div class="m-head">
-              <span class="rule-fav" :class="favClass(row.site)">{{ initial(row.site) }}</span>
+              <span class="rule-fav" :class="favClass(row.site)">
+                <img
+                  v-if="favIcon(row)"
+                  :src="favIcon(row)"
+                  alt=""
+                  decoding="async"
+                  referrerpolicy="no-referrer"
+                  @error="markIconFailed(row.site)"
+                />
+                <template v-else>{{ initial(row.site) }}</template>
+              </span>
               <b>{{ row.site }}</b>
               <svg class="m-chev open" viewBox="0 0 24 24" aria-hidden="true">
                 <path d="m9 6 6 6-6 6" />
@@ -467,7 +548,17 @@ watch(
             <p v-if="row.note !== '—' && row.note" class="m-note"><b>备注</b>{{ row.note }}</p>
           </article>
           <button v-else type="button" class="m-card m-row" @click="select(row)">
-            <span class="rule-fav" :class="favClass(row.site)">{{ initial(row.site) }}</span>
+            <span class="rule-fav" :class="favClass(row.site)">
+              <img
+                v-if="favIcon(row)"
+                :src="favIcon(row)"
+                alt=""
+                decoding="async"
+                referrerpolicy="no-referrer"
+                @error="markIconFailed(row.site)"
+              />
+              <template v-else>{{ initial(row.site) }}</template>
+            </span>
             <b>{{ row.site }}</b>
             <span class="m-meta">
               <span v-if="row.box === '黑盒'" class="box-pill black"><i></i>黑盒</span>
@@ -687,7 +778,15 @@ watch(
   font-size: 10px;
   font-weight: 700;
   line-height: 1;
+  overflow: hidden;
   box-shadow: inset 0 1px 0 #ffffffb8;
+}
+.rule-fav img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  object-fit: cover;
 }
 .rule-fav.f0 {
   color: #006d60;

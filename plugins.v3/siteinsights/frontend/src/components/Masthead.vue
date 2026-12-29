@@ -3,6 +3,7 @@ import SiteIcon from './SiteIcon.vue';
 import SiteRow from './SiteRow.vue';
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue';
 import { pageAge, type Profile, type Site } from '../model';
+import { featureFor } from './siteFeatures';
 const props = defineProps<{
   sites: Site[];
   site?: Site;
@@ -15,6 +16,7 @@ const props = defineProps<{
   canClose: boolean;
 }>();
 const siteAge = computed(() => (props.site ? pageAge(props.site.joined, props.today || '') : ''));
+const siteFeature = computed(() => (props.site ? featureFor(props.site) : ''));
 const emit = defineEmits<{
   navigate: [tab: string];
   open: [id: string];
@@ -137,6 +139,9 @@ function blur(event: FocusEvent) {
           ><span v-else class="si-muted">P龄 —</span></template
         ><template v-else>{{ date.format(now) }} · {{ sites.length }} 个站点</template>
       </div>
+      <p v-if="site && siteFeature" class="si-site-feature si-site-feature-detail">
+        <span class="tag">站点特色</span><span class="txt">{{ siteFeature }}</span>
+      </p>
     </div>
     <div class="si-search" @focusout="blur" @keydown.esc.stop="query = ''">
       <svg aria-hidden="true" viewBox="0 0 24 24">

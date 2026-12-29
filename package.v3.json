@@ -3,7 +3,7 @@
     "name": "站点数仓",
     "description": "汇总 PT 站点流量、做种与分享率，查看趋势、贡献排行、定期报告和保号提醒。",
     "labels": "站点,数据统计,PT,做种,仪表盘,保号",
-    "version": "3.0.19",
+    "version": "3.1.0",
     "icon": "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/siteinsights.png?h=6264376a",
     "author": "JinxJie",
     "level": 2,
@@ -11,6 +11,7 @@
     "system_version": ">=3.0.0",
     "plugin_readme": "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/plugins.v3/siteinsights/README.md",
     "history": {
+      "v3.1.0": "新增后台定时刷新与站点特色展示，限速规则接入站标并更正站名，优化刷新与历史读取。",
       "v3.0.19": "优化首屏与刷新顺序，站标异步补取、历史分页读取并复用快照，修复移动端限速卡片排版。",
       "v3.0.18": "改版数据洞察、限速规则与站点状态界面，修复限速重复，优化流量通知模板与规则解析，站规改为每周一刷新。",
       "v3.0.17": "修复签到完成站点数重复统计，签到请求改用浏览器请求头并补全 UA 兜底以避免 403。",

@@ -15,7 +15,9 @@ def test_cron_trigger():
     assert defaults.cron == "0 */12 * * *"
     assert defaults.notify and defaults.daily
     assert not defaults.weekly and not defaults.monthly and not defaults.warn
-    (job,) = instance.get_service()
+    job = next(
+        item for item in instance.get_service() if item["id"] == "SiteInsights.digest"
+    )
     assert job["id"] == "SiteInsights.digest"
     now = datetime.fromisoformat("2026-12-14T08:01:00").replace(
         tzinfo=job["trigger"].timezone
@@ -28,7 +30,9 @@ def test_cron_trigger():
         hour=12
     )
     instance.init_plugin({**cfg, "cron": "*/15 8-18 * * mon-fri"})
-    (job,) = instance.get_service()
+    job = next(
+        item for item in instance.get_service() if item["id"] == "SiteInsights.digest"
+    )
     assert job["trigger"].get_next_fire_time(None, now) == now.replace(minute=15)
     for extra in [
         {"cron": ""},
@@ -38,7 +42,9 @@ def test_cron_trigger():
         {"daily": False},
     ]:
         instance.init_plugin({**cfg, **extra})
-        assert not instance.get_service()
+        assert not any(
+            item["id"] == "SiteInsights.digest" for item in instance.get_service()
+        )
 
 
 def test_report_and_warning_use_host_routing(monkeypatch):
@@ -53,7 +59,9 @@ def test_report_and_warning_use_host_routing(monkeypatch):
     monkeypatch.setattr(instance, "_supplement_signins", Mock())
     send = Mock()
     monkeypatch.setattr(instance, "post_message", send)
-    (job,) = instance.get_service()
+    job = next(
+        item for item in instance.get_service() if item["id"] == "SiteInsights.digest"
+    )
     job["func"](**job["func_kwargs"])
     assert send.call_count == 2
     for call in send.call_args_list:
@@ -63,3 +71,44 @@ def test_report_and_warning_use_host_routing(monkeypatch):
     job["func"](**job["func_kwargs"])
     instance._digest(instance._generation)
     assert send.call_count == 2 and collect.call_count == 1
+
+
+def test_background_refresh_service_interval_and_trigger(monkeypatch):
+    instance = SiteInsights()
+    instance.init_plugin({"enabled": True})
+    jobs = instance.get_service()
+    refresh = next(item for item in jobs if item["id"] == "SiteInsights.refresh")
+    assert refresh["trigger"] == "interval"
+    assert refresh["kwargs"]["minutes"] == 60
+    assert refresh["kwargs"]["coalesce"] is True
+    assert refresh["kwargs"]["max_instances"] == 1
+    instance.init_plugin({"enabled": True, "refresh_interval_minutes": 15})
+    refresh = next(
+        item for item in instance.get_service() if item["id"] == "SiteInsights.refresh"
+    )
+    assert refresh["kwargs"]["minutes"] == 15
+
+    calls = []
+    monkeypatch.setattr(
+        instance,
+        "start_refresh",
+        lambda body: (
+            calls.append(body)
+            or plugin.RefreshStatus(started=True, running=True, total=3)
+        ),
+    )
+    refresh["func"](**refresh["func_kwargs"])
+    assert len(calls) == 1 and calls[0].force is True
+
+    # 仅开启保号或已停止时不注册后台数据刷新。
+    instance.init_plugin({"retention": True})
+    assert not any(
+        item["id"] == "SiteInsights.refresh" for item in instance.get_service()
+    )
+    instance.init_plugin({"enabled": True})
+    stale = next(
+        item for item in instance.get_service() if item["id"] == "SiteInsights.refresh"
+    )
+    instance.init_plugin({"enabled": True})
+    stale["func"](**stale["func_kwargs"])
+    assert len(calls) == 1

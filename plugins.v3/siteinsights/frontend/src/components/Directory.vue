@@ -4,6 +4,7 @@ import { computed, ref } from 'vue';
 import { type Site, type Config, approx, flowDay, fmt, pageAge } from '../model';
 import RetentionState from './RetentionState.vue';
 import { notExempt, urgentFirst } from './retention';
+import { featureFor } from './siteFeatures';
 const props = defineProps<{ sites: Site[]; config: Config; today: string; saving: boolean }>();
 const emit = defineEmits<{ open: [id: string]; favorite: [id: string]; level: [id: string] }>();
 const query = ref(''),
@@ -156,8 +157,15 @@ const rows = computed(() =>
         <SiteIcon :site="s" />
         <div class="si-flex si-name">
           <span
-            ><button type="button" class="si-name-open" @click="emit('open', s.id)">
-              <b>{{ s.name }}</b></button
+            ><span class="si-name-line"
+              ><button type="button" class="si-name-open" @click="emit('open', s.id)">
+                <b>{{ s.name }}</b></button
+              ><span
+                v-if="!config.privacy && featureFor(s)"
+                class="si-name-feat"
+                :title="featureFor(s)"
+                >{{ featureFor(s) }}</span
+              ></span
             ><small v-if="!config.privacy" class="si-muted"
               ><template v-if="s.username">{{ s.username }}</template
               ><template v-if="s.username && s.level"> · </template

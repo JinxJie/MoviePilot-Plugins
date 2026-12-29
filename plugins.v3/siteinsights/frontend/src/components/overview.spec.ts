@@ -784,7 +784,7 @@ describe('站点总览', () => {
       w.unmount();
     }
   });
-  it('打开插件时自动刷新全部站点，手动刷新显示进度并在完成后重载快照', async () => {
+  it('打开插件只读取现有快照，手动刷新显示进度并在完成后重载快照', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
       let status = {
@@ -796,10 +796,8 @@ describe('站点总览', () => {
         current: '',
         message: '',
       };
-      const post = vi.fn(async (path: string, body: { force?: boolean }) => {
+      const post = vi.fn(async (path: string) => {
         if (path.endsWith('/refresh')) {
-          if (!body.force && post.mock.calls.length > 1)
-            return { started: false, running: false, message: '数据刚刚已刷新。' };
           status = {
             started: true,
             running: true,
@@ -832,31 +830,27 @@ describe('站点总览', () => {
       });
       try {
         await flushPromises();
-        expect(post).toHaveBeenCalledWith('plugin/Demo/refresh', { force: false });
-        expect(w.get('[role="status"]').text()).toBe('正在刷新站点数据… 0/2 · 站点A');
-        // 首屏立即读取现有快照，不等待后台自动刷新完成。
+        // 打开插件不再触发全量刷新，只读取现有快照。
+        expect(post).not.toHaveBeenCalled();
         expect(get.mock.calls.filter(([path]) => String(path).includes('/snapshot?'))).toHaveLength(
           1,
         );
+        await w.get('[aria-label="刷新全部站点数据"]').trigger('click');
+        expect(post).toHaveBeenCalledWith('plugin/Demo/refresh', { force: true });
+        expect(w.get('.si-refresh-note').text()).toBe('正在刷新站点数据… 0/2 · 站点A');
         await vi.advanceTimersByTimeAsync(1000);
         await flushPromises();
-        expect(w.find('.si-refresh-note').exists()).toBe(false);
+        expect(w.get('.si-refresh-note').text()).toBe('刷新完成：2 站');
         expect(get.mock.calls.filter(([path]) => String(path).includes('/snapshot?'))).toHaveLength(
           2,
         );
         await w.get('[aria-label="刷新全部站点数据"]').trigger('click');
-        expect(post).toHaveBeenLastCalledWith('plugin/Demo/refresh', { force: true });
-        expect(w.get('.si-refresh-note').text()).toBe('正在刷新站点数据… 0/2 · 站点A');
         await vi.advanceTimersByTimeAsync(1000);
         await flushPromises();
         expect(w.get('.si-refresh-note').text()).toBe('刷新完成：2 站');
         expect(get.mock.calls.filter(([path]) => String(path).includes('/snapshot?'))).toHaveLength(
           3,
         );
-        await w.get('[aria-label="刷新全部站点数据"]').trigger('click');
-        await vi.advanceTimersByTimeAsync(1000);
-        await flushPromises();
-        expect(w.get('.si-refresh-note').text()).toBe('刷新完成：2 站');
       } finally {
         w.unmount();
       }
@@ -864,12 +858,8 @@ describe('站点总览', () => {
       vi.useRealTimers();
     }
   });
-  it('打开插件时若刚刚已刷新则复用首次快照，不重复拉取', async () => {
-    const post = vi.fn(async () => ({
-      started: false,
-      running: false,
-      message: '数据刚刚已刷新。',
-    }));
+  it('打开或切换插件只读取快照，不发起全量刷新', async () => {
+    const post = vi.fn(async () => ({}));
     const get = vi.fn(async (path: string) =>
       path.endsWith('/preferences') ? settings() : { today, sites, profile: null },
     );
@@ -879,10 +869,15 @@ describe('站点总览', () => {
     });
     try {
       await flushPromises();
-      expect(post).toHaveBeenCalledWith('plugin/Demo/refresh', { force: false });
-      expect(w.find('.si-refresh-note').exists()).toBe(false);
+      expect(post).not.toHaveBeenCalled();
       expect(get.mock.calls.filter(([path]) => String(path).includes('/snapshot?'))).toHaveLength(
         1,
+      );
+      await w.setProps({ pluginId: 'Demo2' });
+      await flushPromises();
+      expect(post).not.toHaveBeenCalled();
+      expect(get.mock.calls.filter(([path]) => String(path).includes('/snapshot?'))).toHaveLength(
+        2,
       );
     } finally {
       w.unmount();

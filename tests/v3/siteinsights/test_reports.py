@@ -301,7 +301,9 @@ def test_digest_once_with_fallback_and_private_names(monkeypatch):
     monkeypatch.setattr(instance, "get_data", read)
     send = Mock()
     monkeypatch.setattr(instance, "post_message", send)
-    (job,) = instance.get_service()
+    job = next(
+        item for item in instance.get_service() if item["id"] == "SiteInsights.digest"
+    )
     job["func"](**job["func_kwargs"])
     assert collect.call_args.args[1:] == (61, now)
     assert read.call_args_list[-1] == (
@@ -319,7 +321,9 @@ def test_digest_once_with_fallback_and_private_names(monkeypatch):
         "📊 站点月报 03-01~03-31",
     ]
     instance.init_plugin({"enabled": True, "daily": False, "warn": True})
-    (job,) = instance.get_service()
+    job = next(
+        item for item in instance.get_service() if item["id"] == "SiteInsights.digest"
+    )
     job["func"](**job["func_kwargs"])
     assert send.call_count == 3
 

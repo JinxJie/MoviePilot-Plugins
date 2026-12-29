@@ -229,7 +229,7 @@ describe('数据洞察与站点限速规则卡片', () => {
       expect(queenDetail.get('.rule-note').text()).toContain('注意 H&R');
 
       // 长限速值在详情中完整展示并使用小字号换行样式
-      const frds = railRows.find((row) => row.text().includes('FRDS'));
+      const frds = railRows.find((row) => row.text().includes('朋友'));
       await frds!.trigger('click');
       const frdsDetail = w.get('.rule-desktop .rule-detail');
       expect(frdsDetail.text()).toContain('12.5 MiB/s (EU及以下) / 25 MiB/s (UU)');
@@ -262,7 +262,7 @@ describe('数据洞察与站点限速规则卡片', () => {
       await white!.trigger('click');
       const whites = limitRules.filter((row) => row.box === '白盒');
       expect(desktop().findAll('.rail-row')).toHaveLength(whites.length);
-      expect(desktop().get('.rule-detail').text()).toContain('FRDS');
+      expect(desktop().get('.rule-detail').text()).toContain('朋友');
 
       const auto = desktop()
         .findAll('.rule-filters .filter')
@@ -297,7 +297,7 @@ describe('数据洞察与站点限速规则卡片', () => {
         .find((row) => row.text().includes('彩虹岛'));
       const frds = mobile()
         .findAll('.m-row')
-        .find((row) => row.text().includes('FRDS'));
+        .find((row) => row.text().includes('朋友'));
       expect(frds?.find('.m-meta').exists()).toBe(true);
       expect(frds?.find('.m-meta small').text()).toBe('12.5 MiB/s (EU及以下) / 25 MiB/s (UU)');
       await rainbow!.trigger('click');
@@ -307,6 +307,53 @@ describe('数据洞察与站点限速规则卡片', () => {
       expect(selected.find('.m-head .m-chev.open').exists()).toBe(true);
       expect(selected.find('.m-tools .rule-refresh').exists()).toBe(true);
       expect(mobile().findAll('.m-row')).toHaveLength(25);
+    } finally {
+      w.unmount();
+    }
+  });
+
+  it('限速规则优先使用快照站标，缺失或加载失败回退首字母', async () => {
+    const icon = 'data:image/webp;base64,AAAA';
+    const w = mount(LimitRules, {
+      props: {
+        api: { get: vi.fn(async () => ({ entries: [] })), post: vi.fn() },
+        pluginId: 'SiteInsights',
+        sites: [
+          { id: '1', name: '观众', icon, url: 'https://audiences.me/' },
+          { id: '2', name: '我堡', icon, url: 'https://ourbits.club/' },
+          { id: '3', name: '彩虹岛', icon: '', url: 'https://ptchdbits.co/' },
+          { id: '4', name: '朋友', icon, url: 'https://pt.keepfrds.com/' },
+          { id: '5', name: '听听歌', icon, url: 'https://totheglory.im/' },
+          { id: '6', name: 'AGSVPT', icon, url: 'https://www.agsvpt.com/' },
+          { id: '7', name: '猪猪', icon, url: 'https://piggo.me/' },
+          { id: '8', name: '青蛙', icon, url: 'https://qingwapt.com/' },
+          { id: '9', name: '春天', icon, url: 'https://springsunday.net/' },
+          { id: '10', name: '织梦', icon, url: 'https://zmpt.cc/' },
+          { id: '11', name: '高清杜比', icon, url: 'https://www.uhddolby.com/' },
+        ],
+      },
+    });
+    try {
+      await flushPromises();
+      const rail = () => w.findAll('.rule-desktop .rail-row');
+      const viewer = rail().find((row) => row.text().includes('观众'))!;
+      expect(viewer.get('.rule-fav img').attributes('src')).toBe(icon);
+      const ourbits = rail().find((row) => row.text().includes('OurBits'))!;
+      expect(ourbits.get('.rule-fav img').attributes('src')).toBe(icon);
+      for (const name of ['朋友', '听听歌', 'AGSVPT', '猪猪', '青蛙', '春天', '织梦', '高清杜比']) {
+        const renamed = rail().find((row) => row.text().includes(name))!;
+        expect(renamed.get('.rule-fav img').attributes('src')).toBe(icon);
+      }
+      const queen = rail().find((row) => row.text().includes('皇后'))!;
+      expect(queen.find('.rule-fav img').exists()).toBe(false);
+      expect(queen.get('.rule-fav').text()).toBe('皇');
+      const rainbow = rail().find((row) => row.text().includes('彩虹岛'))!;
+      expect(rainbow.find('.rule-fav img').exists()).toBe(false);
+      expect(rainbow.get('.rule-fav').text()).toBe('彩');
+      expect(w.get('.rule-mobile .m-card.open .rule-fav img').attributes('src')).toBe(icon);
+      await viewer.get('.rule-fav img').trigger('error');
+      expect(viewer.find('.rule-fav img').exists()).toBe(false);
+      expect(viewer.get('.rule-fav').text()).toBe('观');
     } finally {
       w.unmount();
     }

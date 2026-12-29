@@ -547,7 +547,9 @@ def test_lifecycle_and_notifications(monkeypatch):
         "warn": True,
     }
     instance.init_plugin(cfg)
-    (task,) = instance.get_service()
+    task = next(
+        job for job in instance.get_service() if job["id"] == "SiteInsights.digest"
+    )
     instance.init_plugin(cfg)
     send = Mock()
     monkeypatch.setattr(instance, "post_message", send)
@@ -558,7 +560,9 @@ def test_lifecycle_and_notifications(monkeypatch):
     )
     task["func"](**task["func_kwargs"])
     send.assert_not_called()
-    (current,) = instance.get_service()
+    current = next(
+        job for job in instance.get_service() if job["id"] == "SiteInsights.digest"
+    )
     current["func"](**current["func_kwargs"])
     assert send.call_count >= 2
     send.reset_mock()

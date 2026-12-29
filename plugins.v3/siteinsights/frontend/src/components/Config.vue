@@ -249,7 +249,9 @@ function toggleSigninSite(key: 'signin_sites' | 'signin_login_sites', id: string
             max="1440"
             required
         /></label>
-        <p class="si-muted">打开插件时距上次自动刷新的最小间隔，默认 60 分钟；手动刷新不受限制。</p>
+        <p class="si-muted">
+          后台定时刷新站点数据的间隔，默认 60 分钟；插件启用后按该间隔自动刷新，手动刷新不受限制。
+        </p>
         <p v-if="intervalError" role="alert" class="si-neg">{{ intervalError }}</p>
         <label class="si-line"
           >使用系统代理<input

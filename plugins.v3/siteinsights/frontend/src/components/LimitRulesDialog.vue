@@ -6,6 +6,7 @@ defineProps<{
   api?: { get(path: string): Promise<unknown> };
   pluginId?: string;
   version?: string;
+  sites?: { id?: string; name: string; icon?: string; url?: string }[];
 }>();
 const emit = defineEmits<{ close: [] }>();
 </script>
@@ -17,6 +18,6 @@ const emit = defineEmits<{ close: [] }>();
     wide
     @close="emit('close')"
   >
-    <LimitRules embedded :api="api" :plugin-id="pluginId" :version="version" />
+    <LimitRules embedded :api="api" :plugin-id="pluginId" :version="version" :sites="sites" />
   </DialogShell>
 </template>

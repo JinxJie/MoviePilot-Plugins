@@ -76,6 +76,7 @@ describe('统计报告', () => {
     try {
       const input = w.get<HTMLInputElement>('input[name=refresh_interval_minutes]');
       expect(input.element.value).toBe('60');
+      expect(w.text()).toContain('后台定时刷新站点数据的间隔');
       const proxySwitch = w.get<HTMLInputElement>('input[name=use_system_proxy]');
       expect(proxySwitch.element.checked).toBe(false);
       await input.setValue('0');

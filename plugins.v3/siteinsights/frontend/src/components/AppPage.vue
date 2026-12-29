@@ -237,16 +237,16 @@ async function ensureHistory(days: number) {
   }
 }
 
-async function runRefresh(force: boolean, auto = false) {
+async function runRefresh(force: boolean) {
   if (!props.api.post) {
-    if (!auto) requestRefresh();
+    requestRefresh();
     return;
   }
   if (refreshing.value) return;
   const token = ++refreshToken;
   refreshing.value = true;
   refreshProgress.value = null;
-  if (!auto) refreshNote.value = '';
+  refreshNote.value = '';
   try {
     const path = `plugin/${props.pluginId}/refresh`;
     let status = payload<RefreshStatus>(await props.api.post(path, { force }));
@@ -269,18 +269,18 @@ async function runRefresh(force: boolean, auto = false) {
       }
       if (!alive || token !== refreshToken) return;
       if (status?.running) {
-        if (!auto) refreshNote.value = '刷新仍在后台进行，稍后重新打开即可查看结果。';
+        refreshNote.value = '刷新仍在后台进行，稍后重新打开即可查看结果。';
         return;
       }
-      if (!auto) refreshNote.value = status?.message || '刷新完成。';
+      refreshNote.value = status?.message || '刷新完成。';
       if (!status?.revision || status.revision !== data.value.revision) {
         await refresh(!today.value);
       }
-    } else if (!auto && status?.message) {
+    } else if (status?.message) {
       refreshNote.value = status.message;
     }
   } catch {
-    if (alive && token === refreshToken && !auto) {
+    if (alive && token === refreshToken) {
       refreshNote.value = '刷新失败，请稍后重试。';
     }
   } finally {
@@ -289,9 +289,6 @@ async function runRefresh(force: boolean, auto = false) {
       refreshProgress.value = null;
     }
   }
-}
-function autoRefresh() {
-  void runRefresh(false, true);
 }
 function top() {
   nextTick(() => {
@@ -411,15 +408,8 @@ watch(
     config.value = settings();
     configLoaded.value = false;
     navigate('总览');
-    // 冷启动先完成一次快照读取并显示首页，再开始全站刷新，避免两条全站采集并发争用。
-    if (props.api.post) {
-      const pluginId = props.pluginId;
-      void refresh(true).finally(() => {
-        if (alive && props.pluginId === pluginId) autoRefresh();
-      });
-    } else {
-      requestRefresh();
-    }
+    // 站点数据由后台定时刷新；打开或切回插件只读取现有快照，不主动触发全量刷新。
+    requestRefresh();
   },
   { immediate: true },
 );
@@ -429,7 +419,7 @@ onActivated(() => {
     firstActivation = false;
     return;
   }
-  autoRefresh();
+  requestRefresh();
 });
 onDeactivated(() => {
   alive = false;
@@ -719,6 +709,7 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
                 :api="api"
                 :plugin-id="pluginId"
                 :version="last || today"
+                :sites="data.sites"
                 @more="limitDialog = true"
               />
               <SiteRuleExcerpts
@@ -805,6 +796,7 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
       :api="api"
       :plugin-id="pluginId"
       :version="last || today"
+      :sites="data.sites"
       @close="limitDialog = false"
     />
     <LevelDialog

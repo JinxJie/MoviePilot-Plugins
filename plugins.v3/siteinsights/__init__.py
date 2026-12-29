@@ -149,7 +149,7 @@ class SiteInsights(_PluginBase):
         "汇总 PT 站点流量、做种与分享率，查看趋势、贡献排行、定期报告和保号提醒。"
     )
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/siteinsights.png?h=6264376a"
-    plugin_version = "3.0.19"
+    plugin_version = "3.1.0"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "siteinsights_"
@@ -871,6 +871,7 @@ class SiteInsights(_PluginBase):
 
     def get_service(self) -> list[dict[str, Any]]:
         services = self._report_service()
+        services.extend(self._refresh_services())
         cfg = self._cfg
         if self.get_state() and cfg.retention:
             hour, minute = map(int, cfg.retention_time.split(":"))
@@ -1009,6 +1010,42 @@ class SiteInsights(_PluginBase):
                 if hour < start_hour or hour > end_hour:
                     return
         self.start_signin(SigninRunRequest(mode="both"))
+
+    def _refresh_services(self) -> list[dict[str, Any]]:
+        cfg = self._cfg
+        if not self.get_state() or not cfg.enabled:
+            return []
+        minutes = int(cfg.refresh_interval_minutes or 60)
+        return [
+            {
+                "id": f"{self.__class__.__name__}.refresh",
+                "name": f"{self.plugin_name} · 站点数据自动刷新",
+                "trigger": "interval",
+                "func": self._scheduled_refresh,
+                "func_kwargs": {"generation": self._generation},
+                "kwargs": {
+                    "minutes": minutes,
+                    "coalesce": True,
+                    "max_instances": 1,
+                },
+            }
+        ]
+
+    def _scheduled_refresh(self, generation: int | None = None) -> None:
+        if self._stopped or generation != self._generation:
+            return
+        cfg = self._cfg
+        if not cfg.enabled:
+            return
+        try:
+            status = self.start_refresh(RefreshRequest(force=True))
+        except (RuntimeError, ValueError, TypeError, SQLAlchemyError) as error:
+            logger.warning(
+                f"{self.plugin_name}：后台自动刷新启动失败：{redact_sensitive_text(error)}"
+            )
+            return
+        if status.started:
+            logger.info(f"{self.plugin_name}：后台自动刷新已启动（{status.total} 站）")
 
     def _diagnose_services(self) -> list[dict[str, Any]]:
         cfg = self._cfg
