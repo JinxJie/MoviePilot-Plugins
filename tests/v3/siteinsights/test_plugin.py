@@ -447,6 +447,32 @@ def test_userdata_rows_falls_back_for_old_host_without_pagination():
     assert legacy.calls == [("sync", "legacy.invalid")]
 
 
+def test_userdata_window_uses_sync_in_worker_thread_without_event_loop():
+    rows = [row(14), row(13)]
+
+    class WorkerOper:
+        def __init__(self):
+            self.calls = []
+
+        def get_userdata_by_domain(self, domain):
+            self.calls.append(("sync", domain))
+            return rows
+
+        async def async_get_userdata_by_domain(
+            self, domain, workdate=None, *, page=None, count=None
+        ):
+            self.calls.append(("async", page))
+            return rows
+
+    oper = WorkerOper()
+    selected, truncated = stats.userdata_window(
+        oper, "worker.invalid", stats.Preferences(idle_days=0), NOW, 7
+    )
+    assert selected == rows and truncated is False
+    # 普通线程没有 AnyIO 事件循环时走同步查询，不逐站新建事件循环。
+    assert oper.calls == [("sync", "worker.invalid")]
+
+
 def test_history_pagination_cap_marks_truncated(monkeypatch):
     rows = [row(day, err_msg="failed") for day in range(14, 6, -1)]
 

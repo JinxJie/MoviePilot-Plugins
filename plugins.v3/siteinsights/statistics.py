@@ -849,13 +849,6 @@ async def _async_userdata_window(
     return rows, True
 
 
-def _run_async(fn: Any) -> Any:
-    try:
-        return from_thread.run(fn)
-    except NoEventLoopError:
-        return run(fn)
-
-
 def userdata_window(
     oper: SiteOper, domain: str, cfg: Preferences, now: datetime, days: int
 ) -> tuple[list[Any], bool]:
@@ -868,9 +861,16 @@ def userdata_window(
         except (TypeError, ValueError):
             params = {}
         if "page" in params and "count" in params:
-            return _run_async(
-                partial(_async_userdata_window, oper, domain, cutoff_text, now)
-            )
+            task = partial(_async_userdata_window, oper, domain, cutoff_text, now)
+            sync_fetch = getattr(oper, "get_userdata_by_domain", None)
+            if callable(sync_fetch):
+                try:
+                    return from_thread.run(task)
+                except NoEventLoopError:
+                    # 普通刷新线程没有宿主事件循环；逐站新建事件循环会反复重建连接，
+                    # 反而比同步查询慢很多，因此回退同步读取，分页仅用于请求线程。
+                    return sync_fetch(domain), False
+            return run(task)
     return oper.get_userdata_by_domain(domain), False
 
 
