@@ -100,8 +100,10 @@ def test_background_refresh_service_interval_and_trigger(monkeypatch):
     refresh["func"](**refresh["func_kwargs"])
     assert len(calls) == 1 and calls[0].force is True
 
-    # 仅开启保号或已停止时不注册后台数据刷新。
+    # 仅开启保号（未开启定时报告）也应注册后台刷新；全部功能关闭时不注册。
     instance.init_plugin({"retention": True})
+    assert any(item["id"] == "SiteInsights.refresh" for item in instance.get_service())
+    instance.init_plugin({})
     assert not any(
         item["id"] == "SiteInsights.refresh" for item in instance.get_service()
     )

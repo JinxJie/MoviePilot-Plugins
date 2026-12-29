@@ -654,8 +654,11 @@ def test_reminder_refreshes_profile_before_each_alert_and_dedups_same_day(monkey
         return profile.ProfileResult(day=date(2026, 11, 17), message=profile.MESSAGE_OK)
 
     monkeypatch.setattr(type(instance), "_read_site_profile", read_profile)
-    (job,) = instance.get_service()
-    assert job["id"] == "SiteInsights.retention"
+    job = next(
+        item
+        for item in instance.get_service()
+        if item["id"] == "SiteInsights.retention"
+    )
     job["func"](**job["func_kwargs"])
     assert reads == ["1"]
     assert storage["retention-dates"]["private1"]["profile"] == "2026-11-17"
@@ -677,7 +680,11 @@ def test_background_refreshes_profile_without_notifications(monkeypatch):
         return profile.ProfileResult(day=date(2026, 11, 17), message=profile.MESSAGE_OK)
 
     monkeypatch.setattr(type(instance), "_read_site_profile", read_profile)
-    (job,) = instance.get_service()
+    job = next(
+        item
+        for item in instance.get_service()
+        if item["id"] == "SiteInsights.retention"
+    )
     job["func"](**job["func_kwargs"])
     assert reads == ["1"]
     assert storage["retention-dates"]["private1"]["profile"] == "2026-11-17"

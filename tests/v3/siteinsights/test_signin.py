@@ -160,7 +160,9 @@ def test_signin_services_cover_cron_interval_and_random(monkeypatch):
     services = instance.get_service()
     assert any(item["id"] == "SiteInsights.signin" for item in services)
     instance.init_plugin({"signin_enabled": True, "signin_cron": "2.3/9-23"})
-    (service,) = instance.get_service()
+    service = next(
+        item for item in instance.get_service() if item["id"] == "SiteInsights.signin"
+    )
     assert service["trigger"] == "interval" and service["kwargs"]["hours"] == 2.3
     monkeypatch.setattr(
         runner,
@@ -169,7 +171,7 @@ def test_signin_services_cover_cron_interval_and_random(monkeypatch):
     )
     instance.init_plugin({"signin_enabled": True, "signin_cron": ""})
     services = instance.get_service()
-    assert services and services[0]["id"].startswith("SiteInsights.signin.")
+    assert any(item["id"].startswith("SiteInsights.signin.") for item in services)
     instance.init_plugin({"signin_enabled": False})
     assert instance.get_service() == []
 

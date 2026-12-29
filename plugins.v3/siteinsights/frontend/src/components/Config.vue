@@ -250,7 +250,8 @@ function toggleSigninSite(key: 'signin_sites' | 'signin_login_sites', id: string
             required
         /></label>
         <p class="si-muted">
-          后台定时刷新站点数据的间隔，默认 60 分钟；插件启用后按该间隔自动刷新，手动刷新不受限制。
+          后台定时刷新站点数据的间隔，默认 60
+          分钟；插件启用后按该间隔自动刷新（与定时报告开关无关），手动刷新不受限制。
         </p>
         <p v-if="intervalError" role="alert" class="si-neg">{{ intervalError }}</p>
         <label class="si-line"

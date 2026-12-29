@@ -162,8 +162,11 @@ def harness(monkeypatch):
 
 
 def trigger(instance):
-    (job,) = instance.get_service()
-    assert job["id"] == "SiteInsights.retention"
+    job = next(
+        item
+        for item in instance.get_service()
+        if item["id"] == "SiteInsights.retention"
+    )
     job["func"](**job["func_kwargs"])
 
 

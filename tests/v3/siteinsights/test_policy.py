@@ -272,7 +272,11 @@ def runtime(monkeypatch):
 
 
 def run(instance):
-    (job,) = instance.get_service()
+    job = next(
+        item
+        for item in instance.get_service()
+        if item["id"] == "SiteInsights.retention"
+    )
     job["func"](**job["func_kwargs"])
 
 

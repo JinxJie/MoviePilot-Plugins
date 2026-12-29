@@ -1013,7 +1013,7 @@ class SiteInsights(_PluginBase):
 
     def _refresh_services(self) -> list[dict[str, Any]]:
         cfg = self._cfg
-        if not self.get_state() or not cfg.enabled:
+        if not self.get_state():
             return []
         minutes = int(cfg.refresh_interval_minutes or 60)
         return [
@@ -1034,8 +1034,7 @@ class SiteInsights(_PluginBase):
     def _scheduled_refresh(self, generation: int | None = None) -> None:
         if self._stopped or generation != self._generation:
             return
-        cfg = self._cfg
-        if not cfg.enabled:
+        if not self.get_state():
             return
         try:
             status = self.start_refresh(RefreshRequest(force=True))
