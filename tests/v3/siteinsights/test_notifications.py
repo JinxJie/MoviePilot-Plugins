@@ -15,6 +15,7 @@ def test_notification_types_are_declared_and_convertible(monkeypatch):
         "siteinsights_report",
         "siteinsights_alert",
         "siteinsights_retention",
+        "siteinsights_anniversary",
         "siteinsights_signin",
         "siteinsights_diagnose",
     ]
@@ -37,10 +38,11 @@ def test_notification_types_are_declared_and_convertible(monkeypatch):
         ),
     )
     built = notifications.notification_types()
-    assert len(built) == 5
+    assert len(built) == 6
     assert built[0].kwargs["type"] == "siteinsights_report"
-    assert built[3].kwargs["sample"].kwargs["variables"]["failed"] == 1
-    assert built[4].kwargs["type"] == "siteinsights_diagnose"
+    assert built[3].kwargs["type"] == "siteinsights_anniversary"
+    assert built[4].kwargs["sample"].kwargs["variables"]["failed"] == 1
+    assert built[5].kwargs["type"] == "siteinsights_diagnose"
 
 
 def test_notice_type_kwargs_respects_host_capability(monkeypatch):

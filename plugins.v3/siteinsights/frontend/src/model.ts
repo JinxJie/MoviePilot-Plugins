@@ -73,8 +73,31 @@ export interface Entry {
   url?: string;
   suggestion?: { definition: string; levels: string[] } | null;
 }
+export type MonitorStatus = 'healthy' | 'critical' | 'closed' | 'unknown';
+export type MonitorSite = {
+  name: string;
+  domain: string;
+  aliases: string[];
+  status: MonitorStatus;
+  status_text: string;
+  site_type: string;
+  year: string;
+  open_time: string;
+  close_time: string;
+  duration_text: string;
+  anniversary_text: string;
+};
+export type MonitorMeta = {
+  enabled: boolean;
+  source_url: string;
+  fetched_at: string;
+  total: number;
+  matched: number;
+  warning: string;
+};
 export interface Site {
   retention?: Retention | null;
+  monitor?: MonitorSite | null;
   id: string;
   name: string;
   icon: string;
@@ -155,6 +178,7 @@ export type Snapshot = {
   next_day_at?: string;
   sites: Site[];
   profile?: Profile | null;
+  monitor?: MonitorMeta | null;
 };
 export interface HostSdk {
   readonly apiVersion: number;
@@ -238,7 +262,8 @@ export interface Host {
         | { site_id: string; automatic?: boolean }
         | RefreshRequest
         | SigninRunRequest
-        | LimitRuleRefreshRequest,
+        | LimitRuleRefreshRequest
+        | Record<string, never>,
     ): Promise<unknown>;
   };
   pluginId: string;
@@ -249,6 +274,9 @@ export const defaults = {
   diagnose_enabled: false,
   diagnose_notify: false,
   diagnose_interval_minutes: 60,
+  monitor_enabled: true,
+  monitor_url: 'https://savept.icu/',
+  monitor_interval_hours: 12,
   retention: false,
   retention_notify: false,
   retention_notify_days: 20,
@@ -269,6 +297,9 @@ export const defaults = {
   daily: true,
   weekly: false,
   monthly: false,
+  anniversary_notify: false,
+  anniversary_days: 7,
+  anniversary_cron: '0 9 * * *',
   cron: '0 */12 * * *',
   notify: true,
   top_n: 3,
@@ -533,10 +564,26 @@ export function tile(sites: Site[], day: string, k: Tile, latest = false) {
                 (p) => p[k as keyof Omit<Point, 'day' | 'issue' | 'up_approx' | 'down_approx'>],
               ),
             );
-  const diff = (
-    { upload: 'up', download: 'down', size: 'size_delta', seeding: 'seed_delta' } as const
-  )[k as 'upload' | 'download' | 'size' | 'seeding'];
+  const diff = DIFF_FIELDS[k as keyof typeof DIFF_FIELDS];
   return { metric, n, diff: diff ? sum(current.map((p) => p[diff])) : null };
+}
+const DIFF_FIELDS = {
+  upload: 'up',
+  download: 'down',
+  size: 'size_delta',
+  seeding: 'seed_delta',
+  bonus: 'bonus_delta',
+} as const;
+// 汇总所选周期内每天的增量，供总览指标卡展示与周期一致的净变化。
+export function tilePeriodDiff(sites: Site[], days: string[], k: Tile) {
+  if (!days.length || !(k in DIFF_FIELDS)) return null;
+  let total: number | null = null;
+  for (const day of days) {
+    const d = tile(sites, day, k).diff;
+    if (d == null) continue;
+    total = (total ?? 0) + d;
+  }
+  return total;
 }
 export function tone(n: number | null) {
   return n == null || n === 0 ? '' : n > 0 ? 'si-pos' : 'si-neg';
@@ -572,6 +619,71 @@ export function pageAge(joined: string, today: string) {
   const rest = months % 12;
   if (!years) return `${rest} 个月`;
   return rest ? `${years} 年 ${rest} 个月` : `${years} 年`;
+}
+function dayParts(value: string) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec((value || '').trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const time = Date.UTC(year, month - 1, day);
+  const parsed = new Date(time);
+  if (
+    parsed.getUTCFullYear() !== year ||
+    parsed.getUTCMonth() !== month - 1 ||
+    parsed.getUTCDate() !== day
+  )
+    return null;
+  return { year, month, day, time };
+}
+function anniversaryDay(year: number, month: number, day: number) {
+  let target = day;
+  if (month === 2 && day === 29) {
+    const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+    if (!leap) target = 28;
+  }
+  return { year, month, day: target, time: Date.UTC(year, month - 1, target) };
+}
+function dayText(day: { year: number; month: number; day: number }) {
+  return `${day.year}-${String(day.month).padStart(2, '0')}-${String(day.day).padStart(2, '0')}`;
+}
+export function monitorAge(monitor: MonitorSite | null | undefined, today: string) {
+  if (!monitor) return '';
+  const open = dayParts(monitor.open_time);
+  const closed = monitor.status === 'closed';
+  const end = (closed && dayParts(monitor.close_time)) || dayParts(today);
+  if (!open || !end || end.time < open.time) return monitor.duration_text || '';
+  let years = end.year - open.year;
+  let anchor = anniversaryDay(open.year + years, open.month, open.day);
+  if (anchor.time > end.time) {
+    years -= 1;
+    anchor = anniversaryDay(open.year + years, open.month, open.day);
+  }
+  const days = Math.round((end.time - anchor.time) / 86400000);
+  return years > 0 ? `存活 ${years} 年 ${days} 天` : `存活 ${days} 天`;
+}
+export function monitorAnniversary(monitor: MonitorSite | null | undefined, today: string) {
+  if (!monitor || monitor.status === 'closed') return null;
+  const open = dayParts(monitor.open_time);
+  const now = dayParts(today);
+  if (!open || !now) return null;
+  let target = anniversaryDay(now.year, open.month, open.day);
+  if (target.time < now.time) target = anniversaryDay(now.year + 1, open.month, open.day);
+  const days = Math.round((target.time - now.time) / 86400000);
+  return {
+    days,
+    today: days === 0,
+    date: dayText(target),
+    text: days === 0 ? '今天站庆' : `站庆 ${days} 天`,
+    long: days === 0 ? '今天站庆' : `${days} 天后`,
+  };
+}
+export function monitorClosedDays(monitor: MonitorSite | null | undefined, today: string) {
+  if (!monitor || monitor.status !== 'closed') return null;
+  const close = dayParts(monitor.close_time);
+  const now = dayParts(today);
+  if (!close || !now || now.time < close.time) return null;
+  return Math.round((now.time - close.time) / 86400000);
 }
 export function totalPageAge(sites: Site[], today: string) {
   let earliest: { site: Site; day: string; label: string } | null = null;

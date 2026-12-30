@@ -154,7 +154,7 @@ describe('官方站规', () => {
       await w.setProps({ today: '2026-12-28' });
       await flushPromises();
       expect(post).not.toHaveBeenCalled();
-      await w.get('.retention-official button').trigger('click');
+      await w.get('.ret-refresh-rules').trigger('click');
       await flushPromises();
       expect(post).toHaveBeenCalledWith('plugin/Clone/refresh-rules', { site_id: '1' });
       expect(post).toHaveBeenCalledTimes(1);
@@ -189,13 +189,13 @@ describe('官方站规', () => {
       .mockResolvedValue({ saved: false, message: '私密失败信息' });
     const w = render(s, post);
     try {
-      await w.get('.retention-official button').trigger('click');
+      await w.get('.ret-refresh-rules').trigger('click');
       await w.setProps({
         today: '2026-12-21',
         config: settings({ privacy: true, retention: true }),
       });
       expect(post).toHaveBeenCalledTimes(1);
-      expect(w.get('.retention-official button').attributes('disabled')).toBeDefined();
+      expect(w.get('.ret-refresh-rules').attributes('disabled')).toBeDefined();
       await w.setProps({ busy: true });
       finish({ saved: true, message: '私密手动消息' });
       await flushPromises();
@@ -251,7 +251,7 @@ describe('官方站规', () => {
       .mockResolvedValue({ saved: true, message: '私密消息' });
     const w = render(s, post);
     try {
-      const refresh = () => w.get('.retention-official button').trigger('click');
+      const refresh = () => w.get('.ret-refresh-rules').trigger('click');
       expect(post).not.toHaveBeenCalled();
       await refresh();
       await flushPromises();
@@ -284,7 +284,7 @@ describe('官方站规', () => {
     const w = render(s, post);
     try {
       expect(post).not.toHaveBeenCalled();
-      const button = w.get('.retention-official button');
+      const button = w.get('.ret-refresh-rules');
       await button.trigger('click');
       expect(button.attributes('disabled')).toBeDefined();
       await button.trigger('click');
@@ -331,7 +331,7 @@ describe('官方站规', () => {
         ]);
         expect(snapshots).toBe(2);
         expect(w.text()).toContain('未读到有效站规');
-        await w.get('.retention-official button').trigger('click');
+        await w.get('.ret-refresh-rules').trigger('click');
         await flushPromises();
         expect(calls('/refresh-rules')).toHaveLength(1);
         expect(calls('/refresh-login')).toHaveLength(1);

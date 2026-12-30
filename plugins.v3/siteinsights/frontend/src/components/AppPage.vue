@@ -452,6 +452,11 @@ onBeforeUnmount(() => {
   levelId.value = '';
   root.value?.classList.remove('si-dialog-open');
 });
+function openSettings(tab = '外观与显示') {
+  settingsTab.value = tab;
+  editing.value = true;
+  top();
+}
 const history = computed(
   () => site.value?.history.filter((p) => scope.value.includes(p.day)).reverse() ?? [],
 );
@@ -496,16 +501,18 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
           :ready="!!today"
           :can-close="canClose"
           :profile="config.privacy || config.hide_username ? null : data.profile"
+          :monitor="data.monitor"
+          :monitor-enabled="config.monitor_enabled"
+          :favorite="!!site && config.favorites.includes(site.id)"
+          :saving="saving"
+          :groups="config.groups"
           @close="emit('close')"
           @navigate="navigate"
           @open="open"
           @level="openLevel"
+          @favorite="favorite"
           @refresh="runRefresh(true)"
-          @settings="
-            settingsTab = '外观与显示';
-            editing = true;
-            top();
-          "
+          @settings="openSettings"
         />
         <p v-if="refreshStatusText" role="status" class="si-muted si-refresh-note">
           {{ refreshStatusText }}
@@ -555,23 +562,12 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
           </div>
           <template v-else>
             <template v-if="site || active === '总览'">
-              <RetentionDetail
-                v-if="site?.retention"
-                ref="detail"
-                :key="site.id"
-                :api="api"
-                :plugin-id="pluginId"
-                :site="site"
-                :config="config"
-                :today="today"
-                :busy="saving || loading"
-                @refresh="requestRefresh"
-              />
               <Summary
                 :sites="sites"
                 :metrics="config.metrics"
                 :today="today"
                 :day="selected"
+                :days="days"
                 @metric="metric = $event"
               />
               <div v-if="!period" class="si-row si-dates">
@@ -646,6 +642,18 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
                   </button>
                 </section>
               </div>
+              <RetentionDetail
+                v-if="site?.retention"
+                ref="detail"
+                :key="site.id"
+                :api="api"
+                :plugin-id="pluginId"
+                :site="site"
+                :config="config"
+                :today="today"
+                :busy="saving || loading"
+                @refresh="requestRefresh"
+              />
               <InsightCard
                 v-if="!site && (insight || issues.length)"
                 :insight="insight"
@@ -730,6 +738,7 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
                 :config="config"
                 :today="today"
                 :saving="saving"
+                :monitor="data.monitor"
                 @open="open"
                 @level="openLevel"
                 @favorite="favorite"

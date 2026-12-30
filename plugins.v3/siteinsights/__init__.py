@@ -23,6 +23,8 @@ from fastapi import Depends, Query
 from sqlalchemy.exc import SQLAlchemyError
 
 from . import tnode
+from .anniversary import notice_lines as anniversary_lines
+from .anniversary import upcoming as upcoming_anniversaries
 from .api_sites import is_api_only_domain, read_api_user
 from .attendance import Attendance, AttendanceChecks
 from .clock import checked_on, plugin_now
@@ -47,6 +49,22 @@ from .levels import (
     read_level_rules,
 )
 from .limit_rules import parse_limit_quotes
+from .monitor import (
+    MONITOR_DEFAULT_INTERVAL_HOURS,
+    MONITOR_RETRY_SECONDS,
+    MonitorError,
+    MonitorMeta,
+    MonitorRefresh,
+    MonitorSnapshot,
+    build_index,
+    build_name_index,
+    fetch_snapshot,
+    host_from_url,
+    load_snapshot,
+    match_site,
+    save_snapshot,
+    snapshot_due,
+)
 from .notifications import (
     message_notice_kwargs,
     notice_type_kwargs,
@@ -150,7 +168,7 @@ class SiteInsights(_PluginBase):
         "汇总 PT 站点流量、做种与分享率，查看趋势、贡献排行、定期报告和保号提醒。"
     )
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/siteinsights.png?h=6264376a"
-    plugin_version = "3.1.2"
+    plugin_version = "3.1.3"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "siteinsights_"
@@ -191,6 +209,12 @@ class SiteInsights(_PluginBase):
             self._retention_lock = getattr(self, "_retention_lock", Lock())
             self._notice_lock = getattr(self, "_notice_lock", Lock())
             self._refresh_lock = getattr(self, "_refresh_lock", Lock())
+            self._monitor_lock = getattr(self, "_monitor_lock", Lock())
+            self._monitor_fetch_lock = getattr(self, "_monitor_fetch_lock", Lock())
+            self._monitor_loaded = False
+            self._monitor_warning = ""
+            self._monitor_matched = 0
+            self._monitor_attempt_at = getattr(self, "_monitor_attempt_at", 0.0)
             self._diagnose_lock = getattr(self, "_diagnose_lock", Lock())
             self._signin_lock = getattr(self, "_signin_lock", Lock())
             self._signin_cancel = Event()
@@ -209,6 +233,7 @@ class SiteInsights(_PluginBase):
             or self._cfg.retention
             or self._cfg.signin_enabled
             or self._cfg.diagnose_enabled
+            or self._cfg.anniversary_notify
         )
 
     @staticmethod
@@ -293,6 +318,7 @@ class SiteInsights(_PluginBase):
                 ("preferences", self.preferences, "统计设置", Preferences),
                 ("check-cron", self.check_cron, "校验定时表达式", CronCheck),
                 ("limit-rules", self.limit_rules, "站点规则自动摘录", LimitRules),
+                ("monitor", self.monitor_meta, "站点监护数据状态", MonitorMeta),
                 ("refresh", self.refresh_status, "站点数据刷新状态", RefreshStatus),
                 ("signin/status", self.signin_status, "自动签到状态", SigninStatus),
                 ("signin/history", self.signin_history, "自动签到历史", SigninHistory),
@@ -337,6 +363,14 @@ class SiteInsights(_PluginBase):
                 "auth": "bear",
                 "summary": "立即执行站点签到或模拟登录",
                 "response_model": SigninStatus,
+            },
+            {
+                "path": "/monitor/refresh",
+                "endpoint": self.refresh_monitor,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "立即刷新站点监护数据",
+                "response_model": MonitorRefresh,
             },
         ]
 
@@ -390,7 +424,203 @@ class SiteInsights(_PluginBase):
         result.profile = viewer(_, cfg)
         result.revision = str(cached.get("revision") or "")
         self._apply_join_times(result, cfg)
+        self._apply_monitor(result, cfg)
         return result
+
+    def _monitor_cache_snapshot(self, cfg: Preferences) -> MonitorSnapshot | None:
+        """读取内存/持久化的监护快照，仅在首次访问时读插件存储。"""
+        if not cfg.monitor_enabled:
+            return None
+        with self._monitor_lock:
+            if not self._monitor_loaded:
+                self._monitor_cache = load_snapshot(self)
+                self._monitor_loaded = True
+            return self._monitor_cache
+
+    def _apply_monitor(self, data: Snapshot, cfg: Preferences) -> None:
+        """把缓存的监护数据匹配到快照站点，不发起网络请求。"""
+        if not cfg.monitor_enabled:
+            data.monitor = MonitorMeta(enabled=False, source_url=cfg.monitor_url)
+            for site in data.sites:
+                site.monitor = None
+            return
+        snapshot = self._monitor_cache_snapshot(cfg)
+        if snapshot is None:
+            data.monitor = MonitorMeta(
+                enabled=True,
+                source_url=cfg.monitor_url,
+                warning=self._monitor_warning or "尚未获取站点监护数据",
+            )
+            for site in data.sites:
+                site.monitor = None
+            self._kick_monitor_refresh(cfg, self._generation)
+            return
+        index = build_index(snapshot.sites)
+        by_name = build_name_index(snapshot.sites)
+        matched = 0
+        for site in data.sites:
+            host = str(getattr(site, "_domain", "") or "") or host_from_url(site.url)
+            record = match_site(host, site.name, index, by_name)
+            site.monitor = record
+            if record is not None:
+                matched += 1
+        self._monitor_matched = matched
+        data.monitor = MonitorMeta(
+            enabled=True,
+            source_url=snapshot.source_url,
+            fetched_at=snapshot.fetched_at,
+            total=len(snapshot.sites),
+            matched=matched,
+            warning=self._monitor_warning,
+        )
+        if snapshot_due(snapshot, cfg.monitor_interval_hours, plugin_now()):
+            self._kick_monitor_refresh(cfg, self._generation)
+
+    def _kick_monitor_refresh(
+        self, cfg: Preferences, generation: int | None = None
+    ) -> None:
+        """后台异步刷新监护数据；失败后的重试受最小间隔限制。"""
+        if getattr(self, "_stopped", True) or not cfg.monitor_enabled:
+            return
+        if not self.get_state():
+            return
+        if generation is not None and generation != self._generation:
+            return
+        now = monotonic()
+        if now - getattr(self, "_monitor_attempt_at", 0.0) < MONITOR_RETRY_SECONDS:
+            return
+        self._monitor_attempt_at = now
+        Thread(
+            target=self._run_monitor_refresh,
+            args=(cfg, self._generation, False),
+            daemon=True,
+            name="siteinsights-monitor",
+        ).start()
+
+    def _run_monitor_refresh(
+        self, cfg: Preferences, generation: int, manual: bool = False
+    ) -> tuple[MonitorSnapshot | None, str]:
+        """抓取并缓存监护数据；手动刷新等待前一次抓取，后台刷新冲突时直接跳过。"""
+        if getattr(self, "_stopped", True) or generation != self._generation:
+            return None, "插件已停止或配置已变更。"
+        if not self._monitor_fetch_lock.acquire(blocking=manual):
+            return self._monitor_cache_snapshot(cfg), "监护数据正在刷新中，请稍候。"
+        try:
+            if getattr(self, "_stopped", True) or generation != self._generation:
+                return None, "插件已停止或配置已变更。"
+            try:
+                snapshot = fetch_snapshot(cfg.monitor_url, cfg.use_system_proxy)
+            except MonitorError as error:
+                warning = f"监护数据刷新失败：{error}"
+                with self._monitor_lock:
+                    self._monitor_warning = warning
+                logger.warning(f"{self.plugin_name}：{warning}")
+                return (
+                    self._monitor_cache_snapshot(cfg),
+                    warning,
+                )
+            except Exception as error:  # noqa: BLE001 - 不向界面暴露异常原文
+                warning = "监护数据刷新失败"
+                with self._monitor_lock:
+                    self._monitor_warning = warning
+                logger.warning(
+                    f"{self.plugin_name}：监护数据刷新异常：{type(error).__name__}"
+                )
+                return self._monitor_cache_snapshot(cfg), warning
+            with self._monitor_lock:
+                self._monitor_cache = snapshot
+                self._monitor_loaded = True
+                self._monitor_warning = ""
+                try:
+                    save_snapshot(self, snapshot)
+                except (
+                    SQLAlchemyError,
+                    RuntimeError,
+                    AttributeError,
+                    TypeError,
+                    ValueError,
+                ):
+                    logger.warning(f"{self.plugin_name}：监护数据缓存写入失败")
+            return snapshot, f"已更新站点监护数据：解析 {len(snapshot.sites)} 站"
+        finally:
+            self._monitor_fetch_lock.release()
+
+    def _monitor_services(self) -> list[dict[str, Any]]:
+        cfg = self._cfg
+        if not self.get_state() or not cfg.monitor_enabled:
+            return []
+        hours = max(
+            1, int(cfg.monitor_interval_hours or MONITOR_DEFAULT_INTERVAL_HOURS)
+        )
+        return [
+            {
+                "id": f"{self.__class__.__name__}.monitor",
+                "name": f"{self.plugin_name} · 站点监护数据刷新",
+                "trigger": "interval",
+                "func": self._scheduled_monitor,
+                "func_kwargs": {"generation": self._generation},
+                "kwargs": {"hours": hours, "coalesce": True, "max_instances": 1},
+            }
+        ]
+
+    def _scheduled_monitor(self, generation: int | None = None) -> None:
+        if getattr(self, "_stopped", True) or generation != self._generation:
+            return
+        cfg = self._cfg
+        if not self.get_state() or not cfg.monitor_enabled:
+            return
+        snapshot = self._monitor_cache_snapshot(cfg)
+        if snapshot_due(snapshot, cfg.monitor_interval_hours, plugin_now()):
+            self._run_monitor_refresh(cfg, self._generation, False)
+
+    def _maybe_refresh_monitor(self, cfg: Preferences, generation: int) -> None:
+        if getattr(self, "_stopped", True) or not cfg.monitor_enabled:
+            return
+        snapshot = self._monitor_cache_snapshot(cfg)
+        if snapshot_due(snapshot, cfg.monitor_interval_hours, plugin_now()):
+            self._kick_monitor_refresh(cfg, generation)
+
+    def _current_monitor_meta(self, cfg: Preferences) -> MonitorMeta:
+        if not cfg.monitor_enabled:
+            return MonitorMeta(enabled=False, source_url=cfg.monitor_url)
+        snapshot = self._monitor_cache_snapshot(cfg)
+        if snapshot is None:
+            return MonitorMeta(
+                enabled=True,
+                source_url=cfg.monitor_url,
+                warning=self._monitor_warning or "尚未获取站点监护数据",
+            )
+        return MonitorMeta(
+            enabled=True,
+            source_url=snapshot.source_url,
+            fetched_at=snapshot.fetched_at,
+            total=len(snapshot.sites),
+            matched=int(getattr(self, "_monitor_matched", 0) or 0),
+            warning=self._monitor_warning,
+        )
+
+    def monitor_meta(self, _: Admin) -> MonitorMeta:
+        return self._current_monitor_meta(self._cfg)
+
+    def refresh_monitor(self, _: Admin) -> MonitorRefresh:
+        cfg = self._cfg
+        if self._stopped:
+            return MonitorRefresh(
+                saved=False,
+                message="插件已停止。",
+                meta=self._current_monitor_meta(cfg),
+            )
+        if not cfg.monitor_enabled:
+            return MonitorRefresh(
+                saved=False,
+                message="未启用站点监护。",
+                meta=self._current_monitor_meta(cfg),
+            )
+        snapshot, message = self._run_monitor_refresh(cfg, self._generation, True)
+        saved = snapshot is not None and not self._monitor_warning
+        return MonitorRefresh(
+            saved=saved, message=message, meta=self._current_monitor_meta(cfg)
+        )
 
     def _join_time_cache(self) -> dict[str, Any]:
         try:
@@ -737,6 +967,7 @@ class SiteInsights(_PluginBase):
                     result = stored.model_copy()
                     result.profile = viewer(_, cfg)
                     result.revision = str(raw.get("revision") or "")
+                    self._apply_monitor(result, cfg)
                     return result
                 generation = self._generation
                 epoch = getattr(self, "_snapshot_epoch", 0)
@@ -793,6 +1024,7 @@ class SiteInsights(_PluginBase):
                 for entry in result.sites:
                     if entry.retention is not None:
                         entry.retention.official = None
+            self._apply_monitor(result, cfg)
             if leader:
                 self._remember_extra(
                     cfg, days, result, generation, today, epoch, previous
@@ -889,7 +1121,68 @@ class SiteInsights(_PluginBase):
             )
         services.extend(self._signin_services())
         services.extend(self._diagnose_services())
+        services.extend(self._monitor_services())
+        services.extend(self._anniversary_services())
         return services
+
+    def _anniversary_services(self) -> list[dict[str, Any]]:
+        cfg = self._cfg
+        if (
+            not self.get_state()
+            or not cfg.anniversary_notify
+            or not cfg.monitor_enabled
+        ):
+            return []
+        trigger = self._trigger(self._cfg.anniversary_cron)
+        if trigger is None:
+            logger.warning(f"{self.plugin_name}：站庆提醒 Cron 表达式无效，未注册任务")
+            return []
+        return [
+            {
+                "id": f"{self.__class__.__name__}.anniversary",
+                "name": f"{self.plugin_name} · 站庆倒计时提醒",
+                "trigger": trigger,
+                "func": self._anniversary_remind,
+                "func_kwargs": {"generation": self._generation},
+                "kwargs": {"coalesce": True, "max_instances": 1},
+            }
+        ]
+
+    def _anniversary_remind(self, generation: int | None = None) -> None:
+        cfg = self._cfg
+        if getattr(self, "_stopped", True) or generation != self._generation:
+            return
+        if not self.get_state() or not cfg.anniversary_notify or not cfg.monitor_enabled:
+            return
+        now = plugin_now()
+        today = now.date()
+        sent = self.get_data(key="anniversary-notice")
+        if isinstance(sent, dict) and sent.get("date") == today.isoformat():
+            return
+        snapshot = self._monitor_cache_snapshot(cfg)
+        if snapshot is None or snapshot_due(snapshot, cfg.monitor_interval_hours, now):
+            snapshot, _ = self._run_monitor_refresh(cfg, generation, True)
+        if snapshot is None:
+            return
+        data = collect(cfg, 1, now)
+        if not data.sites:
+            return
+        self._apply_monitor(data, cfg)
+        items = upcoming_anniversaries(data.sites, today, cfg.anniversary_days)
+        if not items:
+            return
+        body = "\n".join(anniversary_lines(items, cfg.anniversary_days))
+        title = f"🎂 站庆倒计时 {today:%m-%d}"
+        event = f"siteinsights:anniversary:{today.isoformat()}"
+        chunks = split_message(body)
+        for index, chunk in enumerate(chunks, 1):
+            self._deliver_notice(
+                title if len(chunks) == 1 else f"{title} ({index}/{len(chunks)})",
+                chunk,
+                f"{event}:{index}",
+                "siteinsights_anniversary",
+            )
+        self.save_data(key="anniversary-notice", value={"date": today.isoformat()})
 
     def _signin_services(self) -> list[dict[str, Any]]:
         cfg = self._cfg
@@ -1036,6 +1329,8 @@ class SiteInsights(_PluginBase):
             return
         if not self.get_state():
             return
+        # 与站点数据后台刷新同一周期检查监护数据是否到期，到期则异步抓取，不阻塞站点刷新。
+        self._maybe_refresh_monitor(self._cfg, generation)
         try:
             status = self.start_refresh(RefreshRequest(force=True))
         except (RuntimeError, ValueError, TypeError, SQLAlchemyError) as error:

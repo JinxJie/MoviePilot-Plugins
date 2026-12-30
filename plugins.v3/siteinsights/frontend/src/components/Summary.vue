@@ -1,12 +1,38 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import { type Site, type Metric, type Tile, range, tile, fmt, labels, tone } from '../model';
-const props = defineProps<{ sites: Site[]; metrics: Tile[]; today: string; day: string }>();
+import {
+  type Site,
+  type Metric,
+  type Tile,
+  range,
+  tile,
+  tilePeriodDiff,
+  fmt,
+  labels,
+  tone,
+} from '../model';
+const props = defineProps<{
+  sites: Site[];
+  metrics: Tile[];
+  today: string;
+  day: string;
+  days: string[];
+}>();
 const emit = defineEmits<{ metric: [m: Metric] }>();
+// 未选具体日期时，指标卡的小字增量跟随所选周期（当天/7天/30天/一年/自定义）汇总。
+const period = computed(() => {
+  if (props.day) return '当日';
+  const n = props.days.length;
+  if (n === 1 && props.days[0] === props.today) return '今日';
+  if (n === 365) return '一年';
+  return `${n}天`;
+});
 const rows = computed(() =>
   props.metrics.map((k) => {
     const d = props.day || props.today;
-    const { metric, n, diff } = tile(props.sites, d, k, !props.day);
+    const current = tile(props.sites, d, k, !props.day);
+    const { metric, n } = current;
+    const diff = props.day ? current.diff : tilePeriodDiff(props.sites, props.days, k);
     const values = range(d, 7).map((day) => tile(props.sites, day, k).n);
     const nums = values.filter((x): x is number => x !== null);
     const min = Math.min(...nums),
@@ -56,9 +82,7 @@ const rows = computed(() =>
       <span v-if="r.volume != null" class="si-volume">做种体积 · {{ fmt(r.volume) }}</span>
       <span class="si-row"
         ><small :class="tone(r.diff)">{{
-          r.diff == null
-            ? day || '最近快照'
-            : `${day ? '当日' : '今日'} ${fmt(r.diff, r.metric, true)}`
+          r.diff == null ? day || '最近快照' : `${period} ${fmt(r.diff, r.metric, true)}`
         }}</small>
         <svg v-if="r.chart" viewBox="0 0 64 24" aria-hidden="true">
           <path

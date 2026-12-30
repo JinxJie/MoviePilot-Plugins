@@ -34,6 +34,14 @@ NOTIFICATION_TYPES: tuple[dict[str, Any], ...] = (
         "variables": {"site_count": 1, "overdue_count": 1},
     },
     {
+        "type": "siteinsights_anniversary",
+        "name": "站点数仓·站庆倒计时",
+        "description": "站点站庆即将到来时通知",
+        "sample_title": "🎂 站庆倒计时 12-18",
+        "sample_text": "🎉 7 天内 1 站将迎来站庆\n🎂 站点 A · 还有 3 天\n   第 8 周年 · 开站 2018-12-30",
+        "variables": {"site_count": 1, "days": 7},
+    },
+    {
         "type": "siteinsights_signin",
         "name": "站点数仓·自动签到",
         "description": "自动签到或模拟登录结果通知",

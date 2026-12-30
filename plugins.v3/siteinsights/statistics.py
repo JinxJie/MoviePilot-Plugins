@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_valid
 from sqlalchemy.exc import SQLAlchemyError
 
 from .clock import plugin_now
+from .monitor import MonitorMeta, MonitorSite, normalize_source_url
 from .proxy import proxy_for
 from .retention import Rule, Status, Suggestion, fingerprint, suggestion
 from .site_requests import site_slot
@@ -56,6 +57,9 @@ class Preferences(BaseModel):
     diagnose_enabled: bool = False
     diagnose_notify: bool = False
     diagnose_interval_minutes: int = Field(default=60, ge=1, le=1440)
+    monitor_enabled: bool = True
+    monitor_url: str = "https://savept.icu/"
+    monitor_interval_hours: int = Field(default=12, ge=1, le=168)
     refresh_interval_minutes: int = Field(default=60, ge=1, le=1440)
     use_system_proxy: bool = False
     excluded: list[str] = []
@@ -70,6 +74,9 @@ class Preferences(BaseModel):
     daily: bool = True
     weekly: bool = False
     monthly: bool = False
+    anniversary_notify: bool = False
+    anniversary_days: int = Field(default=7, ge=1, le=365)
+    anniversary_cron: str = "0 9 * * *"
     cron: str = "0 */12 * * *"
     notify: bool = True
     top_n: int = Field(default=3, ge=1, le=20)
@@ -130,6 +137,11 @@ class Preferences(BaseModel):
     @classmethod
     def _migrate_legacy_days(cls, value: Any) -> Any:
         return 30 if value in (90, "90") else value
+
+    @field_validator("monitor_url", mode="before")
+    @classmethod
+    def _monitor_source(cls, value: Any) -> str:
+        return normalize_source_url(value)
 
 
 class CronCheck(BaseModel):
@@ -194,6 +206,7 @@ class Site(Entry):
     alerts: list[str] = []
     scarcity: list[Bucket] = []
     history: list[Point] = []
+    monitor: MonitorSite | None = None
 
 
 class Profile(BaseModel):
@@ -228,6 +241,7 @@ class Snapshot(BaseModel):
     sites: list[Site]
     profile: Profile | None = None
     revision: str = ""
+    monitor: MonitorMeta | None = None
 
 
 def number(value: Any) -> float | None:

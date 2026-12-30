@@ -90,16 +90,32 @@ describe('P 龄', () => {
       props: { sites: rows, config: settings(), today, saving: false },
     });
     try {
-      const cells = directory.findAll('.si-pageage-cell');
+      const subs = directory.findAll('.si-msub--dim');
+      expect(subs).toHaveLength(3);
+      expect(subs[0].text()).toContain('P龄 1 年 6 个月');
+      expect(subs[1].text()).not.toContain('P龄');
+      expect(subs[2].text()).toContain('P龄 1 年 9 个月');
+      expect(directory.text()).not.toContain('入站时间未知');
+    } finally {
+      directory.unmount();
+    }
+    const legacy = mount(Directory, {
+      props: {
+        sites: rows,
+        config: settings({ monitor_enabled: false }),
+        today,
+        saving: false,
+      },
+    });
+    try {
+      const cells = legacy.findAll('.si-pageage-cell');
       expect(cells).toHaveLength(3);
       expect(cells[0].text()).toContain('P龄');
       expect(cells[0].text()).toContain('1 年 6 个月');
-      expect(cells[0].text()).toContain('2025-06-23');
       expect(cells[1].text()).toContain('—');
-      expect(cells[1].text()).toContain('注册时间未知');
       expect(cells[2].text()).toContain('1 年 9 个月');
     } finally {
-      directory.unmount();
+      legacy.unmount();
     }
     const detail = mount(Masthead, {
       props: {
@@ -113,10 +129,27 @@ describe('P 龄', () => {
       },
     });
     try {
-      expect(detail.text()).toContain('加入于 2025-06-23');
       expect(detail.text()).toContain('P龄 1 年 6 个月');
     } finally {
       detail.unmount();
+    }
+    const legacyDetail = mount(Masthead, {
+      props: {
+        sites: rows,
+        site: rows[0],
+        today,
+        active: '总览',
+        busy: false,
+        ready: true,
+        canClose: false,
+        monitorEnabled: false,
+      },
+    });
+    try {
+      expect(legacyDetail.text()).toContain('加入于 2025-06-23');
+      expect(legacyDetail.text()).toContain('P龄 1 年 6 个月');
+    } finally {
+      legacyDetail.unmount();
     }
     const missing = mount(Masthead, {
       props: {
@@ -127,6 +160,7 @@ describe('P 龄', () => {
         busy: false,
         ready: true,
         canClose: false,
+        monitorEnabled: false,
       },
     });
     try {

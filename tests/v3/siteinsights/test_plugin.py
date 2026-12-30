@@ -608,6 +608,8 @@ def test_api_models_and_admin(monkeypatch):
         "/attendance",
         "/check-cron",
         "/limit-rules",
+        "/monitor",
+        "/monitor/refresh",
         "/refresh",
         "/refresh-login",
         "/refresh-rules",
@@ -629,6 +631,7 @@ def test_api_models_and_admin(monkeypatch):
         "/directory",
         "/attendance?site_id=1",
         "/check-cron?cron=invalid",
+        "/monitor",
         "/refresh",
     ):
         assert client.get(path).status_code == 403
@@ -637,6 +640,7 @@ def test_api_models_and_admin(monkeypatch):
         ("/refresh-login", {"site_id": "1"}),
         ("/refresh-rules", {"site_id": "1"}),
         ("/limit-rules/refresh", {"site_id": "1"}),
+        ("/monitor/refresh", {}),
     ):
         assert client.post(path, json=body).status_code == 403
     user.is_superuser = True
@@ -720,10 +724,10 @@ def test_signin_result_uses_today_and_site_id(monkeypatch):
     )
     monkeypatch.setattr(instance, "get_data", read)
     result = instance.snapshot(None)
-    assert read.call_args_list[-1] == (
+    assert (
         (),
         {"key": f"签到-{today}", "plugin_id": "AutoSignIn"},
-    )
+    ) in [tuple(call) for call in read.call_args_list]
     assert [s.signed_today for s in result.sites] == [
         True,
         False,

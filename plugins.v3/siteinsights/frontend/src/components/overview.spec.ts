@@ -523,8 +523,9 @@ describe('站点总览', () => {
         expect(button.attributes('aria-pressed')).toBe('true');
         expect(w.get('nav').element).toBe(nav.element);
         expect(mast.element.parentElement).toBe(w.get('.si-main').element);
-        expect(mast.find('input, h1').exists()).toBe(false);
-        expect(w.find('.si-context [aria-label="全局搜索"]').exists()).toBe(true);
+        expect(mast.find('h1').exists()).toBe(false);
+        expect(mast.find('.si-actions [aria-label="全局搜索"]').exists()).toBe(true);
+        expect(w.find('.si-context [aria-label="全局搜索"]').exists()).toBe(false);
       }
     } finally {
       w.unmount();
@@ -765,6 +766,27 @@ describe('站点总览', () => {
       w.unmount();
     }
   });
+  it('指标卡周期增量跟随所选天数变化', async () => {
+    const w = await render();
+    try {
+      const tiles = () => w.findAll('.si-tile');
+      expect(tiles()[0].text()).toContain('7天 +87 B');
+      expect(tiles()[1].text()).toContain('7天 +45 B');
+      const seg = w.get('.si-intro .si-segment');
+      await seg.findAll('button')[0].trigger('click');
+      await flushPromises();
+      expect(tiles()[0].text()).toContain('今日 +27 B');
+      expect(tiles()[1].text()).toContain('今日 +15 B');
+      await seg.findAll('button')[2].trigger('click');
+      await flushPromises();
+      expect(tiles()[0].text()).toContain('30天 +87 B');
+      await seg.findAll('button')[3].trigger('click');
+      await flushPromises();
+      expect(tiles()[0].text()).toContain('一年 +87 B');
+    } finally {
+      w.unmount();
+    }
+  });
   it('隐私模式隐藏个人资料，搜索可跨页进入单站并返回', async () => {
     const w = await render(true);
     try {
@@ -779,6 +801,38 @@ describe('站点总览', () => {
       expect(w.get('h1').text()).toBe('松林');
       expect(w.find('.si-results').exists()).toBe(false);
       await w.get('.si-back').trigger('click');
+      await vi.waitFor(() => expect(w.find('.si-signin').exists()).toBe(true));
+    } finally {
+      w.unmount();
+    }
+  });
+  it('头部固定不随滚动收起，全局搜索覆盖账号、分组、域名与页面设置', async () => {
+    const w = await render(false, {}, sites, { groups: { '2': '高清组' } });
+    try {
+      const root = w.get('.si-root').element as HTMLElement;
+      const mast = w.get('.si-mast');
+      expect(mast.find('.si-search-toggle').exists()).toBe(false);
+      Object.defineProperty(root, 'scrollTop', { value: 120, configurable: true });
+      root.dispatchEvent(new Event('scroll'));
+      await flushPromises();
+      expect(mast.classes()).not.toContain('si-mast--collapsed');
+      const input = w.get('[aria-label="全局搜索"]');
+      await input.setValue('test1');
+      expect(w.get('.si-results').text()).toContain('松林');
+      expect(w.get('.si-results').text()).toContain('账号：test1');
+      await input.setValue('高清组');
+      expect(w.get('.si-results').text()).toContain('松林');
+      expect(w.get('.si-results').text()).toContain('分组：高清组');
+      await input.setValue('site1.invalid');
+      expect(w.get('.si-results').text()).toContain('松林');
+      expect(w.get('.si-results').text()).toContain('域名：site1.invalid');
+      await input.setValue('站庆');
+      const quick = w.findAll('.si-quick-row').map((row) => row.text());
+      expect(quick.some((text) => text.includes('站点监护'))).toBe(true);
+      expect(quick.some((text) => text.includes('统计报告'))).toBe(true);
+      await input.setValue('签到');
+      const signinPage = w.findAll('.si-quick-row').find((row) => row.get('b').text() === '签到')!;
+      await signinPage.trigger('click');
       await vi.waitFor(() => expect(w.find('.si-signin').exists()).toBe(true));
     } finally {
       w.unmount();

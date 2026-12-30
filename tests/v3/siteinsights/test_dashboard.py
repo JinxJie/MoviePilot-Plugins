@@ -1,3 +1,4 @@
+from datetime import datetime
 from types import SimpleNamespace
 
 from app.plugins.siteinsights import dashboard
@@ -131,6 +132,12 @@ def harmony_blocks(elements):
     return blocks
 
 
+def _freeze_clock(monkeypatch):
+    monkeypatch.setattr(
+        dashboard, "plugin_now", lambda: datetime.fromisoformat(f"{TODAY}T12:00:00+08:00")
+    )
+
+
 def test_formatters_match_frontend_units():
     assert dashboard.fmt_bytes(None) == "—"
     assert dashboard.fmt_bytes(0) == "0 B"
@@ -145,7 +152,8 @@ def test_formatters_match_frontend_units():
     assert dashboard.fmt_bonus(181_464_333) == "1.81 亿"
 
 
-def test_build_elements_for_ios_and_harmony_blocks():
+def test_build_elements_for_ios_and_harmony_blocks(monkeypatch):
+    _freeze_clock(monkeypatch)
     record = {
         "do": ["1", "2"],
         "retry": [],
@@ -186,7 +194,8 @@ def test_build_elements_for_ios_and_harmony_blocks():
         assert len(stat_texts(col)) == 2
 
 
-def test_build_elements_running_and_snapshot_fallback():
+def test_build_elements_running_and_snapshot_fallback(monkeypatch):
+    _freeze_clock(monkeypatch)
     plugin = FakePlugin(snapshot(), None, running=True)
     elements = dashboard.build_elements(plugin)
     signin = elements[2]
@@ -216,7 +225,8 @@ def test_build_elements_without_cache_returns_info_alert():
     assert harmony_blocks(elements)[0]["kind"] == "alert"
 
 
-def test_build_elements_no_alerts_shows_healthy():
+def test_build_elements_no_alerts_shows_healthy(monkeypatch):
+    _freeze_clock(monkeypatch)
     snap = snapshot()
     for site in snap.sites:
         site.alerts = []
