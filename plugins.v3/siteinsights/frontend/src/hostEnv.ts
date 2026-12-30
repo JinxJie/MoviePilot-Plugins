@@ -31,6 +31,8 @@ export interface HostEnvironment {
   theme: 'light' | 'dark' | null;
   /** 窄屏竖屏布局，等价于 App 的 mobile-portrait 视口。 */
   isMobileViewport: boolean;
+  /** App 壳挂载表面：dashboard / dataPage / config / appPage 等；浏览器为空。 */
+  surface: string;
 }
 
 function nativeBridgePresent(): boolean {
@@ -70,6 +72,7 @@ function readEnvironment(): HostEnvironment {
       platform: 'web',
       theme: null,
       isMobileViewport: false,
+      surface: '',
     };
   }
   const root = document.documentElement;
@@ -87,6 +90,7 @@ function readEnvironment(): HostEnvironment {
         : 'web',
     theme: isApp ? readTheme(root) : null,
     isMobileViewport: root.dataset.mpShellViewport === 'mobile-portrait',
+    surface: root.dataset.mpShellSurface ?? '',
   };
 }
 

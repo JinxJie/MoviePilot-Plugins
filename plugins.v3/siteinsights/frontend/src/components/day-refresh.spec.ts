@@ -224,7 +224,7 @@ describe('MoviePilot 跨日刷新', () => {
       show.value = true;
       await flushPromises();
       expect(snapshot).toHaveBeenCalledTimes(2);
-      expect(w.text()).toContain(tomorrow);
+      expect(w.text()).toContain('12月15日');
       expect(props.api.get).toHaveBeenCalledWith('plugin/Clone/snapshot?days=7');
     } finally {
       w.unmount();

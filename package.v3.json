@@ -3,7 +3,7 @@
     "name": "站点数仓",
     "description": "汇总 PT 站点流量、做种与分享率，查看趋势、贡献排行、定期报告和保号提醒。",
     "labels": "站点,数据统计,PT,做种,仪表盘,保号",
-    "version": "3.1.1",
+    "version": "3.1.2",
     "icon": "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/siteinsights.png?h=6264376a",
     "author": "JinxJie",
     "level": 2,
@@ -11,6 +11,7 @@
     "system_version": ">=3.0.0",
     "plugin_readme": "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/plugins.v3/siteinsights/README.md",
     "history": {
+      "v3.1.2": "重设计宿主仪表盘并补充 iOS/鸿蒙原生元素：汇总今日流量、核心数据与签到，设置页仅一个入口，适配 App 与系统深浅色。",
       "v3.1.1": "Depth Studio 签到成功后自动抽取每日魔力转盘并在签到结果中显示奖励；转盘异常不影响签到成功判定。",
       "v3.1.0": "新增后台定时刷新与站点特色展示，限速规则接入站标并更正站名，优化刷新与历史读取。",
       "v3.0.19": "优化首屏与刷新顺序，站标异步补取、历史分页读取并复用快照，修复移动端限速卡片排版。",

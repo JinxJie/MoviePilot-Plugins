@@ -571,8 +571,12 @@ def test_lifecycle_and_notifications(monkeypatch):
     current["func"](**current["func_kwargs"])
     send.assert_not_called()
     assert not instance.get_service()
-    assert len(instance.get_dashboard_meta()) == 3
-    assert instance.get_dashboard("small")[0]["md"] == 3
+    meta = instance.get_dashboard_meta()
+    assert meta == [{"key": "large", "name": "站点数仓"}]
+    cols, attrs, elements = instance.get_dashboard("large")
+    assert cols == {"cols": 12, "md": 12, "sm": 12}
+    assert attrs["title"] == "站点数仓"
+    assert isinstance(elements, list) and elements[0]["component"] == "VAlert"
     assert instance.get_sidebar_nav()[0]["permission"] == "manage"
 
 

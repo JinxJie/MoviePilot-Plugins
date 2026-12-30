@@ -26,6 +26,7 @@ from . import tnode
 from .api_sites import is_api_only_domain, read_api_user
 from .attendance import Attendance, AttendanceChecks
 from .clock import checked_on, plugin_now
+from .dashboard import build_elements as build_dashboard_elements
 from .diagnostics import (
     build_diagnosis_message,
     check_network_connectivity,
@@ -149,7 +150,7 @@ class SiteInsights(_PluginBase):
         "汇总 PT 站点流量、做种与分享率，查看趋势、贡献排行、定期报告和保号提醒。"
     )
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/siteinsights.png?h=6264376a"
-    plugin_version = "3.1.1"
+    plugin_version = "3.1.2"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "siteinsights_"
@@ -260,18 +261,17 @@ class SiteInsights(_PluginBase):
         ]
 
     def get_dashboard_meta(self) -> list[dict[str, str]]:
-        return [
-            {"key": k, "name": f"{self.plugin_name} · {name}"}
-            for k, name in [("small", "精简"), ("medium", "趋势"), ("large", "排行")]
-        ]
+        # 仅暴露一个统一仪表盘，避免宿主设置页出现多个同名“站点数仓”。
+        # 沿用原 large 键，已有布局中启用的排行大卡片可无缝保留。
+        return [{"key": "large", "name": self.plugin_name}]
 
     def get_dashboard(
         self, key: str, **kwargs: Any
-    ) -> tuple[dict[str, Any], dict[str, Any], None]:
+    ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
         return (
-            {"cols": 12, "md": {"small": 3, "medium": 6, "large": 12}.get(key, 6)},
+            {"cols": 12, "md": 12, "sm": 12},
             {"refresh": 1800, "border": False, "title": self.plugin_name},
-            None,
+            build_dashboard_elements(self),
         )
 
     def get_api(self) -> list[dict[str, Any]]:

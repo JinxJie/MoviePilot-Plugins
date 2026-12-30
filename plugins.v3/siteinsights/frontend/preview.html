@@ -29,6 +29,49 @@
       const query = new URLSearchParams(location.search);
       const built = query.has('built');
       const surface = query.get('surface') || 'Page';
+      const themeParam = query.get('theme');
+      const shell = query.get('shell');
+      if (surface === 'Dashboard' && shell === 'dashboard') {
+        // 模拟 MoviePilot App（Android）插件壳内嵌仪表盘：原生卡片 16px 外边距 + 壳层 12px 内边距。
+        const screenWidth = Number(query.get('screen') || 390);
+        const shellTheme = themeParam === 'light' ? 'light' : 'dark';
+        Object.assign(document.documentElement.dataset, {
+          mpShellPlatform: query.get('platform') || 'android',
+          mpShellSurface: 'dashboard',
+          mpShellTheme: shellTheme,
+          mpShellViewport: 'mobile-portrait',
+        });
+        document.documentElement.style.setProperty('--mp-safe-top', '0px');
+        document.documentElement.style.setProperty('--mp-safe-bottom', '0px');
+        const preview = document.getElementById('preview');
+        const card = document.createElement('div');
+        card.style.cssText = `max-width:${screenWidth - 32}px;margin:16px auto;border-radius:21px;overflow:hidden;background:${
+          shellTheme === 'light' ? '#ffffff' : '#182235'
+        }`;
+        const header = document.createElement('div');
+        header.style.cssText = `padding:14px 14px 0;font:600 16px system-ui;color:${
+          shellTheme === 'light' ? '#18181b' : '#f2f5fa'
+        }`;
+        header.textContent = '站点数仓';
+        const sub = document.createElement('div');
+        sub.textContent = '插件仪表盘';
+        sub.style.cssText = 'font-size:12px;font-weight:400;opacity:.65;margin-top:2px';
+        header.appendChild(sub);
+        preview.parentNode.insertBefore(card, preview);
+        card.appendChild(header);
+        card.appendChild(preview);
+        preview.style.maxWidth = 'none';
+        preview.style.margin = '0';
+        preview.style.padding = '0 12px 4px';
+        preview.style.boxSizing = 'border-box';
+        document.body.style.background = shellTheme === 'light' ? '#f2f2f7' : '#0b1322';
+        document.body.style.padding = '8px 0 20px';
+      } else if (surface === 'Dashboard') {
+        const preview = document.getElementById('preview');
+        preview.style.maxWidth = `${query.get('width') || 880}px`;
+        preview.style.padding = '24px';
+        document.body.style.background = themeParam === 'light' ? '#f2f3fa' : '#070915';
+      }
       if (query.has('app')) {
         Object.assign(document.documentElement.dataset, {
           mpShellPlatform: 'ios',
@@ -87,10 +130,17 @@
           username: 'demo',
           level: 'Power User',
           joined: '2022-05-12',
-          updated: today + ' 15:23:00',
+          updated: today + ` 15:2${j}:00`,
           reachable: j === 5 ? null : j !== 2,
           checked_at: j === 5 ? '' : today + ` 15:2${j}:00`,
-          alerts: [],
+          alerts: [
+            ['连续 7 天上传无增长'],
+            ['连续 7 天上传无增长'],
+            ['数据过期'],
+            [],
+            [],
+            ['暂无有效快照'],
+          ][j],
           signed_today: [true, false, true, null, true, false][j],
           url: ['https://example.com/', 'https://example.org/', 'https://example.net/'][j % 3],
           icon: demoIcon(j),
@@ -245,8 +295,41 @@
               message: '',
             };
           }
+          if (path.includes('/signin/history')) {
+            if (query.has('no-signin')) return null;
+            return {
+              today,
+              dates: [],
+              sites: [],
+              summary: {
+                total: 6,
+                success: 3,
+                login_only: 1,
+                failed: 2,
+                retry: 2,
+                login_success: 4,
+              },
+              status: {
+                started: true,
+                running: false,
+                total: 6,
+                done: 6,
+                failed: 2,
+                current: '',
+                mode: 'both',
+                started_at: today + 'T10:26:00+08:00',
+                finished_at: today + 'T10:27:40+08:00',
+                message: '任务完成：6 站，失败 2 站',
+              },
+              signin_sites: ['all'],
+              login_sites: ['all'],
+            };
+          }
           if (path.endsWith('/directory')) return { sites: visible };
-          if (path.endsWith('/preferences')) return cfg;
+          if (path.endsWith('/preferences')) {
+            const forcedTheme = query.get('configTheme') || themeParam;
+            return forcedTheme ? { ...cfg, theme: forcedTheme } : cfg;
+          }
           return {
             today,
             profile: cfg.privacy || cfg.hide_username ? null : { name: 'Alex', avatar: '' },
@@ -317,12 +400,18 @@
         component = (await remote.get('./' + surface))();
       } else {
         vue = await import('vue');
-        component = (await import('./src/components/AppPage.vue')).default;
+        const surfaces = {
+          Page: () => import('./src/components/Page.vue'),
+          Dashboard: () => import('./src/components/Dashboard.vue'),
+          AppPage: () => import('./src/components/AppPage.vue'),
+          Config: () => import('./src/components/Config.vue'),
+        };
+        component = (await (surfaces[surface] || surfaces.Page)()).default;
       }
       const app = vue.createApp(component, {
         api,
         pluginId: 'SiteInsights',
-        dashboardKey: 'large',
+        dashboardKey: query.get('key') || 'large',
         initialConfig: cfg,
         onClose:
           query.has('app') || surface === 'AppPage'

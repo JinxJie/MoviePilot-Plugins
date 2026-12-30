@@ -889,23 +889,597 @@
   bottom: calc(12px + var(--mp-safe-bottom, 0px));
   box-shadow: 0 4px 24px #006d6022;
 }
-.si-widget strong {
-  font-size: clamp(16px, 4.6cqi, 26px);
+/* 宿主仪表盘：单卡片信息面板（今日流量、数据汇总、今日签到） */
+.si-root.si-widget {
+  background: transparent;
+  border-radius: 20px;
+  container-type: inline-size;
+  container-name: siwidget;
+  padding: 0;
 }
-.si-spark {
-  height: 56px;
+.si-wd-card {
+  position: relative;
+  display: grid;
+  gap: 11px;
+  padding: 15px 17px 13px;
+  border-radius: 20px;
+  overflow: hidden;
+  color: var(--text);
+  background: radial-gradient(
+      105% 130% at 0% 0%,
+      color-mix(in srgb, var(--blue) 10%, transparent),
+      transparent 56%
+    ),
+    radial-gradient(
+      85% 120% at 100% 0%,
+      color-mix(in srgb, var(--purple) 9%, transparent),
+      transparent 54%
+    ),
+    linear-gradient(180deg, color-mix(in srgb, var(--card) 95%, var(--tint)), var(--card) 62%);
+  border: 1px solid color-mix(in srgb, var(--sep) 55%, transparent);
+  box-shadow:
+    0 12px 28px color-mix(in srgb, var(--blue) 9%, transparent),
+    inset 0 1px 0 var(--glass-glint);
+}
+.si-wd-card::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto;
+  height: 2px;
+  background: linear-gradient(90deg, var(--blue), var(--teal) 45%, var(--purple));
+  opacity: 0.75;
+}
+.si-wd-head {
   display: flex;
-  align-items: end;
-  gap: 3%;
-  margin: 14px 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
 }
-.si-spark span {
-  flex: 1;
+.si-wd-brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.si-wd-mark {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  overflow: hidden;
+  flex: none;
+  box-shadow: 0 3px 10px #0b7d6d26;
+}
+.si-wd-mark img {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.si-wd-title {
+  min-width: 0;
+}
+.si-wd-title h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  line-height: 1.25;
+  color: var(--text);
+}
+.si-wd-title p {
+  margin: 1px 0 0;
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.3;
+}
+.si-wd-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.si-wd-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.si-wd-pill i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.si-wd-pill.is-warn {
+  color: var(--orange);
+  background: color-mix(in srgb, var(--orange) 13%, transparent);
+}
+.si-wd-pill.is-ok {
+  color: var(--green);
+  background: color-mix(in srgb, var(--green) 13%, transparent);
+}
+.si-wd-refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--muted);
+  background: color-mix(in srgb, var(--card) 70%, transparent);
+  border: 1px solid color-mix(in srgb, var(--sep) 70%, transparent);
+  transition:
+    color 0.18s,
+    background 0.18s,
+    border-color 0.18s;
+}
+.si-wd-refresh:hover:not(:disabled) {
+  color: var(--blue);
+  border-color: color-mix(in srgb, var(--blue) 35%, transparent);
+  background: var(--tint);
+}
+.si-wd-refresh:disabled {
+  opacity: 0.65;
+}
+.si-wd-refresh svg {
+  width: 13px;
+  height: 13px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.si-wd-refresh svg.spinning {
+  animation: si-wd-spin 0.9s linear infinite;
+}
+@keyframes si-wd-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.si-wd-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 132px;
+  padding: 16px;
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--track) 30%, transparent);
+  color: var(--muted);
+  font-size: 12.5px;
+  text-align: center;
+}
+.si-wd-state button {
+  color: var(--blue);
+  font-weight: 600;
+  font-size: 12px;
+}
+.si-wd-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1.18fr) minmax(0, 1.02fr) minmax(0, 0.92fr);
+  gap: 10px;
+  align-items: stretch;
+}
+.si-wd-hero {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding: 11px 12px 9px;
+  border-radius: 14px;
+  background: linear-gradient(
+    155deg,
+    color-mix(in srgb, var(--blue) 8%, var(--card)),
+    color-mix(in srgb, var(--card) 88%, transparent) 62%
+  );
+  border: 1px solid color-mix(in srgb, var(--blue) 14%, var(--sep));
+}
+.si-wd-hero-label {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.si-wd-hero-label::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
   background: var(--blue);
-  border-radius: 5px;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--blue) 16%, transparent);
 }
-.si-widget .si-top {
-  margin-top: 8px;
+.si-wd-net {
+  margin: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.si-wd-net strong {
+  font-size: clamp(22px, 4.4cqi, 30px);
+  font-weight: 760;
+  letter-spacing: -0.02em;
+  line-height: 1.08;
+  white-space: nowrap;
+}
+.si-wd-net strong:not(.si-pos, .si-neg) {
+  color: var(--text);
+}
+.si-wd-flow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.si-wd-flow span {
+  display: inline-flex;
+  align-items: center;
+  height: 21px;
+  padding: 0 7px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.si-wd-flow .is-up {
+  color: var(--blue);
+  background: color-mix(in srgb, var(--blue) 11%, transparent);
+}
+.si-wd-flow .is-down {
+  color: var(--purple);
+  background: color-mix(in srgb, var(--purple) 11%, transparent);
+}
+.si-wd-chart {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 5px;
+  margin-top: auto;
+  padding-top: 5px;
+}
+.si-wd-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+.si-wd-bars {
+  width: 100%;
+  height: 54px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 2px;
+  border-bottom: 1px solid color-mix(in srgb, var(--sep) 75%, transparent);
+}
+.si-wd-bars i {
+  width: min(9px, 42%);
+  border-radius: 4px 4px 2px 2px;
+  transition: height 0.3s ease;
+}
+.si-wd-bars i.is-up {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--teal) 88%, var(--card)),
+    var(--blue)
+  );
+  opacity: 0.88;
+}
+.si-wd-bars i.is-down {
+  background: color-mix(in srgb, var(--purple) 72%, var(--card));
+  opacity: 0.78;
+}
+.si-wd-col span {
+  font-size: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+  line-height: 1.2;
+}
+.si-wd-col.is-today span {
+  color: var(--blue);
+  font-weight: 700;
+}
+.si-wd-kpis {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+  align-content: stretch;
+}
+.si-wd-kpi {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 1px;
+  min-width: 0;
+  padding: 7px 9px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--track) 34%, var(--card));
+  border: 1px solid color-mix(in srgb, var(--sep) 42%, transparent);
+}
+.si-wd-kpi-label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.si-wd-kpi-label i {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--accent) 15%, transparent);
+  flex: none;
+}
+.si-wd-kpi strong {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text);
+}
+.si-wd-signin {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 11px 12px 9px;
+  border-radius: 14px;
+  background: linear-gradient(
+    155deg,
+    color-mix(in srgb, var(--purple) 7%, var(--card)),
+    color-mix(in srgb, var(--card) 90%, transparent) 64%
+  );
+  border: 1px solid color-mix(in srgb, var(--purple) 12%, var(--sep));
+}
+.si-wd-signin-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.si-wd-panel-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.si-wd-panel-title::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--purple);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--purple) 16%, transparent);
+}
+.si-wd-state-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.si-wd-state-pill.is-ok {
+  color: var(--green);
+  background: color-mix(in srgb, var(--green) 14%, transparent);
+}
+.si-wd-state-pill.is-warn {
+  color: var(--orange);
+  background: color-mix(in srgb, var(--orange) 15%, transparent);
+}
+.si-wd-state-pill.is-run {
+  color: var(--blue);
+  background: color-mix(in srgb, var(--blue) 14%, transparent);
+}
+.si-wd-state-pill.is-idle {
+  color: var(--muted);
+  background: color-mix(in srgb, var(--muted) 13%, transparent);
+}
+.si-wd-signin-main {
+  margin: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+}
+.si-wd-signin-main strong {
+  font-size: clamp(22px, 4.4cqi, 30px);
+  font-weight: 760;
+  letter-spacing: -0.02em;
+  line-height: 1.05;
+  color: var(--text);
+}
+.si-wd-signin-main span {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.si-wd-bar {
+  display: flex;
+  gap: 2px;
+  height: 6px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--track) 80%, transparent);
+}
+.si-wd-bar span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  min-width: 2px;
+}
+.seg-ok {
+  background: var(--green);
+}
+.seg-login {
+  background: var(--orange);
+}
+.seg-fail {
+  background: var(--red);
+}
+.seg-idle {
+  background: color-mix(in srgb, var(--muted) 55%, transparent);
+}
+.si-wd-legend {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px 8px;
+}
+.si-wd-legend li {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.si-wd-legend i {
+  width: 6px;
+  height: 6px;
+  border-radius: 2px;
+  flex: none;
+}
+.si-wd-legend b {
+  margin-left: auto;
+  color: var(--text);
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.si-wd-signin-msg {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  font-size: 10.5px;
+  color: var(--muted);
+  line-height: 1.35;
+}
+.si-wd-signin-msg span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.si-wd-signin-msg time {
+  font-variant-numeric: tabular-nums;
+}
+.si-wd-signin-msg em {
+  font-style: normal;
+  color: var(--orange);
+  font-weight: 600;
+}
+.si-wd-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  padding-top: 9px;
+  border-top: 1px solid color-mix(in srgb, var(--sep) 55%, transparent);
+}
+.si-wd-alerts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+.si-wd-foot-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.si-wd-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  color: var(--text);
+  background: color-mix(in srgb, var(--orange) 10%, transparent);
+  white-space: nowrap;
+}
+.si-wd-chip b {
+  color: var(--orange);
+  font-weight: 700;
+}
+.si-wd-chip.is-more {
+  color: var(--muted);
+  background: color-mix(in srgb, var(--muted) 10%, transparent);
+}
+.si-wd-chip.is-ok {
+  color: var(--green);
+  background: color-mix(in srgb, var(--green) 11%, transparent);
+}
+.si-wd-updated {
+  font-size: 10.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  flex: none;
+}
+@container siwidget (max-width: 760px) {
+  .si-wd-body {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .si-wd-hero {
+    grid-column: 1 / -1;
+  }
+  .si-wd-kpis {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@container siwidget (max-width: 520px) {
+  .si-wd-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .si-wd-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .si-wd-foot {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 6px;
+  }
+}
+@container siwidget (max-width: 360px) {
+  .si-wd-head {
+    flex-wrap: wrap;
+  }
+  .si-wd-chart {
+    gap: 3px;
+  }
+  .si-wd-bars {
+    height: 44px;
+  }
 }
 /* 宿主 plain 主题会统一取消模糊，仅在插件面板内恢复。 */
 @supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
@@ -1109,4 +1683,113 @@
 .si-refresh-note {
   margin: 0 0 8px;
   font-size: 12px;
+}
+
+/* MoviePilot App 内嵌仪表盘（Android 插件壳 surface=dashboard）：
+   透明融合原生卡片，去掉网页卡片外框，并按手机宽度压缩高度以落在宿主 640dp 上限内。 */
+.si-root.si-widget[data-host='app'] {
+  position: static;
+  inset: auto;
+  overflow: visible;
+  border-radius: 0;
+  background: transparent;
+  overscroll-behavior: auto;
+}
+.si-root.si-widget[data-host='app'] .si-wd-card {
+  padding: 2px 0 4px;
+  gap: 9px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
+}
+.si-root.si-widget[data-host='app'] .si-wd-card::before {
+  display: none;
+}
+.si-root.si-widget[data-host='app'] .si-wd-title h2 {
+  display: none;
+}
+.si-root.si-widget[data-host='app'] .si-wd-title p {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.si-root.si-widget[data-host='app'] .si-wd-refresh {
+  height: 36px;
+  padding: 0 13px;
+  font-size: 12.5px;
+}
+.si-root.si-widget[data-host='app'] .si-wd-pill {
+  height: 26px;
+  font-size: 12px;
+}
+@container siwidget (max-width: 640px) {
+  .si-root.si-widget[data-host='app'] .si-wd-body {
+    gap: 8px;
+  }
+  .si-root.si-widget[data-host='app'] .si-wd-hero {
+    gap: 4px;
+    padding: 9px 10px 7px;
+  }
+  .si-root.si-widget[data-host='app'] .si-wd-net strong,
+  .si-root.si-widget[data-host='app'] .si-wd-signin-main strong {
+    font-size: 24px;
+  }
+  .si-root.si-widget[data-host='app'] .si-wd-bars {
+    height: 38px;
+  }
+  .si-root.si-widget[data-host='app'] .si-wd-kpis {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .si-root.si-widget[data-host='app'] .si-wd-kpi {
+    padding: 6px 8px;
+  }
+  .si-root.si-widget[data-host='app'] .si-wd-kpi-label {
+    font-size: 10.5px;
+  }
+  .si-root.si-widget[data-host='app'] .si-wd-kpi strong {
+    font-size: 13.5px;
+  }
+  /* 一行三个时按：累计上传、累计下载、综合分享率、做种数、做种体积、魔力值 */
+  .si-root.si-widget[data-host='app'] .si-wd-kpi[data-key='ratio'] {
+    order: 3;
+  }
+  .si-root.si-widget[data-host='app'] .si-wd-kpi[data-key='seeding'] {
+    order: 4;
+  }
+  .si-root.si-widget[data-host='app'] .si-wd-kpi[data-key='size'] {
+    order: 5;
+  }
+  .si-root.si-widget[data-host='app'] .si-wd-kpi[data-key='bonus'] {
+    order: 6;
+  }
+  .si-root.si-widget[data-host='app'] .si-wd-signin {
+    gap: 5px;
+    padding: 9px 10px 7px;
+  }
+  .si-root.si-widget[data-host='app'] .si-wd-foot {
+    gap: 5px;
+    padding-top: 6px;
+  }
+}
+@container siwidget (max-width: 260px) {
+  .si-root.si-widget[data-host='app'] .si-wd-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .si-root.si-widget[data-host='app'] .si-wd-kpi[data-key] {
+    order: 0;
+  }
+}
+@container siwidget (max-width: 360px) {
+  .si-root.si-widget[data-host='app'] .si-wd-refresh {
+    width: 36px;
+    padding: 0;
+    justify-content: center;
+  }
+  .si-root.si-widget[data-host='app'] .si-wd-refresh span {
+    display: none;
+  }
 }

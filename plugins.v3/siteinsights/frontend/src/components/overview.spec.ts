@@ -955,9 +955,10 @@ describe('站点总览', () => {
     });
     try {
       await flushPromises();
-      expect(widget.text()).toContain('各站最近更新日 · 净上传 +10 B');
-      expect(widget.text()).toContain('↑ 15 B');
-      expect(widget.text()).toContain('↓ 5 B');
+      expect(widget.text()).toContain('今日净上传');
+      expect(widget.text()).toContain('+6 B');
+      expect(widget.text()).toContain('↑ 10 B');
+      expect(widget.text()).toContain('↓ 4 B');
     } finally {
       widget.unmount();
     }
