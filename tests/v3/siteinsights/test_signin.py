@@ -12,7 +12,7 @@ from app.plugins.siteinsights.signin.result import SiteResult
 
 def test_signin_handlers_load_and_match():
     handlers = runner._handlers()
-    assert len(handlers) == 24
+    assert len(handlers) == 25
     for url in (
         "https://www.open.cd/",
         "https://sunnypt.top/",
@@ -20,6 +20,7 @@ def test_signin_handlers_load_and_match():
         "https://kp.m-team.cc/",
         "https://u2.dmhy.org/",
         "https://www.pttime.org/",
+        "https://dstudio.me/",
     ):
         assert runner._build_handler(url) is not None, url
 
