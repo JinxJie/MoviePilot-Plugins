@@ -847,7 +847,7 @@ function removeMetric(k: Tile) {
                   type="text"
                   autocomplete="off"
                   maxlength="160"
-                  placeholder="留空随机，或 2.3/9-23、0 9 * * *"
+                  placeholder="留空随机，如 2.3/9-23"
               /></label>
               <p class="si-muted">
                 支持 5 位 cron 表达式、间隔小时（如 2.3/9-23 表示 9–23 点之间每 2.3
@@ -1138,7 +1138,7 @@ function removeMetric(k: Tile) {
               </svg>
             </div>
             <div>
-              <h2>异常阈值</h2>
+              <h2>判定条件</h2>
               <p>设为 0 关闭对应检查。</p>
             </div>
           </div>

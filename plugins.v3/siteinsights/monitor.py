@@ -265,10 +265,25 @@ def _name_keys(value: Any) -> set[str]:
     return {key for key in keys if key}
 
 
+_SECOND_LEVEL_LABELS = {"co", "com", "net", "org", "gov", "edu", "ac"}
+
+
+def _core_label(host: Any) -> str:
+    """取主域名的核心标签（去子域与公共后缀），如 pt.agsvpt.cn → agsvpt。"""
+    labels = [part for part in normalize_host(host).split(".") if part]
+    if len(labels) < 2:
+        return ""
+    labels = labels[:-1]
+    if len(labels) > 1 and labels[-1] in _SECOND_LEVEL_LABELS:
+        labels = labels[:-1]
+    core = labels[-1] if labels else ""
+    return core if len(core) >= 4 else ""
+
+
 def match_site(
     host: str, name: str, index: dict[str, MonitorSite], by_name: dict[str, MonitorSite]
 ) -> MonitorSite | None:
-    """按域名（精确/后缀）优先、名称兜底匹配站点。"""
+    """按域名（精确/后缀/主域标签）优先、名称兜底匹配站点。"""
     key = normalize_host(host)
     if key:
         direct = index.get(key)
@@ -285,6 +300,12 @@ def match_site(
                 best = (len(candidate), record)
         if best is not None:
             return best[1]
+        # 主域标签匹配（agsvpt.com ↔ pt.agsvpt.cn）：域名主体一致但子域或后缀不同。
+        label = _core_label(key)
+        if label:
+            for candidate, record in index.items():
+                if _core_label(candidate) == label:
+                    return record
     for alias in _name_keys(name):
         record = by_name.get(alias)
         if record is not None:

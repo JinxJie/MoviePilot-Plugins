@@ -13,6 +13,11 @@ const props = withDefaults(
   { sites: () => [], privacy: false, scroll: false },
 );
 const siteMap = computed(() => new Map(props.sites.map((site) => [site.id, site])));
+function extraLogin(row: SigninRowView): string {
+  const status = row.login?.status?.trim() ?? '';
+  if (!row.signin || !status || row.message.includes(status)) return '';
+  return status;
+}
 </script>
 <template>
   <div class="si-signin-list" :class="{ 'si-signin-scroll': scroll }">
@@ -27,10 +32,10 @@ const siteMap = computed(() => new Map(props.sites.map((site) => [site.id, site]
       </span>
       <span class="si-signin-result" :class="row.state">
         <i class="si-signin-dot" />
-        <span class="si-signin-result-text">{{ row.message }}</span>
+        <span class="si-signin-result-text" :title="row.message">{{ row.message }}</span>
       </span>
-      <span v-if="row.signin && row.login" class="si-signin-sub">
-        登录：{{ row.login.status }}
+      <span v-if="extraLogin(row)" class="si-signin-sub" :title="`登录：${extraLogin(row)}`">
+        登录：{{ extraLogin(row) }}
       </span>
     </div>
     <p v-if="!rows.length" class="si-muted si-signin-empty">暂无签到结果</p>
@@ -132,8 +137,24 @@ const siteMap = computed(() => new Map(props.sites.map((site) => [site.id, site]
   .si-signin-site {
     flex: 1 1 100%;
   }
+  .si-signin-result {
+    align-items: flex-start;
+  }
+  .si-signin-dot {
+    margin-top: 5px;
+  }
+  .si-signin-result-text {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    line-height: 1.45;
+  }
   .si-signin-sub {
     flex: 1 1 100%;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    line-height: 1.45;
   }
 }
 </style>

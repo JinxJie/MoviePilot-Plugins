@@ -39,6 +39,7 @@ import Trend from './Trend.vue';
 import SharePanel from './SharePanel.vue';
 import SiteStatus from './SiteStatus.vue';
 import InsightCard from './InsightCard.vue';
+import AnniversaryStrip from './AnniversaryStrip.vue';
 import LimitRules from './LimitRules.vue';
 import SiteRuleExcerpts from './SiteRuleExcerpts.vue';
 import RetentionDetail from './RetentionDetail.vue';
@@ -51,6 +52,7 @@ const ConfigPage = defineAsyncComponent(() => import('./Config.vue'));
 const LevelDialog = defineAsyncComponent(() => import('./LevelDialog.vue'));
 const LimitRulesDialog = defineAsyncComponent(() => import('./LimitRulesDialog.vue'));
 const InsightDialog = defineAsyncComponent(() => import('./InsightDialog.vue'));
+const AnniversaryDialog = defineAsyncComponent(() => import('./AnniversaryDialog.vue'));
 const StatusDialog = defineAsyncComponent(() => import('./StatusDialog.vue'));
 const ShareDialog = defineAsyncComponent(() => import('./ShareDialog.vue'));
 const RankingDialog = defineAsyncComponent(() => import('./RankingDialog.vue'));
@@ -95,6 +97,7 @@ const rankBy = ref<Metric>('up'),
   shareDialog = ref(false),
   statusDialog = ref(false),
   insightDialog = ref(false),
+  anniversaryDialog = ref(false),
   limitDialog = ref(false),
   levelId = ref(''),
   period = ref(7),
@@ -305,6 +308,7 @@ function navigate(tab: string, id = '') {
   shareDialog.value = false;
   statusDialog.value = false;
   insightDialog.value = false;
+  anniversaryDialog.value = false;
   limitDialog.value = false;
   levelId.value = '';
   editing.value = false;
@@ -385,6 +389,7 @@ const dialogOpen = computed(
     shareDialog.value ||
     statusDialog.value ||
     insightDialog.value ||
+    anniversaryDialog.value ||
     limitDialog.value ||
     !!levelId.value,
 );
@@ -433,6 +438,7 @@ onDeactivated(() => {
   shareDialog.value = false;
   statusDialog.value = false;
   insightDialog.value = false;
+  anniversaryDialog.value = false;
   limitDialog.value = false;
   levelId.value = '';
   if (loading.value || saving.value || detail.value?.working) requestRefresh();
@@ -448,6 +454,7 @@ onBeforeUnmount(() => {
   shareDialog.value = false;
   statusDialog.value = false;
   insightDialog.value = false;
+  anniversaryDialog.value = false;
   limitDialog.value = false;
   levelId.value = '';
   root.value?.classList.remove('si-dialog-open');
@@ -654,6 +661,13 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
                 :busy="saving || loading"
                 @refresh="requestRefresh"
               />
+              <AnniversaryStrip
+                v-if="!site && config.monitor_enabled"
+                :sites="data.sites"
+                :today="today"
+                @open="open"
+                @more="anniversaryDialog = true"
+              />
               <InsightCard
                 v-if="!site && (insight || issues.length)"
                 :insight="insight"
@@ -799,6 +813,13 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
       :issues="issues"
       @open="open"
       @close="insightDialog = false"
+    />
+    <AnniversaryDialog
+      v-if="anniversaryDialog && !site"
+      :sites="data.sites"
+      :today="today"
+      @open="open"
+      @close="anniversaryDialog = false"
     />
     <LimitRulesDialog
       v-if="limitDialog && !site"

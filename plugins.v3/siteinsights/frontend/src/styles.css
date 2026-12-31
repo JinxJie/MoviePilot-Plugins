@@ -2313,3 +2313,641 @@
 .si-monitor-status p {
   margin: 0;
 }
+
+/* ───────── 站庆时间 × 站点状态（总览横条 / 全部弹窗 / 宿主仪表盘条带） ───────── */
+.si-anniv-st {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  background: color-mix(in srgb, var(--muted) 12%, transparent);
+  color: var(--muted);
+}
+.si-anniv-st i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+.si-anniv-st.is-ok {
+  color: var(--green);
+  background: color-mix(in srgb, var(--green) 12%, transparent);
+}
+.si-anniv-st.is-closed {
+  color: var(--muted);
+  background: color-mix(in srgb, var(--muted) 15%, transparent);
+}
+.si-anniv-st.is-critical {
+  color: var(--red);
+  background: color-mix(in srgb, var(--red) 12%, transparent);
+}
+.si-anniv-st.is-unknown {
+  color: var(--orange);
+  background: color-mix(in srgb, var(--orange) 12%, transparent);
+}
+.si-anniv-st.is-plain {
+  color: var(--muted);
+  background: color-mix(in srgb, var(--muted) 12%, transparent);
+}
+.si-anniv {
+  display: grid;
+  gap: 12px;
+  background-image: linear-gradient(
+    120deg,
+    color-mix(in srgb, var(--orange) 7%, transparent),
+    transparent 46%
+  );
+}
+.si-anniv-head {
+  flex-wrap: wrap;
+  gap: 10px 12px;
+  min-width: 0;
+}
+.si-anniv-heading {
+  display: flex;
+  align-items: baseline;
+  gap: 9px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.si-anniv-heading .si-heading {
+  margin: 0;
+}
+.si-anniv-side {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.si-anniv-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex: none;
+  margin-left: 4px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--blue);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 550;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.si-anniv-more svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.si-anniv-track {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 2px 2px 6px;
+  scrollbar-width: thin;
+  scroll-snap-type: x proximity;
+}
+.si-anniv-track::-webkit-scrollbar {
+  height: 6px;
+}
+.si-anniv-track::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--muted) 34%, transparent);
+}
+.si-anniv-chip {
+  flex: 0 0 178px;
+  display: grid;
+  gap: 7px;
+  padding: 11px 12px 10px;
+  border-radius: 15px;
+  border: 1px solid color-mix(in srgb, var(--sep) 78%, transparent);
+  background: color-mix(in srgb, var(--card) 62%, transparent);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  scroll-snap-align: start;
+  min-width: 0;
+  cursor: pointer;
+  transition:
+    border-color 0.16s,
+    transform 0.16s;
+}
+.si-anniv-chip:hover {
+  border-color: color-mix(in srgb, var(--blue) 26%, var(--sep));
+  transform: translateY(-1px);
+}
+.si-anniv-chip-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.si-anniv-chip-top .si-icon {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+.si-anniv-chip-top b {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 650;
+}
+.si-anniv-chip-top .si-anniv-st {
+  height: 20px;
+  padding: 0 6px;
+  gap: 4px;
+  font-size: 10.5px;
+  flex: none;
+}
+.si-anniv-chip-mid {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+.si-anniv-chip-mid strong {
+  font-size: 23px;
+  line-height: 1.1;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+.si-anniv-chip-bot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.si-anniv-chip-bot i {
+  width: 1px;
+  height: 9px;
+  background: color-mix(in srgb, var(--muted) 40%, transparent);
+}
+.si-anniv-chip.is-next {
+  border-color: color-mix(in srgb, var(--green) 38%, transparent);
+  background: radial-gradient(
+      120% 130% at 100% 0%,
+      color-mix(in srgb, var(--green) 16%, transparent),
+      transparent 62%
+    ),
+    color-mix(in srgb, var(--card) 78%, transparent);
+  box-shadow: 0 8px 20px color-mix(in srgb, var(--green) 12%, transparent);
+}
+.si-anniv-chip.is-next .si-anniv-chip-mid strong {
+  color: var(--green);
+}
+.si-anniv-chip.is-next .si-anniv-chip-bot {
+  color: color-mix(in srgb, var(--green) 72%, var(--muted));
+}
+.si-anniv-end {
+  flex: 0 0 132px;
+  align-items: center;
+  justify-content: center;
+  display: flex;
+  border-style: dashed;
+  color: var(--blue);
+  font-size: 12.5px;
+  font-weight: 600;
+  background: transparent;
+}
+
+/* 全部站点弹窗 */
+.si-anniv-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  flex: 1 1 auto;
+}
+.si-anniv-dialog-tools {
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  font-size: 12px;
+}
+.si-anniv-dialog-tools input {
+  width: min(240px, 100%);
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--sep) 82%, transparent);
+  background: color-mix(in srgb, var(--card) 62%, transparent);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+.si-anniv-table {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1 1 auto;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--sep) 74%, transparent);
+  background: color-mix(in srgb, var(--card) 40%, transparent);
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.si-anniv-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) 116px 116px 96px 92px;
+  align-items: center;
+  gap: 10px;
+  flex: 0 0 auto;
+  width: 100%;
+  min-height: 46px;
+  padding: 6px 12px;
+  border: 0;
+  border-top: 1px solid color-mix(in srgb, var(--sep) 62%, transparent);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  min-width: 0;
+  cursor: pointer;
+  transition: background 0.16s;
+}
+.si-anniv-row--head,
+.si-anniv-row--head:hover {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  min-height: 32px;
+  border-top: 0;
+  background: color-mix(in srgb, var(--card) 88%, var(--track));
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: default;
+}
+.si-anniv-row:not(.si-anniv-row--head):hover {
+  background: color-mix(in srgb, var(--teal) 5%, transparent);
+}
+.si-anniv-site {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.si-anniv-site .si-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  font-size: 12px;
+}
+.si-anniv-site b {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 650;
+}
+.si-anniv-row:hover .si-anniv-site b {
+  color: var(--blue);
+}
+.si-anniv-type {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--muted) 10%, transparent);
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+  flex: none;
+}
+.si-anniv-date {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.si-anniv-days {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  white-space: nowrap;
+}
+.si-anniv-days b {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--orange);
+  font-variant-numeric: tabular-nums;
+}
+.si-anniv-days.is-today b {
+  color: var(--green);
+}
+.si-anniv-days small {
+  color: var(--muted);
+  font-size: 11px;
+}
+.si-anniv-years {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.si-anniv-row.is-next {
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--green) 8%, transparent),
+    transparent 62%
+  );
+}
+.si-anniv-row.is-next .si-anniv-days b {
+  color: var(--green);
+}
+.si-anniv-row.is-muted {
+  opacity: 0.62;
+}
+.si-anniv-row.is-muted .si-anniv-date,
+.si-anniv-row.is-muted .si-anniv-years,
+.si-anniv-row.is-muted .si-anniv-days b {
+  color: var(--muted);
+}
+.si-anniv-empty {
+  padding: 18px 12px;
+  text-align: center;
+}
+@media (max-width: 640px) {
+  .si-anniv-table {
+    border: 0;
+    background: transparent;
+  }
+  .si-anniv-row--head {
+    display: none;
+  }
+  .si-anniv-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      'site status'
+      'date days';
+    gap: 4px 8px;
+    padding: 9px 6px;
+    min-height: 0;
+    border-radius: 12px;
+  }
+  .si-anniv-site {
+    grid-area: site;
+  }
+  .si-anniv-row > .si-anniv-st {
+    grid-area: status;
+    justify-self: end;
+  }
+  .si-anniv-date {
+    grid-area: date;
+    color: var(--muted);
+    font-size: 11.5px;
+  }
+  .si-anniv-days {
+    grid-area: days;
+    justify-self: end;
+  }
+  .si-anniv-years {
+    grid-area: date;
+    justify-self: end;
+    display: block;
+    font-size: 11px;
+  }
+}
+
+@container insights (max-width: 560px) {
+  .si-anniv {
+    padding: 15px 14px;
+  }
+  .si-anniv-side .si-anniv-more {
+    display: none;
+  }
+  .si-anniv-track {
+    margin: 0 -2px;
+  }
+  .si-anniv-chip {
+    flex-basis: 180px;
+  }
+}
+@container insights (max-width: 365px) {
+  .si-anniv {
+    padding: 14px 12px;
+  }
+  .si-anniv-heading {
+    gap: 6px;
+  }
+  .si-anniv-side {
+    gap: 5px;
+  }
+  .si-anniv-side .si-anniv-st {
+    height: 20px;
+    padding: 0 6px;
+    font-size: 10.5px;
+  }
+  .si-anniv-chip {
+    flex-basis: 168px;
+    padding: 10px 10px 9px;
+  }
+  .si-anniv-chip-top {
+    gap: 6px;
+  }
+  .si-anniv-chip-top b {
+    font-size: 12.5px;
+  }
+  .si-anniv-chip-mid strong {
+    font-size: 21px;
+  }
+}
+
+/* 宿主仪表盘条带 */
+.si-wd-anniv {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+  padding: 7px 10px;
+  border-radius: 11px;
+  border: 1px solid color-mix(in srgb, var(--sep) 58%, transparent);
+  background: color-mix(in srgb, var(--track) 26%, transparent);
+}
+.si-wd-anniv-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.si-wd-anniv-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.si-wd-anniv-title::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--orange);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--orange) 16%, transparent);
+}
+.si-wd-anniv-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px 0 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--card) 78%, transparent);
+  border: 1px solid color-mix(in srgb, var(--sep) 62%, transparent);
+  font-size: 11px;
+  color: var(--text);
+  white-space: nowrap;
+}
+.si-wd-anniv-chip .si-icon {
+  width: 16px;
+  height: 16px;
+  border-radius: 5px;
+  font-size: 9px;
+}
+.si-wd-anniv-chip b {
+  font-weight: 650;
+}
+.si-wd-anniv-chip em {
+  font-style: normal;
+  font-weight: 700;
+  color: var(--orange);
+  font-variant-numeric: tabular-nums;
+}
+.si-wd-anniv-chip.is-next {
+  border-color: color-mix(in srgb, var(--green) 34%, transparent);
+  background: color-mix(in srgb, var(--green) 9%, var(--card));
+}
+.si-wd-anniv-chip.is-next em {
+  color: var(--green);
+}
+.si-wd-anniv-status {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.si-wd-anniv-status .si-anniv-st {
+  height: 20px;
+  padding: 0 7px;
+  font-size: 10.5px;
+}
+@container siwidget (max-width: 520px) {
+  .si-wd-anniv {
+    padding: 5px 8px;
+    gap: 4px 6px;
+  }
+  .si-wd-anniv-left,
+  .si-wd-anniv-status {
+    flex-wrap: nowrap;
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .si-wd-anniv-left::-webkit-scrollbar,
+  .si-wd-anniv-status::-webkit-scrollbar {
+    display: none;
+  }
+  .si-wd-anniv-chip {
+    flex: none;
+    height: 21px;
+    padding: 0 7px 0 3px;
+    font-size: 10.5px;
+  }
+}
+@container siwidget (max-width: 360px) {
+  .si-wd-anniv-status .si-anniv-st {
+    height: 19px;
+    padding: 0 6px;
+    font-size: 10px;
+  }
+}
+
+/* MoviePilot App 插件壳：工作台横条与仪表盘条带紧凑化 */
+.si-root[data-host='app'] .si-anniv {
+  gap: 10px;
+  padding: 14px 12px 12px;
+  border-radius: 16px;
+}
+.si-root[data-host='app'] .si-anniv-head {
+  gap: 8px 10px;
+}
+.si-root[data-host='app'] .si-anniv-heading .si-heading {
+  font-size: 17px;
+}
+.si-root[data-host='app'] .si-anniv-chip {
+  flex-basis: 176px;
+  padding: 10px 11px 9px;
+}
+.si-root[data-host='app'] .si-anniv-more {
+  min-height: 40px;
+  padding: 0 4px;
+}
+.si-root.si-widget[data-host='app'] .si-wd-anniv {
+  padding: 5px 8px;
+  gap: 5px 8px;
+  border-radius: 10px;
+}
+.si-root.si-widget[data-host='app'] .si-wd-anniv-chip {
+  height: 22px;
+  font-size: 10.5px;
+}
+.si-root.si-widget[data-host='app'] .si-wd-anniv-status .si-anniv-st {
+  height: 19px;
+  padding: 0 6px;
+  font-size: 10px;
+}
+@container siwidget (max-width: 520px) {
+  .si-root.si-widget[data-host='app'] .si-wd-anniv {
+    padding: 4px 7px;
+    gap: 4px 6px;
+  }
+  .si-root.si-widget[data-host='app'] .si-wd-anniv-left,
+  .si-root.si-widget[data-host='app'] .si-wd-anniv-status {
+    flex-wrap: nowrap;
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .si-root.si-widget[data-host='app'] .si-wd-anniv-left::-webkit-scrollbar,
+  .si-root.si-widget[data-host='app'] .si-wd-anniv-status::-webkit-scrollbar {
+    display: none;
+  }
+  .si-root.si-widget[data-host='app'] .si-wd-anniv-left {
+    gap: 6px;
+  }
+  .si-root.si-widget[data-host='app'] .si-wd-anniv-status {
+    gap: 4px;
+  }
+  .si-root.si-widget[data-host='app'] .si-wd-anniv-chip {
+    flex: none;
+    height: 21px;
+    padding: 0 6px 0 3px;
+    font-size: 10px;
+  }
+}

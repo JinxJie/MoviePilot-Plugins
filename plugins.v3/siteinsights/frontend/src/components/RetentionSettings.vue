@@ -194,7 +194,6 @@ defineExpose({ collect });
 </script>
 <template>
   <section class="si-card si-retention-settings">
-    <h2 class="si-heading">站点保号</h2>
     <label class="si-line"
       >启用保号<input v-model="enabled" name="retention" type="checkbox"
     /></label>

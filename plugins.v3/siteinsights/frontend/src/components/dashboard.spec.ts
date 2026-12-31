@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils';
 import { describe, expect, it, vi } from 'vitest';
-import { settings, type SigninHistory, type Site } from '../model';
+import { settings, type MonitorSite, type SigninHistory, type Site } from '../model';
 import Dashboard from './Dashboard.vue';
 
 const today = '2026-12-30';
@@ -290,6 +290,62 @@ describe('站点数仓仪表盘', () => {
       expect(broken.get.mock.calls.length).toBeGreaterThan(calls);
     } finally {
       failed.unmount();
+    }
+  });
+
+  it('显示由近至远的站庆条带与站点状态汇总，位于页脚上方', async () => {
+    const monitor = (
+      name: string,
+      open: string,
+      extra: Partial<MonitorSite> = {},
+    ): MonitorSite => ({
+      name,
+      domain: `${name}.example`,
+      aliases: [],
+      status: 'healthy',
+      status_text: '运行中',
+      site_type: '内站',
+      year: open.slice(0, 4),
+      open_time: open,
+      close_time: '',
+      duration_text: '',
+      anniversary_text: '',
+      ...extra,
+    });
+    const { props } = host({
+      sites: [
+        { ...siteA, name: '猫站', monitor: monitor('猫站', '2019-01-01') },
+        {
+          ...siteB,
+          name: '高清视界',
+          monitor: monitor('高清视界', '2015-01-27'),
+        },
+        {
+          ...siteA,
+          id: '3',
+          name: '蝴蝶',
+          monitor: monitor('蝴蝶', '2009-03-13', { status: 'closed', status_text: '已关站' }),
+        },
+      ],
+    });
+    const w = mount(Dashboard, { props });
+    try {
+      await flushPromises();
+      const strip = w.get('.si-wd-anniv');
+      expect(strip.find('.si-wd-anniv-title').text()).toBe('站庆时间');
+      expect(w.findAll('.si-wd-anniv-chip').map((node) => node.text())).toEqual([
+        '猫站2天',
+        '高清视界28天',
+      ]);
+      expect(w.findAll('.si-wd-anniv-status .si-anniv-st').map((node) => node.text())).toEqual([
+        '运行中 2',
+        '已关站 1',
+      ]);
+      const card = w.get('.si-wd-card');
+      const order = [...card.element.children].map((el) => el.className);
+      expect(order.indexOf('si-wd-anniv')).toBeLessThan(order.indexOf('si-wd-foot'));
+    } finally {
+      w.unmount();
     }
   });
 });

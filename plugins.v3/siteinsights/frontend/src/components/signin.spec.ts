@@ -55,11 +55,11 @@ const history = {
   login_sites: [],
 };
 
-function mountPanel() {
+function mountPanel(data: unknown = history) {
   const get = vi.fn(async (path: string) =>
-    path.includes('/signin/status') ? history.status : history,
+    path.includes('/signin/status') ? (data as typeof history).status : data,
   );
-  const post = vi.fn(async () => ({ ...history.status, running: false }));
+  const post = vi.fn(async () => ({ ...(data as typeof history).status, running: false }));
   const w = mount(SigninPanel, {
     props: {
       api: { get, put: vi.fn(), post },
@@ -94,6 +94,67 @@ describe('自动签到页签', () => {
         mode: 'signin',
         clean: false,
       });
+    } finally {
+      w.unmount();
+    }
+  });
+  it('签到结果已含登录状态时不重复右侧登录列，独立登录失败仍展示', async () => {
+    const signinRecord = history.sites[0].signin[0];
+    const loginRecord = {
+      site_id: '1',
+      site: '海湾',
+      date: today,
+      label: '12月18日',
+      type: '登录',
+      status: '模拟登录失败，Cookie已失效',
+      success: false,
+      logged_in: false,
+    };
+    const dup = {
+      ...history,
+      sites: [
+        {
+          site_id: '1',
+          site: '海湾',
+          signin: [
+            {
+              ...signinRecord,
+              status: '签到失败：未识别到登录状态；模拟登录失败，Cookie已失效',
+              success: false,
+              logged_in: false,
+            },
+          ],
+          login: [loginRecord],
+        },
+        {
+          site_id: '2',
+          site: '森林',
+          signin: [
+            {
+              ...signinRecord,
+              site_id: '2',
+              site: '森林',
+              status: '签到成功，获得 5 魔力',
+              success: true,
+              logged_in: true,
+            },
+          ],
+          login: [{ ...loginRecord, site_id: '2', site: '森林' }],
+        },
+      ],
+      summary: { total: 2, success: 1, login_only: 0, failed: 1, retry: 1, login_success: 0 },
+    };
+    const { w } = mountPanel(dup);
+    try {
+      await flushPromises();
+      const rows = w.findAll('.si-signin-row');
+      expect(rows).toHaveLength(2);
+      expect(rows[0].find('.si-signin-result-text').attributes('title')).toContain('Cookie已失效');
+      expect(rows[0].find('.si-signin-sub').exists()).toBe(false);
+      expect(rows[1].find('.si-signin-sub').text()).toBe('登录：模拟登录失败，Cookie已失效');
+      expect(rows[1].find('.si-signin-sub').attributes('title')).toBe(
+        '登录：模拟登录失败，Cookie已失效',
+      );
     } finally {
       w.unmount();
     }

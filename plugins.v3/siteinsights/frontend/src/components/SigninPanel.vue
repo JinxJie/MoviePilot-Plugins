@@ -642,6 +642,16 @@ onBeforeUnmount(stop);
   .si-signin-sub {
     flex: 1 1 100%;
     max-width: none;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    line-height: 1.45;
+  }
+  .si-signin-stat small {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    line-height: 1.45;
   }
   .si-signin-actions {
     width: 100%;

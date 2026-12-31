@@ -6,6 +6,8 @@ import {
   type Host,
   type SigninHistory,
   type Snapshot,
+  anniversaryRows,
+  anniversarySummary,
   settings,
   range,
   series,
@@ -16,6 +18,7 @@ import {
   payload,
 } from '../model';
 import { resolveTheme, useHostEnvironment } from '../hostEnv';
+import SiteIcon from './SiteIcon.vue';
 import '../styles.css';
 const props = defineProps<
   Host & {
@@ -57,6 +60,16 @@ const flow = computed(() => {
   return latestFlow(sites.value, today);
 });
 const attention = computed(() => sites.value.filter((s) => s.alerts.length).length);
+const annivRows = computed(() => anniversaryRows(sites.value, state.value.today));
+const annivSummary = computed(() => anniversarySummary(annivRows.value));
+const annivTop = computed(() =>
+  annivSummary.value.monitored ? annivRows.value.filter((row) => row.days != null).slice(0, 3) : [],
+);
+function annivDays(days: number) {
+  if (days === 0) return '今天';
+  if (days === 1) return '明天';
+  return `${days}天`;
+}
 const dateText = computed(() => {
   const today = state.value.today;
   return today.length >= 10 ? `${today.slice(5, 7)}月${today.slice(8, 10)}日` : today;
@@ -435,6 +448,38 @@ onBeforeUnmount(() => epoch++);
             </p>
           </section>
         </div>
+
+        <section v-if="annivTop.length" class="si-wd-anniv" aria-label="站庆时间与站点状态">
+          <div class="si-wd-anniv-left">
+            <span class="si-wd-anniv-title">站庆时间</span>
+            <span
+              v-for="(row, i) in annivTop"
+              :key="row.site.id"
+              class="si-wd-anniv-chip"
+              :class="{ 'is-next': i === 0 }"
+              :title="`${row.site.name} · ${row.date} · 第 ${row.years} 周年 · ${row.statusText}`"
+            >
+              <SiteIcon :site="row.site" small />
+              <b>{{ row.site.name }}</b>
+              <em>{{ annivDays(row.days!) }}</em>
+            </span>
+          </div>
+          <div class="si-wd-anniv-status">
+            <span class="si-anniv-st is-ok"><i></i>运行中 {{ annivSummary.healthy }}</span>
+            <span v-if="annivSummary.critical" class="si-anniv-st is-critical"
+              ><i></i>故障中 {{ annivSummary.critical }}</span
+            >
+            <span v-if="annivSummary.unknown" class="si-anniv-st is-unknown"
+              ><i></i>状态未知 {{ annivSummary.unknown }}</span
+            >
+            <span v-if="annivSummary.closed" class="si-anniv-st is-closed"
+              ><i></i>已关站 {{ annivSummary.closed }}</span
+            >
+            <span v-if="annivSummary.unmatched" class="si-anniv-st is-plain"
+              ><i></i>未收录 {{ annivSummary.unmatched }}</span
+            >
+          </div>
+        </section>
 
         <footer class="si-wd-foot">
           <div class="si-wd-alerts">

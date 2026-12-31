@@ -685,6 +685,99 @@ export function monitorClosedDays(monitor: MonitorSite | null | undefined, today
   if (!close || !now || now.time < close.time) return null;
   return Math.round((now.time - close.time) / 86400000);
 }
+export type AnniversaryState = MonitorStatus | 'unmatched';
+export type AnniversaryRow = {
+  site: Site;
+  status: AnniversaryState;
+  statusText: string;
+  siteType: string;
+  days: number | null;
+  date: string;
+  years: number | null;
+};
+export type AnniversarySummary = {
+  total: number;
+  monitored: number;
+  healthy: number;
+  critical: number;
+  unknown: number;
+  closed: number;
+  unmatched: number;
+  withAnniversary: number;
+};
+const ANNIVERSARY_STATUS_TEXT: Record<AnniversaryState, string> = {
+  healthy: '运行中',
+  critical: '故障中',
+  closed: '已关站',
+  unknown: '状态未知',
+  unmatched: '监护未收录',
+};
+export function anniversaryYears(monitor: MonitorSite | null | undefined, today: string) {
+  const info = monitorAnniversary(monitor, today);
+  if (!monitor || !info) return null;
+  const open = dayParts(monitor.open_time);
+  const target = dayParts(info.date);
+  if (!open || !target) return null;
+  return Math.max(1, target.year - open.year);
+}
+export function anniversaryRows(sites: Site[], today: string): AnniversaryRow[] {
+  const rows = sites.map((site) => {
+    const monitor = site.monitor;
+    if (!monitor) {
+      return {
+        site,
+        status: 'unmatched' as const,
+        statusText: ANNIVERSARY_STATUS_TEXT.unmatched,
+        siteType: '',
+        days: null,
+        date: '',
+        years: null,
+      };
+    }
+    const info = monitorAnniversary(monitor, today);
+    return {
+      site,
+      status: monitor.status,
+      statusText: monitor.status_text || ANNIVERSARY_STATUS_TEXT[monitor.status],
+      siteType: monitor.site_type || '',
+      days: info ? info.days : null,
+      date: info ? info.date : '',
+      years: info ? anniversaryYears(monitor, today) : null,
+    };
+  });
+  return rows.sort((a, b) => {
+    if (a.days != null && b.days != null) {
+      return a.days - b.days || a.site.name.localeCompare(b.site.name, 'zh-CN');
+    }
+    if (a.days != null) return -1;
+    if (b.days != null) return 1;
+    const aUnmatched = a.status === 'unmatched' ? 1 : 0;
+    const bUnmatched = b.status === 'unmatched' ? 1 : 0;
+    if (aUnmatched !== bUnmatched) return aUnmatched - bUnmatched;
+    return a.site.name.localeCompare(b.site.name, 'zh-CN');
+  });
+}
+export function anniversarySummary(rows: AnniversaryRow[]): AnniversarySummary {
+  const summary: AnniversarySummary = {
+    total: rows.length,
+    monitored: 0,
+    healthy: 0,
+    critical: 0,
+    unknown: 0,
+    closed: 0,
+    unmatched: 0,
+    withAnniversary: 0,
+  };
+  for (const row of rows) {
+    if (row.status === 'unmatched') summary.unmatched += 1;
+    else {
+      summary.monitored += 1;
+      summary[row.status] += 1;
+    }
+    if (row.days != null) summary.withAnniversary += 1;
+  }
+  return summary;
+}
 export function totalPageAge(sites: Site[], today: string) {
   let earliest: { site: Site; day: string; label: string } | null = null;
   for (const site of sites) {

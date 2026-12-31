@@ -90,6 +90,33 @@ def test_match_site_by_domain_suffix_and_name():
     assert mon.match_site("unknown.example", "不存在", index, by_name) is None
 
 
+def test_match_site_by_core_domain_label():
+    agsv = mon.MonitorSite(
+        name="AGSV - 末日",
+        domain="pt.agsvpt.cn",
+        aliases=["pt.agsvpt.cn"],
+        status="healthy",
+        status_text="运行中",
+    )
+    other = mon.MonitorSite(
+        name="Other - 其他",
+        domain="pt.example.org",
+        aliases=["pt.example.org"],
+        status="healthy",
+        status_text="运行中",
+    )
+    sites = [agsv, other]
+    index = mon.build_index(sites)
+    by_name = mon.build_name_index(sites)
+    # agsvpt.com 与 pt.agsvpt.cn 子域与后缀不同，按主域标签兜底匹配。
+    assert mon.match_site("www.agsvpt.com", "AGSVPT", index, by_name) is agsv
+    assert mon.match_site("agsvpt.com", "AGSVPT", index, by_name) is agsv
+    assert mon.match_site("pt.agsvpt.cn", "AGSVPT", index, by_name) is agsv
+    # 主域标签过短或不同时不误匹配。
+    assert mon.match_site("ab.com", "未知", index, by_name) is None
+    assert mon.match_site("agsvptx.com", "未知", index, by_name) is None
+
+
 def test_snapshot_due_respects_interval():
     snap = mon.MonitorSnapshot(fetched_at="2026-12-30 08:00:00")
     assert not mon.snapshot_due(snap, 12, NOW)
