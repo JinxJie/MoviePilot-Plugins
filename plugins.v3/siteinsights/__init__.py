@@ -165,7 +165,8 @@ SNAPSHOT_WAIT_SECONDS = 120.0
 class SiteInsights(_PluginBase):
     plugin_name = "站点数仓"
     plugin_desc = (
-        "汇总 PT 站点流量、做种与分享率，查看趋势、贡献排行、定期报告和保号提醒。"
+        "PT 站点数据工作台：流量趋势、贡献排行、占比环图与限速规则，站点监护和站庆倒计时，"
+        "等级保号、自动签到、定期报告与仪表盘。"
     )
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/siteinsights.png?h=6264376a"
     plugin_version = "3.1.5"
