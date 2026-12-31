@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 import app.plugins.siteinsights as plugin
 from app.plugins.siteinsights import SiteInsights, notifications, redaction
+from app.plugins.siteinsights.reports import notice_len
 from app.plugins.siteinsights.signin.runner import _site_result
 from app.plugins.siteinsights.statistics import Site, Snapshot
 
@@ -20,6 +21,9 @@ def test_notification_types_are_declared_and_convertible(monkeypatch):
         "siteinsights_diagnose",
     ]
     assert all(item["sample_title"] and item["sample_text"] for item in types)
+    for item in types:
+        for line in [item["sample_title"], *item["sample_text"].splitlines()]:
+            assert notice_len(line) <= 14, (item["type"], line)
     assert SiteInsights.get_notification_types() == []
 
     class FakeType:

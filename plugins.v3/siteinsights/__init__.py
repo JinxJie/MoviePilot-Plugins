@@ -1152,7 +1152,11 @@ class SiteInsights(_PluginBase):
         cfg = self._cfg
         if getattr(self, "_stopped", True) or generation != self._generation:
             return
-        if not self.get_state() or not cfg.anniversary_notify or not cfg.monitor_enabled:
+        if (
+            not self.get_state()
+            or not cfg.anniversary_notify
+            or not cfg.monitor_enabled
+        ):
             return
         now = plugin_now()
         today = now.date()
@@ -1172,7 +1176,7 @@ class SiteInsights(_PluginBase):
         if not items:
             return
         body = "\n".join(anniversary_lines(items, cfg.anniversary_days))
-        title = f"🎂 站庆倒计时 {today:%m-%d}"
+        title = "🎂 站点数仓·站庆倒计时"
         event = f"siteinsights:anniversary:{today.isoformat()}"
         chunks = split_message(body)
         for index, chunk in enumerate(chunks, 1):
@@ -1423,7 +1427,7 @@ class SiteInsights(_PluginBase):
             )
             try:
                 self._deliver_notice(
-                    "【站点数仓·系统诊断】",
+                    "🩺 站点数仓·系统诊断",
                     message,
                     event,
                     "siteinsights_diagnose",
@@ -1511,8 +1515,10 @@ class SiteInsights(_PluginBase):
             if cfg.warn and warn_sites:
                 messages.append(
                     (
-                        f"⚠️ 站点异常 · {len(warn_sites)} 站",
-                        "\n".join(alert_lines(warn_sites)),
+                        "⚠️ 站点数仓·站点异常",
+                        "\n".join(
+                            [f"共 {len(warn_sites)} 站异常", *alert_lines(warn_sites)]
+                        ),
                         "siteinsights_alert",
                     )
                 )
@@ -3193,7 +3199,7 @@ class SiteInsights(_PluginBase):
             for _, group in sorted(entries, key=lambda item: item[0], reverse=True)
             for line in group
         )
-        title = f"🛡️ 保号提醒 {data.today[5:]}"
+        title = "🛡️ 站点数仓·保号提醒"
         chunks = split_message(body)
         event = (
             f"siteinsights:retention:{data.today}:"

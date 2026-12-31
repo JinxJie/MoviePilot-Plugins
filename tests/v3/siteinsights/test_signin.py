@@ -203,7 +203,7 @@ def test_signin_notification_is_concise(monkeypatch):
     runner.execute(instance, "signin", None, True, instance._generation)
     assert send.call_count == 1
     kwargs = send.call_args.kwargs
-    assert kwargs["title"] == "【站点数仓·自动签到】"
+    assert kwargs["title"] == "✅ 站点数仓·自动签到"
     text = kwargs["text"]
     lines = text.splitlines()
     assert lines[0] == "签到 成功1 失败1"

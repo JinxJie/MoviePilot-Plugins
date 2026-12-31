@@ -11,6 +11,7 @@ from app.sdk.config import settings
 from app.sdk.network import RequestUtils
 
 from .redaction import redact_sensitive_text
+from .reports import NOTICE_WIDTH, clip, notice_len, wrap_detail
 
 NETWORK_TARGETS: tuple[dict[str, Any], ...] = (
     {
@@ -198,6 +199,22 @@ def check_network_connectivity(
     return results
 
 
+def _diagnosis_lines(
+    title: str, failed: list[dict[str, Any]], fallback: str
+) -> list[str]:
+    lines = [f"{title}：{'异常' if failed else '正常'}"]
+    for item in failed:
+        detail = " ".join(str(item.get("detail") or "").split())
+        head = f"- {item.get('name') or fallback}"
+        row = f"{head}：{detail}" if detail else head
+        if notice_len(row) <= NOTICE_WIDTH:
+            lines.append(row)
+        else:
+            lines.append(clip(head, NOTICE_WIDTH))
+            lines.extend(wrap_detail(detail, indent="  "))
+    return lines
+
+
 def build_diagnosis_message(
     module_results: list[dict[str, Any]],
     network_results: list[dict[str, Any]],
@@ -208,19 +225,7 @@ def build_diagnosis_message(
     has_issue = bool(module_failed or network_failed)
     lines: list[str] = []
     if module_results:
-        lines.append(f"系统健康检查：{'异常' if module_failed else '正常'}")
-        for item in module_failed:
-            detail = str(item.get("detail") or "").strip()
-            lines.append(
-                f"- {item.get('name') or '未知模块'}"
-                + (f"：{detail}" if detail else "")
-            )
+        lines.extend(_diagnosis_lines("系统健康检查", module_failed, "未知模块"))
     if network_results:
-        lines.append(f"网络连通性测试：{'异常' if network_failed else '正常'}")
-        for item in network_failed:
-            detail = str(item.get("detail") or "").strip()
-            lines.append(
-                f"- {item.get('name') or '未知地址'}"
-                + (f"：{detail}" if detail else "")
-            )
+        lines.extend(_diagnosis_lines("网络连通性测试", network_failed, "未知地址"))
     return has_issue, redact_sensitive_text("\n".join(lines))

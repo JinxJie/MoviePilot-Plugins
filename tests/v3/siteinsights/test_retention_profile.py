@@ -663,7 +663,7 @@ def test_reminder_refreshes_profile_before_each_alert_and_dedups_same_day(monkey
     assert reads == ["1"]
     assert storage["retention-dates"]["private1"]["profile"] == "2026-11-17"
     text = instance.post_message.call_args.kwargs["text"]
-    assert "未保号" in text and "距上次动向已过 27 天" in text
+    assert "未保号" in text and "已过27天" in text
     job["func"](**job["func_kwargs"])
     assert reads == ["1", "1"]
     assert instance.post_message.call_count == 1

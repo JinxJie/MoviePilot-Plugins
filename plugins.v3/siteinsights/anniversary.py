@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Any
 
+from .reports import NOTICE_WIDTH, TRAFFIC_SEPARATOR, clip, notice_len
+
 
 @dataclass(frozen=True)
 class Anniversary:
@@ -81,13 +83,27 @@ def upcoming(sites: list[Any], today: date, within: int) -> list[Anniversary]:
 
 
 def notice_lines(items: list[Anniversary], within: int) -> list[str]:
-    """生成站庆倒计时通知正文行。"""
-    lines = [f"🎉 {within} 天内 {len(items)} 站将迎来站庆"]
-    for item in items:
-        when = "今天站庆" if item.days == 0 else f"还有 {item.days} 天"
-        lines.append(f"🎂 {item.name} · {when}")
-        detail = f"   开站 {item.open_time}"
-        if item.years > 0:
-            detail = f"   第 {item.years} 周年 · {detail.strip()}"
+    """生成站庆倒计时通知正文：每行不超过 14 个字符，按站分组展示。"""
+    lines = [f"🎉 未来{within}天·{len(items)}站站庆"]
+    for index, item in enumerate(items):
+        if index:
+            lines.append(TRAFFIC_SEPARATOR)
+        if item.days == 0:
+            when = "今天站庆"
+        elif item.days == 1:
+            when = "明天站庆"
+        else:
+            when = f"还有{item.days}天"
+        name = clip(item.name, 12)
+        head = f"🎂{name} · {when}"
+        if notice_len(head) <= NOTICE_WIDTH:
+            lines.append(head)
+        else:
+            lines.append(f"🎂{name}")
+            lines.append(f"   {when}")
+        date = item.date[5:] if len(item.date) >= 10 else item.date
+        detail = f"{date} · 第{item.years}周年" if item.years > 0 else date
         lines.append(detail)
+        if item.open_time:
+            lines.append(f"开站 {item.open_time}")
     return lines

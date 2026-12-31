@@ -101,8 +101,10 @@ def test_build_diagnosis_message_reports_only_failures():
         [{"name": "github.com", "ok": False, "detail": "HTTP 502"}],
     )
     assert ok is True
-    assert "系统健康检查：异常" in message and "下载器：连接失败" in message
-    assert "网络连通性测试：异常" in message and "github.com：HTTP 502" in message
+    assert "系统健康检查：异常" in message and "- 下载器：连接失败" in message
+    assert "网络连通性测试：异常" in message and "- github.com" in message
+    assert "  HTTP 502" in message
+    assert all(len(line) <= 14 for line in message.splitlines())
 
 
 def test_diagnosis_service_registration_and_notification(monkeypatch):
@@ -147,7 +149,7 @@ def test_diagnosis_service_registration_and_notification(monkeypatch):
     assert network_kwargs["proxies"] == "http://proxy.invalid:8080"
     assert deliver.call_count == 1
     args = deliver.call_args.args
-    assert args[0] == "【站点数仓·系统诊断】"
+    assert args[0] == "🩺 站点数仓·系统诊断"
     assert "系统健康检查：异常" in args[1]
     assert args[3] == "siteinsights_diagnose"
 

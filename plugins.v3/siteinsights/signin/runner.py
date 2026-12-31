@@ -587,7 +587,7 @@ def _notify(
     try:
         plugin.post_message(
             mtype=MessageType.Plugin,
-            title="【站点数仓·自动签到】",
+            title="✅ 站点数仓·自动签到",
             text=redact_sensitive_text("\n".join(lines)),
             **notice_type_kwargs("siteinsights_signin"),
         )

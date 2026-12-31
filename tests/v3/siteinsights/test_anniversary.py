@@ -4,6 +4,7 @@ from unittest.mock import Mock
 import app.plugins.siteinsights as plugin
 from app.plugins.siteinsights import SiteInsights, anniversary
 from app.plugins.siteinsights import monitor as mon
+from app.plugins.siteinsights.reports import notice_len
 from app.plugins.siteinsights.statistics import Site, Snapshot
 
 
@@ -64,10 +65,44 @@ def test_notice_lines_format_countdown_and_detail():
         7,
     )
     lines = anniversary.notice_lines(items, 7)
-    assert lines[0] == "🎉 7 天内 2 站将迎来站庆"
-    assert "🎂 熊猫高清 · 今天站庆" in lines
-    assert "   第 8 周年 · 开站 2018-12-30" in lines
-    assert "🎂 猫站 · 还有 2 天" in lines
+    assert lines == [
+        "🎉 未来7天·2站站庆",
+        "🎂熊猫高清 · 今天站庆",
+        "12-30 · 第8周年",
+        "开站 2018-12-30",
+        "────────────",
+        "🎂猫站 · 还有2天",
+        "01-01 · 第8周年",
+        "开站 2019-01-01",
+    ]
+    single = anniversary.notice_lines([items[1]], 7)
+    assert single == [
+        "🎉 未来7天·1站站庆",
+        "🎂猫站 · 还有2天",
+        "01-01 · 第8周年",
+        "开站 2019-01-01",
+    ]
+    long_name = anniversary.notice_lines(
+        [
+            anniversary.Anniversary(
+                site_id="9",
+                name="超长名称测试站点",
+                open_time="2019-01-01",
+                date="2027-01-01",
+                days=1,
+                years=8,
+            )
+        ],
+        7,
+    )
+    assert long_name == [
+        "🎉 未来7天·1站站庆",
+        "🎂超长名称测试站点",
+        "   明天站庆",
+        "01-01 · 第8周年",
+        "开站 2019-01-01",
+    ]
+    assert all(notice_len(line) <= 14 for line in lines + single + long_name)
 
 
 def test_service_registration_requires_toggle_and_monitor():
@@ -194,9 +229,9 @@ def test_reminder_sends_once_per_day_with_anniversary_type(monkeypatch):
         instance._anniversary_remind(instance._generation)
         assert deliver.call_count == 1
         args = deliver.call_args.args
-        assert args[0] == "🎂 站庆倒计时 12-30"
+        assert args[0] == "🎂 站点数仓·站庆倒计时"
         assert "熊猫高清" in args[1] and "今天站庆" in args[1]
-        assert "猫站" in args[1] and "还有 2 天" in args[1]
+        assert "猫站" in args[1] and "还有2天" in args[1]
         assert "远站" not in args[1]
         assert args[3] == "siteinsights_anniversary"
         assert args[2].startswith("siteinsights:anniversary:2026-12-30")
@@ -212,7 +247,7 @@ def test_reminder_sends_once_per_day_with_anniversary_type(monkeypatch):
         instance._anniversary_remind(instance._generation)
         assert deliver.call_count == 2
         assert "猫站" in deliver.call_args.args[1]
-        assert "还有 1 天" in deliver.call_args.args[1]
+        assert "明天站庆" in deliver.call_args.args[1]
     finally:
         instance.del_data(key="anniversary-notice")
 

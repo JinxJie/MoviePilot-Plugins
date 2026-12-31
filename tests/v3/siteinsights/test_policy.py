@@ -471,9 +471,9 @@ def test_account_isolated_profile_and_zero_notice(runtime):
     instance.post_message.assert_called_once()
     text = instance.post_message.call_args.kwargs["text"]
     assert "新户流量 0" in text and "未保号" in text
-    assert "距上次动向已过 25 天" in text
+    assert "已过25天" in text
     due = (today + timedelta(days=7)).strftime("%m-%d")
-    assert f"{due} 前核实分享率流量" in text
+    assert f"{due} 前核实" in text
     assert instance._read_site_profile.call_count == 2
     assert instance.snapshot(None).sites[0].retention.state == "overdue"
     site._account = "changed"

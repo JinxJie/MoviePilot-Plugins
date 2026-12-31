@@ -1,28 +1,16 @@
 """定时报告的周期汇总与推送日状态。"""
 
 import re
-import unicodedata
 from collections.abc import Callable, Iterable
 from datetime import date, timedelta
 from typing import Any
 
 from .statistics import Point, Site, Snapshot
 
-# 手机通知单行最多 14 个全角字符，约 28 个半角列。
-LINE_WIDTH = 28
 MESSAGE_WIDTH = 1800
 SEVERE_ALERTS = ("分享率", "上传无增长", "下降", "失败", "无有效快照")
 # 用制表线而不是连续短横，避免被 Markdown 渲染成带大段上下间距的 <hr>。
 TRAFFIC_SEPARATOR = "────────────"
-
-
-def cell_width(text: str) -> int:
-    """估算通知显示宽度：ASCII 计 1 列，中文与 emoji 计 2 列，变体选择符不占宽。"""
-    return sum(
-        1 if ord(ch) < 128 else 2
-        for ch in text
-        if unicodedata.category(ch) not in ("Mn", "Me", "Cf")
-    )
 
 
 def traffic(n: float | None) -> str:
@@ -43,24 +31,98 @@ def compact(n: float | None) -> str:
     return traffic(n).replace(" ", "")
 
 
-def wrap(
-    prefix: str, items: list[str], sep: str = "、", indent: str = "   "
+NOTICE_WIDTH = 14
+
+
+def notice_len(text: str) -> int:
+    """通知行宽：BMP 字符计 1，补充平面 emoji 计 2（与浏览器字符串长度一致）。"""
+    return sum(2 if ord(ch) > 0xFFFF else 1 for ch in text)
+
+
+def clip(text: Any, limit: int = NOTICE_WIDTH) -> str:
+    """压缩空白并截断到指定行宽，超出以省略号结尾。"""
+    value = " ".join(str(text or "").split())
+    if notice_len(value) <= limit:
+        return value
+    out = ""
+    for ch in value:
+        if notice_len(out + ch) > limit - 1:
+            break
+        out += ch
+    return out + "…"
+
+
+def wrap_names(
+    prefix: str,
+    items: Iterable[str],
+    sep: str = "、",
+    indent: str = "   ",
+    limit: int = NOTICE_WIDTH,
 ) -> list[str]:
-    """按宽度拼接名称列表，续行缩进。"""
+    """按字符数拼接名称列表：首行带前缀，续行缩进，每行不超过 limit。"""
     lines: list[str] = []
     current = prefix
     fresh = True
-    for item in items:
-        candidate = f"{current}{'' if fresh else sep}{item}"
-        if not fresh and cell_width(candidate) > LINE_WIDTH:
-            lines.append(current)
-            current = f"{indent}{item}"
+    for raw in items:
+        name = clip(raw, max(1, limit - notice_len(indent)))
+        candidate = f"{current}{'' if fresh else sep}{name}"
+        if notice_len(candidate) > limit:
+            if fresh:
+                lines.append(current.rstrip())
+            else:
+                lines.append(current)
+            current = f"{indent}{name}"
         else:
             current = candidate
         fresh = False
-    if current != prefix:
+    if current.strip():
         lines.append(current)
     return lines
+
+
+def wrap_detail(text: Any, indent: str = "   ", limit: int = NOTICE_WIDTH) -> list[str]:
+    """按字符数折行长文本，每行不超过 limit。"""
+    value = " ".join(str(text or "").split())
+    if not value:
+        return []
+    width = max(1, limit - notice_len(indent))
+    chunks: list[str] = []
+    current = ""
+    for ch in value:
+        if current and notice_len(current + ch) > width:
+            chunks.append(current)
+            current = ch
+        else:
+            current += ch
+    if current:
+        chunks.append(current)
+    return [f"{indent}{chunk}" for chunk in chunks]
+
+
+def notice_traffic(n: float | None) -> str:
+    """通知用紧凑流量：数字与单位不留空格，过长时减少小数位保证行宽。"""
+    if n is None:
+        return "—"
+    value = n
+    for unit in ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]:
+        if abs(value) < 1024 or unit == "EiB":
+            text = f"{value:.2f}"
+            if text.endswith(".00"):
+                text = text[:-1]
+            elif len(text) + len(unit) > 9:
+                text = f"{value:.1f}"
+            return f"{text}{unit}"
+        value /= 1024
+    raise AssertionError
+
+
+def notice_count(n: float | None) -> str:
+    if n is None:
+        return "—"
+    text = f"{points(n)}个"
+    if len(text) <= 7:
+        return text
+    return f"{n / 10000:.1f}万"
 
 
 def previous(start: date, end: date) -> tuple[str, date, date]:
@@ -85,9 +147,12 @@ def signed(n: float | None, fmt: Callable[[float | None], str] = points) -> str:
     return ("+" if n is not None and n > 0 else "") + fmt(n)
 
 
+def _span_text(start: date, end: date) -> str:
+    return f"{start:%m-%d}" if start == end else f"{start:%m-%d}~{end:%m-%d}"
+
+
 def report_title(label: str, start: date, end: date) -> str:
-    span = f"{start:%m-%d}" if start == end else f"{start:%m-%d}~{end:%m-%d}"
-    return f"📊 站点{label} {span}"
+    return f"📊 站点数仓·{label}"
 
 
 def _alert_text(alert: str) -> str:
@@ -106,41 +171,37 @@ def alert_lines(sites: Iterable[Site]) -> list[str]:
         alerts = [_alert_text(alert) for alert in original]
         severe = any(k in alert for alert in original for k in SEVERE_ALERTS)
         icon = "🔴" if severe else "🟡"
-        head = f"{icon} {site.name} · {alerts[0]}"
-        if cell_width(head) > LINE_WIDTH:
-            compact_head = f"{icon} {site.name}·{alerts[0]}"
-            if cell_width(compact_head) <= LINE_WIDTH:
-                head = compact_head
-            else:
-                lines.append(f"{icon} {site.name}")
-                lines.extend(f"   {alert}" for alert in alerts)
-                continue
-        lines.append(head)
-        lines.extend(f"   {alert}" for alert in alerts[1:])
+        name = clip(site.name, 12)
+        head = f"{icon} {name} · {alerts[0]}"
+        if notice_len(head) > NOTICE_WIDTH:
+            head = f"{icon} {name}·{alerts[0]}"
+        if notice_len(head) <= NOTICE_WIDTH:
+            lines.append(head)
+            rest = alerts[1:]
+        else:
+            lines.append(f"{icon} {name}")
+            rest = alerts
+        for alert in rest:
+            lines.extend(wrap_detail(alert, indent="   "))
     return lines
 
 
 def retention_notice(name: str, status: Any) -> list[str]:
     """生成单个站点的保号提醒行（仅未保号且达到阈值时发送）。"""
     icon = "🔴" if status.state == "overdue" else "🟡"
-    line = f"{icon} {name} {status.label}"
-    if cell_width(line) <= LINE_WIDTH:
-        return [line]
-    head, _, detail = status.label.partition(" · ")
-    if detail:
-        first = f"{icon} {name} {head}"
-        if cell_width(first) <= LINE_WIDTH:
-            return [first, f"   {detail}"]
-    return [f"{icon} {name}", f"   {status.label}"]
+    elapsed = getattr(status, "elapsed", None)
+    if elapsed is not None and str(status.label).startswith("未保号"):
+        detail = f"未保号 · 已过{elapsed}天"
+    else:
+        detail = clip(status.label, 12)
+    return [f"{icon} {clip(name, 12)}", detail]
 
 
 def zero_notice(name: str, due: str) -> list[str]:
     """生成新户零流量提醒行。"""
-    head = f"🌱 {name} 新户流量 0"
-    detail = f"   {due[5:]} 前核实分享率流量" if due else "   新户上传、下载均为零"
-    if cell_width(head) <= LINE_WIDTH:
-        return [head, detail]
-    return [f"🌱 {name}", "   新户流量 0", detail]
+    lines = [f"🌱 {clip(name, 12)}", "新户流量 0"]
+    lines.append(f"{due[5:]} 前核实" if due else "上传下载均为0")
+    return lines
 
 
 def status_lines(data: Snapshot) -> list[str]:
@@ -154,19 +215,17 @@ def status_lines(data: Snapshot) -> list[str]:
     ok = len(checked) - len(failed)
     rate = f"{ok / len(checked):.1%}" if checked else "—"
     unconfirmed = len(sites) - signed_count - len(missing)
-    head = f"✅ 签到 {signed_count}/{len(sites)}"
+    lines = [f"✅ 签到 {signed_count}/{len(sites)}"]
     if unconfirmed:
-        head += f"|未确认 {unconfirmed}"
-    lines = [head]
+        lines.append(f"⏳ 未确认 {unconfirmed}")
     if missing:
-        lines.extend(wrap("⚠️ 未签到 ", missing))
+        lines.extend(wrap_names("⚠️ 未签到 ", missing))
     unknown = len(sites) - len(checked)
-    online = f"🌐 在线 {rate}"
+    lines.append(f"🌐 在线 {rate}")
     if unknown:
-        online += f"|未知 {unknown}"
-    lines.append(online)
+        lines.append(f"❔ 未知 {unknown}")
     if failed:
-        lines.extend(wrap("🚫 访问失败 ", failed))
+        lines.extend(wrap_names("🚫 访问失败 ", failed))
     return lines
 
 
@@ -192,6 +251,19 @@ def split_message(text: str, limit: int = MESSAGE_WIDTH) -> list[str]:
     if current:
         chunks.append("\n".join(current))
     return chunks or [text]
+
+
+def _rank_lines(ranked: list[tuple[str, str]]) -> list[str]:
+    lines: list[str] = []
+    for i, (name, value) in enumerate(ranked, 1):
+        prefix = f"{i}. "
+        row = f"{prefix}{name} {value}"
+        if notice_len(row) <= NOTICE_WIDTH:
+            lines.append(row)
+        else:
+            lines.append(f"{prefix}{clip(name, NOTICE_WIDTH - notice_len(prefix))}")
+            lines.append(f"   {clip(value, NOTICE_WIDTH - 3)}")
+    return lines
 
 
 def report(data: Snapshot, start: date, end: date, limit: int) -> str:
@@ -225,24 +297,23 @@ def report(data: Snapshot, start: date, end: date, limit: int) -> str:
         reverse=True,
     )
 
-    seed_value = total(p.seeding for p in latest)
-    seed_text = "—" if seed_value is None else f"{points(seed_value)} 个"
     lines = [
-        f"📤 累计上传 {compact(total(p.upload for p in latest))}",
-        f"📥 累计下载 {compact(total(p.download for p in latest))}",
-        f"🌱 做种数量 {seed_text}",
-        f"📦 做种体积 {compact(total(p.size for p in latest))}",
+        f"📅 {_span_text(start, end)}",
+        f"📤上传 {notice_traffic(total(p.upload for p in latest))}",
+        f"📥下载 {notice_traffic(total(p.download for p in latest))}",
+        f"🌱做种 {notice_count(total(p.seeding for p in latest))}",
+        f"📦体积 {notice_traffic(total(p.size for p in latest))}",
         "",
     ]
 
     scope = "今日" if start == end else "本期"
-    lines.append(f"📋 {scope}流量 {len(traffic_sites)}/{len(data.sites)} 站")
+    lines.append(f"📋 {scope}流量 {len(traffic_sites)}/{len(data.sites)}站")
     for index, (name, up, down) in enumerate(traffic_sites):
         if index:
             lines.append(TRAFFIC_SEPARATOR)
-        lines.append(f"• {name}")
-        lines.append(f"上传：{compact(up)}")
-        lines.append(f"下载：{compact(down)}")
+        lines.append(f"• {clip(name, 12)}")
+        lines.append(f"上传：{notice_traffic(up)}")
+        lines.append(f"下载：{notice_traffic(down)}")
 
     lines.append("")
     if start != end:
@@ -255,16 +326,9 @@ def report(data: Snapshot, start: date, end: date, limit: int) -> str:
         ranked = [(name, signed(value)) for value, name in bonuses[:limit]]
         if len(ranked) == 1:
             single = f"💎 魔力排行：{ranked[0][0]} {ranked[0][1]}"
-            if cell_width(single) <= LINE_WIDTH:
+            if notice_len(single) <= NOTICE_WIDTH:
                 lines.append(single)
-            else:
-                lines.extend(["💎 魔力排行", f"1. {ranked[0][0]} {ranked[0][1]}"])
-        else:
-            lines.append("💎 魔力排行")
-            for i, (name, value) in enumerate(ranked, 1):
-                row = f"{i}. {name} {value}"
-                if cell_width(row) > LINE_WIDTH:
-                    lines.extend([f"{i}. {name}", f"   {value}"])
-                else:
-                    lines.append(row)
+                return "\n".join(lines)
+        lines.append("💎 魔力排行")
+        lines.extend(_rank_lines(ranked))
     return "\n".join(lines)
