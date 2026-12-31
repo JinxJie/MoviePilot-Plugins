@@ -79,7 +79,7 @@ class ZhuQue(_ISiteSigninHandler):
             timeout=timeout,
         ).post_res(
             url="https://zhuque.in/api/gaming/fireGenshinCharacterMagic",
-            json={"all": 1, "resetModal": "true"},
+            json={"all": 1, "resetModal": True},
         )
         if not skill_res or skill_res.status_code != 200:
             logger.error(f"{site} 签到失败，技能释放失败")
@@ -93,6 +93,9 @@ class ZhuQue(_ISiteSigninHandler):
             logger.error(f"{site} 签到失败，技能释放返回 {skill_dict}")
             return False, "签到失败，技能释放失败"
         bonus = int((skill_dict.get("data") or {}).get("bonus") or 0)
+        if bonus <= 0:
+            logger.info(f"【{site}】签到成功，技能冷却中，未获得魔力")
+            return True, "签到成功，技能冷却中，未获得魔力"
         msg = f"成功，获得{bonus}魔力"
         logger.info(f"【{site}】签到成功，技能释放{msg}")
         return True, f"签到成功，技能释放{msg}"

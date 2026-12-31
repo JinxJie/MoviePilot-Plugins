@@ -2416,16 +2416,29 @@
   display: flex;
   gap: 8px;
   overflow-x: auto;
-  padding: 2px 2px 6px;
-  scrollbar-width: thin;
+  padding: 2px 2px 4px;
   scroll-snap-type: x proximity;
 }
 .si-anniv-track::-webkit-scrollbar {
   height: 6px;
 }
+.si-anniv-track::-webkit-scrollbar-track {
+  background: transparent;
+}
 .si-anniv-track::-webkit-scrollbar-thumb {
   border-radius: 999px;
+  background: transparent;
+}
+.si-anniv-track:hover::-webkit-scrollbar-thumb {
   background: color-mix(in srgb, var(--muted) 34%, transparent);
+}
+@supports not selector(::-webkit-scrollbar) {
+  .si-anniv-track {
+    scrollbar-width: none;
+  }
+  .si-anniv-track:hover {
+    scrollbar-width: thin;
+  }
 }
 .si-anniv-chip {
   flex: 0 0 178px;

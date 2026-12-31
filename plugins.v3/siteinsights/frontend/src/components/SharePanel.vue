@@ -21,6 +21,88 @@ function colorAt(index: number, other = false) {
   if (index < colors.length) return colors[index];
   return `hsl(${(index * 137.508 + 24) % 360} 62% 56%)`;
 }
+// 分段圆角环：所有分段共用同一环宽，按占比分配弧长，段间留空，端部圆角。
+const DONUT = { cx: 60, cy: 60, outer: 54, inner: 34, corner: 6 };
+function donutPoint(radius: number, deg: number) {
+  const rad = ((deg - 90) * Math.PI) / 180;
+  return `${(DONUT.cx + radius * Math.cos(rad)).toFixed(2)} ${(DONUT.cy + radius * Math.sin(rad)).toFixed(2)}`;
+}
+function donutSegment(startDeg: number, endDeg: number) {
+  const { outer: ro, inner: ri, corner } = DONUT;
+  const spanDeg = Math.max(0.05, endDeg - startDeg);
+  const span = (spanDeg * Math.PI) / 180;
+  const half = Math.sin(Math.min(Math.PI / 2 - 0.001, span / 2));
+  const maxBySpan = (ri * half) / Math.max(0.001, 1 - half);
+  const c = Math.min(corner, (ro - ri) * 0.45, maxBySpan * 0.88);
+  if (c < 0.15) {
+    const large = spanDeg > 180 ? 1 : 0;
+    return `M${donutPoint(ro, startDeg)} A${ro} ${ro} 0 ${large} 1 ${donutPoint(ro, endDeg)} L${donutPoint(ri, endDeg)} A${ri} ${ri} 0 ${large} 0 ${donutPoint(ri, startDeg)} Z`;
+  }
+  const deltaO = Math.asin(Math.min(0.999, c / (ro - c)));
+  const deltaI = Math.asin(Math.min(0.999, c / (ri + c)));
+  const sO = (deltaO * 180) / Math.PI;
+  const sI = (deltaI * 180) / Math.PI;
+  const outerStart = donutPoint(ro, startDeg + sO);
+  const outerEnd = donutPoint(ro, endDeg - sO);
+  const endOuterEdge = donutPoint((ro - c) * Math.cos(deltaO), endDeg);
+  const endInnerEdge = donutPoint((ri + c) * Math.cos(deltaI), endDeg);
+  const innerEnd = donutPoint(ri, endDeg - sI);
+  const innerStart = donutPoint(ri, startDeg + sI);
+  const startInnerEdge = donutPoint((ri + c) * Math.cos(deltaI), startDeg);
+  const startOuterEdge = donutPoint((ro - c) * Math.cos(deltaO), startDeg);
+  const outerLarge = spanDeg - 2 * sO > 180 ? 1 : 0;
+  const innerLarge = spanDeg - 2 * sI > 180 ? 1 : 0;
+  return [
+    `M${outerStart}`,
+    `A${ro} ${ro} 0 ${outerLarge} 1 ${outerEnd}`,
+    `A${c.toFixed(2)} ${c.toFixed(2)} 0 0 1 ${endOuterEdge}`,
+    `L${endInnerEdge}`,
+    `A${c.toFixed(2)} ${c.toFixed(2)} 0 0 1 ${innerEnd}`,
+    `A${ri} ${ri} 0 ${innerLarge} 0 ${innerStart}`,
+    `A${c.toFixed(2)} ${c.toFixed(2)} 0 0 1 ${startInnerEdge}`,
+    `L${startOuterEdge}`,
+    `A${c.toFixed(2)} ${c.toFixed(2)} 0 0 1 ${outerStart}`,
+    'Z',
+  ].join(' ');
+}
+function donutPaths(percents: number[]) {
+  const n = percents.length;
+  if (!n) return [];
+  const gapTotal = n > 1 ? Math.min(360 * 0.09, n * 2.8) : 0;
+  const gap = n > 1 ? gapTotal / n : 0;
+  const available = 360 - gapTotal;
+  const minSpan = n > 1 ? Math.min(n > 16 ? 1.2 : 2.2, (available / n) * 0.65) : 0;
+  const totalPercent = percents.reduce((acc, value) => acc + value, 0) || 1;
+  const spans = percents.map((percent) => (percent / totalPercent) * available);
+  const locked = new Array(n).fill(false);
+  for (let round = 0; round < n; round++) {
+    let deficit = 0;
+    const flexible: number[] = [];
+    spans.forEach((span, index) => {
+      if (locked[index]) return;
+      if (span < minSpan) {
+        deficit += minSpan - span;
+        spans[index] = minSpan;
+        locked[index] = true;
+      } else {
+        flexible.push(index);
+      }
+    });
+    if (!deficit || !flexible.length) break;
+    const flexTotal = flexible.reduce((acc, index) => acc + spans[index], 0);
+    if (!flexTotal) break;
+    flexible.forEach((index) => {
+      spans[index] = Math.max(minSpan, spans[index] - (deficit * spans[index]) / flexTotal);
+    });
+  }
+  let cursor = 0;
+  return percents.map((_, index) => {
+    const start = cursor + gap / 2;
+    const end = start + spans[index];
+    cursor += spans[index] + gap;
+    return donutSegment(start, end);
+  });
+}
 const COMPACT_LIMIT = 8;
 const share = computed(() => {
   const metric =
@@ -53,13 +135,12 @@ const share = computed(() => {
       amount: positive.slice(limit).reduce((acc, e) => acc + Number(e.total), 0),
       color: colorAt(groups.length, true),
     });
-  let offset = 0;
-  const slices = groups.map((item) => {
-    const percent = total ? (item.amount / total) * 100 : 0;
-    const slice = { ...item, percent, offset };
-    offset += percent;
-    return slice;
-  });
+  const base = groups.map((item) => ({
+    ...item,
+    percent: total ? (item.amount / total) * 100 : 0,
+  }));
+  const paths = donutPaths(base.map((item) => item.percent));
+  const slices = base.map((item, index) => ({ ...item, path: paths[index] ?? '' }));
   return {
     metric,
     total,
@@ -107,25 +188,16 @@ const share = computed(() => {
     <div class="si-allocation">
       <div class="si-donut">
         <svg viewBox="0 0 120 120" aria-hidden="true">
-          <circle cx="60" cy="60" r="50" fill="none" stroke="var(--track)" stroke-width="13" />
-          <circle
-            v-for="slice in share.slices"
-            :key="slice.id"
-            cx="60"
-            cy="60"
-            r="50"
-            fill="none"
-            :stroke="slice.color"
-            stroke-width="13"
-            pathLength="100"
-            transform="rotate(-90 60 60)"
-            :stroke-dasharray="`${slice.percent} 100`"
-            :stroke-dashoffset="-slice.offset"
+          <path
+            v-for="(slice, index) in share.slices"
+            :key="slice.id || `other-${index}`"
+            :d="slice.path"
+            :fill="slice.color"
           />
         </svg>
         <div class="si-center">
-          <span>{{ labels[share.metric] }}合计</span
-          ><strong>{{ fmt(share.total, share.metric) }}</strong>
+          <strong>{{ fmt(share.total, share.metric) }}</strong>
+          <span>{{ labels[share.metric] }}合计</span>
         </div>
       </div>
       <div class="si-legend">
@@ -138,10 +210,9 @@ const share = computed(() => {
           @open="emit('open', slice.id)"
         >
           <i class="si-dot" :style="{ background: slice.color }" />
-          <SiteIcon v-if="slice.id" :site="slice" small /><span
-            class="si-name"
-            :title="compact ? slice.name : undefined"
-            >{{ slice.name }}</span
+          <SiteIcon v-if="slice.id" :site="slice" small />
+          <span v-else class="si-icon si-icon-small si-icon-blank" aria-hidden="true"></span
+          ><span class="si-name" :title="compact ? slice.name : undefined">{{ slice.name }}</span
           ><b class="si-amount">{{ fmt(slice.amount, share.metric) }}</b
           ><span class="si-percent"
             >{{ slice.percent < 0.1 ? '<0.1' : slice.percent.toFixed(1) }}%</span
@@ -201,6 +272,7 @@ const share = computed(() => {
   width: min(100%, 200px);
   position: relative;
   justify-self: center;
+  container-type: inline-size;
 }
 .si-donut svg {
   width: 100%;
@@ -208,17 +280,23 @@ const share = computed(() => {
 }
 .si-center {
   position: absolute;
-  inset: 18%;
+  inset: 22%;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
+  gap: 2px;
   text-align: center;
   overflow-wrap: anywhere;
 }
 .si-center strong {
-  font-size: clamp(16px, 3cqi, 21px);
   max-width: 100%;
+  font-size: clamp(10px, 6.5cqi, 18px);
+  line-height: 1.15;
+  white-space: nowrap;
+}
+.si-panel:not(.si-compact) .si-center strong {
+  font-size: clamp(13px, 7.5cqi, 20px);
 }
 .si-analysis-row {
   background: none;
@@ -284,10 +362,16 @@ const share = computed(() => {
     gap: 7px;
   }
   .si-panel.si-embedded .si-allocation {
+    grid-template-columns: minmax(0, 1fr);
     gap: 12px;
   }
   .si-panel.si-embedded .si-donut {
     position: relative;
+    width: min(100%, 190px);
+  }
+  .si-panel.si-embedded .si-analysis-row {
+    grid-template-columns: 9px 18px minmax(0, 1fr) 78px 44px;
+    gap: 6px;
   }
 }
 
@@ -325,7 +409,7 @@ const share = computed(() => {
   width: min(100%, 176px);
 }
 .si-compact .si-center strong {
-  font-size: clamp(14px, 4.8cqi, 18px);
+  font-size: clamp(11px, 8cqi, 16px);
   line-height: 1.25;
   letter-spacing: 0;
 }
@@ -343,7 +427,7 @@ const share = computed(() => {
     grid-template-columns: minmax(0, 1fr);
   }
   .si-compact .si-donut {
-    width: 130px;
+    width: 154px;
     margin: auto;
   }
 }
@@ -387,11 +471,35 @@ const share = computed(() => {
   justify-content: flex-start;
 }
 .si-embedded .si-allocation {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 16px;
   align-items: start;
   margin-top: 10px;
 }
 .si-embedded .si-donut {
+  width: min(100%, 300px);
   position: sticky;
   top: 0;
+}
+.si-embedded .si-legend {
+  width: 100%;
+  max-width: 300px;
+  justify-self: center;
+}
+.si-embedded .si-analysis-row {
+  display: grid;
+  grid-template-columns: 9px 20px minmax(0, 1fr) 84px 48px;
+  gap: 8px;
+  align-items: center;
+}
+.si-embedded .si-amount {
+  text-align: right;
+}
+.si-embedded .si-percent {
+  min-width: 0;
+  text-align: right;
+}
+.si-icon-blank {
+  visibility: hidden;
 }
 </style>

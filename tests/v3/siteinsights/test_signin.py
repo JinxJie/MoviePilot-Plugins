@@ -343,6 +343,50 @@ def test_pttime_already_signed_and_zhuque_skill_success(monkeypatch):
         def json():
             return {"status": 200, "data": {"bonus": 5}}
 
+    calls = []
+
+    class FakeRequestUtils:
+        def __init__(self, **kwargs):
+            pass
+
+        def post_res(self, **kwargs):
+            calls.append(kwargs)
+            return FakeResponse()
+
+    monkeypatch.setattr(
+        "app.plugins.siteinsights.signin.sites.zhuque.RequestUtils",
+        FakeRequestUtils,
+    )
+    monkeypatch.setattr(
+        ZhuQue,
+        "get_page_source",
+        lambda self, **kwargs: (
+            '<html><head><meta name="x-csrf-token" content="t"></head></html>'
+        ),
+    )
+    ok, message = ZhuQue().signin(
+        {"name": "朱雀", "cookie": "x", "url": "https://zhuque.in/", "ua": "ua"}
+    )
+    assert calls[0]["json"] == {"all": 1, "resetModal": True}
+    assert ok and "签到成功" in message and "登录成功" not in message
+    result = runner._site_result("朱雀", ok, message, "签到")
+    assert result.success is True and result.logged_in is True
+
+
+def test_zhuque_zero_bonus_reports_skill_cooldown(monkeypatch):
+    from app.plugins.siteinsights.signin.sites.zhuque import ZhuQue
+
+    class FakeResponse:
+        status_code = 200
+        text = '{"status":200,"data":{"code":"FIRE_GENSHIN_CHARACTER_MAGIC_SUCCESS","bonus":0}}'
+
+        @staticmethod
+        def json():
+            return {
+                "status": 200,
+                "data": {"code": "FIRE_GENSHIN_CHARACTER_MAGIC_SUCCESS", "bonus": 0},
+            }
+
     class FakeRequestUtils:
         def __init__(self, **kwargs):
             pass
@@ -364,9 +408,9 @@ def test_pttime_already_signed_and_zhuque_skill_success(monkeypatch):
     ok, message = ZhuQue().signin(
         {"name": "朱雀", "cookie": "x", "url": "https://zhuque.in/", "ua": "ua"}
     )
-    assert ok and "签到成功" in message and "登录成功" not in message
-    result = runner._site_result("朱雀", ok, message, "签到")
-    assert result.success is True and result.logged_in is True
+    assert ok is True
+    assert message == "签到成功，技能冷却中，未获得魔力"
+    assert "释放成功" not in message and "0魔力" not in message
 
 
 def test_secure_url_upgrades_http_and_rejects_unsafe(monkeypatch):

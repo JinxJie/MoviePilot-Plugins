@@ -6,7 +6,7 @@ export type SiteFeature = {
 
 // 站点特色说明参考《PT站点汇总 2026年8月》，按站点全称/别名/域名匹配快照站点。
 export const siteFeatures: Record<string, SiteFeature> = {
-  馒头: { text: '顶级综合站，含NGO资源', aliases: ['M-Team', 'MTeam'] },
+  馒头: { text: '顶级综合站，含9KG资源', aliases: ['M-Team', 'MTeam'] },
   天空: {
     text: '高清综合站，热门影视，高清原盘纪录片特色',
     aliases: ['HDSky'],
