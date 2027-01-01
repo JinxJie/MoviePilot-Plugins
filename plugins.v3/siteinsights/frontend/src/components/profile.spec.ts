@@ -540,7 +540,7 @@ describe('一键截图与原生桥保存', () => {
     }
   });
 
-  it('导出按 3 倍分辨率栅格化，SVG 输出尺寸放大而 viewBox 保持 CSS 像素', async () => {
+  it('导出按 3 倍分辨率栅格化，用 CSS transform 放大而不依赖 viewBox 缩放', async () => {
     let svgSrc = '';
     const captured: { canvas: HTMLCanvasElement | null } = { canvas: null };
     const drawImage = vi.fn();
@@ -575,7 +575,11 @@ describe('一键截图与原生桥保存', () => {
       await flushPromises();
       await new Promise((resolve) => window.setTimeout(resolve, 30));
       await flushPromises();
-      expect(svgSrc).toContain('width="2400" height="1800" viewBox="0 0 800 600"');
+      expect(
+        svgSrc.startsWith('<svg xmlns="http://www.w3.org/2000/svg" width="2400" height="1800">'),
+      ).toBe(true);
+      expect(svgSrc).toContain('<foreignObject x="0" y="0" width="2400" height="1800">');
+      expect(svgSrc).toContain('transform:scale(3);transform-origin:0 0');
       expect(captured.canvas?.width).toBe(2400);
       expect(captured.canvas?.height).toBe(1800);
       expect(drawImage).toHaveBeenCalledTimes(1);

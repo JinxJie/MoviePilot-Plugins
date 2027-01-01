@@ -223,18 +223,32 @@ function copyLowPrivacy(site: LowPrivacySite) {
     showToast(`已复制低隐私链接 · ${site.name} ${site.uid}`, 1500);
   });
 }
+// 导出时按当前窗口状态展开 @media 规则（不匹配的丢弃），避免 SVG 图片内视口差异导致样式错位。
+function collectRules(rules: ArrayLike<CSSRule>, out: string[]) {
+  for (const rule of Array.from(rules)) {
+    const group = rule as unknown as { media?: MediaList; cssRules?: CSSRuleList };
+    if (group.media && group.cssRules) {
+      const query = group.media.mediaText;
+      const matches =
+        typeof window.matchMedia === 'function' ? window.matchMedia(query).matches : true;
+      if (matches) collectRules(group.cssRules, out);
+      continue;
+    }
+    out.push(rule.cssText);
+  }
+}
 function collectStyles() {
-  let css = '';
+  const out: string[] = [];
   for (const sheet of Array.from(document.styleSheets)) {
     try {
       const rules = sheet.cssRules;
       if (!rules) continue;
-      for (const rule of Array.from(rules)) css += `${rule.cssText}\n`;
+      collectRules(rules, out);
     } catch {
       // 跨域样式表无法读取时跳过；插件样式为内联样式，不受影响。
     }
   }
-  return css.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+  return out.join('\n').replace(/&/g, '&amp;').replace(/</g, '&lt;');
 }
 function loadImage(src: string) {
   return new Promise<HTMLImageElement>((resolve, reject) => {
@@ -340,12 +354,13 @@ async function exportPoster() {
     wrapper.appendChild(clone);
     // foreignObject 内是 XHTML，必须用 XMLSerializer 生成闭合规范的标记。
     const markup = new XMLSerializer().serializeToString(wrapper);
-    // 以 3 倍像素栅格化：SVG 输出尺寸放大、viewBox 保持 CSS 像素，避免 1 倍位图被 Canvas 拉伸导致文字发虚。
+    // 以 3 倍像素栅格化：SVG 按 3 倍像素输出，内部用 CSS transform 放大布局（不用 viewBox 缩放，
+    // 部分 App WebView 的 SVG 图片不会按 viewBox 缩放 foreignObject，会缩在左上角）。
     const ratio = 3;
     const svg =
-      `<svg xmlns="http://www.w3.org/2000/svg" width="${width * ratio}" height="${height * ratio}" viewBox="0 0 ${width} ${height}">` +
-      `<foreignObject x="0" y="0" width="${width}" height="${height}">` +
-      `<div xmlns="http://www.w3.org/1999/xhtml" style="width:${width}px;height:${height}px;background:transparent">` +
+      `<svg xmlns="http://www.w3.org/2000/svg" width="${width * ratio}" height="${height * ratio}">` +
+      `<foreignObject x="0" y="0" width="${width * ratio}" height="${height * ratio}">` +
+      `<div xmlns="http://www.w3.org/1999/xhtml" style="width:${width}px;height:${height}px;background:transparent;transform:scale(${ratio});transform-origin:0 0">` +
       `<style>${collectStyles()}</style>${markup}</div></foreignObject></svg>`;
     const image = await loadImage(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`);
     const canvas = document.createElement('canvas');
