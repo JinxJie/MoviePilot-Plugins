@@ -314,6 +314,8 @@ def profile_candidates(
         # IPTorrents 等站点使用 /u/<id> 或 user.php?u=<id> 的个人主页路径。
         add(urljoin(base, f"u/{quoted}"))
         add(urljoin(base, f"user.php?u={quoted}"))
+        # 戏台之上等站点使用 /user/<uid> 的个人主页路径。
+        add(urljoin(base, f"user/{quoted}"))
     if username:
         add(urljoin(base, f"users/{quote(username, safe='')}"))
     if userid and not username:

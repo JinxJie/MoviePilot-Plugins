@@ -34,6 +34,11 @@ const props = defineProps<{
   closeLabel: string;
 }>();
 const emit = defineEmits<{ close: []; 'update:lowPrivacy': [sites: LowPrivacySite[]] }>();
+const TOP_RANKS = [
+  { label: 'TOP 1', cls: 'm1' },
+  { label: 'TOP 2', cls: 'm2' },
+  { label: 'TOP 3', cls: 'm3' },
+] as const;
 const injectedTheme = inject<ComputedRef<'light' | 'dark'> | null>('si-theme', null);
 const injectedNative = inject<NativeBridge | null>('moviepilot:native', null);
 const nativeDevice = computed<NativeDevice | null>(
@@ -631,9 +636,17 @@ onBeforeUnmount(() => {
         <div class="sp-table">
           <div class="sp-thead" aria-hidden="true">
             <span>指标 / 汇总值</span>
-            <span class="sp-rank"><i class="sp-medal m1"></i>TOP 1</span>
-            <span class="sp-rank"><i class="sp-medal m2"></i>TOP 2</span>
-            <span class="sp-rank"><i class="sp-medal m3"></i>TOP 3</span>
+            <span v-for="rank in TOP_RANKS" :key="rank.label" class="sp-rank">
+              <svg class="sp-trophy" :class="rank.cls" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6" />
+                <path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18" />
+                <path d="M4 22h16" />
+                <path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22" />
+                <path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22" />
+                <path d="M18 2H6v7a6 6 0 0 0 12 0V2Z" />
+              </svg>
+              {{ rank.label }}
+            </span>
           </div>
           <div v-for="m in metrics" :key="m.key" class="sp-row" :data-metric="m.key">
             <div class="sp-main">
@@ -1162,21 +1175,25 @@ onBeforeUnmount(() => {
   gap: 5px;
   white-space: nowrap;
 }
-.sp-medal {
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
+.sp-trophy {
+  width: 13px;
+  height: 13px;
   flex: none;
-  box-shadow: inset 0 0 0 1px rgb(0 0 0 / 8%);
+  display: block;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
-.sp-medal.m1 {
-  background: #c9962b;
+.sp-trophy.m1 {
+  color: #c9962b;
 }
-.sp-medal.m2 {
-  background: #7f8a9c;
+.sp-trophy.m2 {
+  color: #8a94a6;
 }
-.sp-medal.m3 {
-  background: #a8673d;
+.sp-trophy.m3 {
+  color: #b06c43;
 }
 .sp-row {
   display: grid;
@@ -1560,6 +1577,12 @@ onBeforeUnmount(() => {
   object-fit: cover;
   display: block;
 }
+/* 已选低隐私站点的图标做模糊处理；筛选列表中的选项图标保持清晰便于选择。 */
+.sp-chip-ico img {
+  filter: blur(1.6px) saturate(0.9);
+  transform: scale(1.2);
+  opacity: 0.94;
+}
 .sp-chip-name {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1894,6 +1917,9 @@ onBeforeUnmount(() => {
     width: 14px;
     height: 14px;
     font-size: 8px;
+  }
+  .sp-chip-ico img {
+    filter: blur(1.3px) saturate(0.9);
   }
   .sp-chip-name {
     grid-area: name;

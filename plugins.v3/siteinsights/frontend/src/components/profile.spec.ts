@@ -263,6 +263,12 @@ describe('PT 档案汇总', () => {
         'TOP 2',
         'TOP 3',
       ]);
+      // TOP 1/2/3 前使用金银铜奖杯图标。
+      expect(thead.findAll('.sp-trophy').map((el) => el.classes())).toEqual([
+        ['sp-trophy', 'm1'],
+        ['sp-trophy', 'm2'],
+        ['sp-trophy', 'm3'],
+      ]);
       expect(dialog.get('.sp-foot').text()).not.toContain('仅作邀请申请展示');
       expect(dialog.get('.sp-foot').text()).not.toContain('折算');
       // 标题头像使用插件图标，右上角提供一键截图按钮

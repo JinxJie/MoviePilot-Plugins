@@ -64,6 +64,7 @@ def test_default_candidate_order_matches_legacy():
         BASE + "user.php?id=42",
         BASE + "u/42",
         BASE + "user.php?u=42",
+        BASE + "user/42",
         BASE + "users/alice",
     ]
     uuid = "12345678-1234-1234-1234-1234567890ab"

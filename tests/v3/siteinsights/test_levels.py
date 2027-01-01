@@ -797,6 +797,7 @@ def test_profile_stats_parse_releases_email_and_hourly(monkeypatch):
         "email": "",
         "bonus_per_hour": None,
         "uid": "",
+        "username": "",
         "engine": "",
         "message": "no",
     }
@@ -829,6 +830,12 @@ def test_profile_stats_fetches_bonus_page_and_uploads_ajax(monkeypatch):
             )
         if url.endswith("/getusertorrentlistajax.php"):
             return "共有 <b>12</b>条记录"
+        if url.endswith("/usercp.php"):
+            return (
+                '<html><body><a href="logout.php">退出</a>'
+                "<table><tr><td>邮箱地址</td><td>fallback@example.org</td></tr></table>"
+                "</body></html>"
+            )
         return ""
 
     monkeypatch.setattr(levels, "_fetch_profile_aux", fake_fetch)
@@ -839,6 +846,9 @@ def test_profile_stats_fetches_bonus_page_and_uploads_ajax(monkeypatch):
     assert calls[0][0] == "https://demo.example/mybonus.php"
     assert calls[1][1] == {"userid": "123", "type": "uploaded"}
     assert calls[1][2] == "https://demo.example/userdetails.php"
+    # 个人中心不展示邮箱时，从控制面板首页（usercp.php）补充读取。
+    assert stats["email"] == "fallback@example.org"
+    assert calls[2][0] == "https://demo.example/usercp.php"
 
     # 无记录、表格行数与汇总行三种发布列表响应
     assert levels._parse_upload_list("No record.") == 0
@@ -954,3 +964,82 @@ def test_profile_stats_reads_uid_from_profile(monkeypatch):
     )
     assert unit["uid"] == "5962"
     assert unit["engine"] == "unit3d"
+
+
+def test_profile_stats_reads_stageabove_user_page_email(monkeypatch):
+    from app.plugins.siteinsights.levels import read_profile_stats
+    from app.plugins.siteinsights.retention_profile import ProfilePage
+
+    html = """
+    <html><body>
+      <a href="logout.php">退出</a>
+      <a href="/user/433" class="user-name">jiediao</a>
+      <table>
+        <tr><td>用户名</td><td>jiediao</td></tr>
+        <tr><td>邮箱</td><td>stage@example.org</td></tr>
+        <tr><td>UID</td><td>433</td></tr>
+      </table>
+    </body></html>
+    """
+    page = ProfilePage(root=LH.fromstring(html), message="ok", engine="")
+    monkeypatch.setattr(levels, "read_profile_page", lambda *a, **k: page)
+    site = SimpleNamespace(url="https://www.stageabove.top/", cookie="c=1", ua="")
+    stats = read_profile_stats(site, userid="433", username="jiediao")
+    assert stats["email"] == "stage@example.org"
+    assert stats["username"] == "jiediao"
+    assert stats["uid"] == "433"
+
+
+def test_profile_stats_reads_table_email_and_page_username(monkeypatch):
+    from app.plugins.siteinsights.levels import read_profile_stats
+    from app.plugins.siteinsights.retention_profile import ProfilePage
+
+    # NexusPHP 资料表：标签与值分列且无冒号；页脚客服邮箱与图片文件名不应误当账号邮箱。
+    html = """
+    <html><body>
+      <a href="logout.php">退出</a>
+      <h1><a class="PowerUser_Name" href="userdetails.php?id=44479">jiediao</a></h1>
+      <table>
+        <tr><td class="rowhead">用户名</td><td class="rowfollow">jiediao</td></tr>
+        <tr><td class="rowhead">邮箱地址</td><td class="rowfollow">jiediao1995@gmail.com</td></tr>
+      </table>
+      <footer>客服邮箱：support@other.example 联系 admin@demo.example</footer>
+      <img src="logo@2x.png" />
+    </body></html>
+    """
+    page = ProfilePage(root=LH.fromstring(html), message="ok", engine="nexusphp")
+    monkeypatch.setattr(levels, "read_profile_page", lambda *a, **k: page)
+    monkeypatch.setattr(levels, "_fetch_profile_aux", lambda *a, **k: "")
+    site = SimpleNamespace(url="https://www.demo.example/", cookie="c=1", ua="")
+    stats = read_profile_stats(site, userid="44479", username="2.156 TB")
+    assert stats["email"] == "jiediao1995@gmail.com"
+    assert stats["uid"] == "44479"
+    # 宿主用户名误填为流量数值时，以个人中心页解析出的真实用户名为准。
+    assert stats["username"] == "jiediao"
+
+    # Unit3D 资料表（td 标签 + 值）与顶部用户名；筛选/选项图标不参与解析。
+    unit_html = """
+    <html><body>
+      <a href="/logout">Logout</a>
+      <a class="top-nav__username" href="/users/diaojie">diaojie</a>
+      <table><tr><td>邮箱</td><td>diaojie@example.org</td></tr></table>
+    </body></html>
+    """
+    unit = ProfilePage(root=LH.fromstring(unit_html), message="ok", engine="unit3d")
+    monkeypatch.setattr(levels, "read_profile_page", lambda *a, **k: unit)
+    unit_stats = read_profile_stats(site, userid="", username="diaojie")
+    assert unit_stats["email"] == "diaojie@example.org"
+    assert unit_stats["username"] == "diaojie"
+
+    # 仅出现客服/站点域名邮箱与资源文件名时不产生账号邮箱；用户名缺失时返回空串。
+    noisy = ProfilePage(
+        root=LH.fromstring(
+            "<p>邮箱 support@other.example</p><p>admin@demo.example</p>"
+            '<img src="a@2x.png" /><span class="username"> </span>'
+        ),
+        message="ok",
+    )
+    monkeypatch.setattr(levels, "read_profile_page", lambda *a, **k: noisy)
+    clean = read_profile_stats(site)
+    assert clean["email"] == ""
+    assert clean["username"] == ""

@@ -783,6 +783,7 @@ def test_defaults_fail_then_homepage_link_discovered(monkeypatch):
         (404, ""),
         (404, ""),
         (404, ""),
+        (404, ""),
         (200, home),
         (200, page("<tr><th>最近登录</th><td>2026-12-09</td></tr>")),
     )

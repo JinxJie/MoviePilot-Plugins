@@ -1626,11 +1626,89 @@ _RELEASE_PATTERNS = (
     ),
 )
 _EMAIL_TEXT = re.compile(
-    r"(?:邮箱|郵箱|電子郵件|电子邮件|(?<![A-Za-z])(?:e-?mail|mail)(?![A-Za-z]))"
-    r"\s*(?:地址)?\s*[:：]\s*([A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)",
+    r"(?:邮箱地址|邮箱|郵箱地址|郵箱|电子邮箱地址|电子邮箱|電子郵件|电子邮件地址|电子邮件|"
+    r"(?<![A-Za-z])(?:e-?mail(?:\s*address)?|mail)(?![A-Za-z]))"
+    r"\s*(?:地址)?\s*[:：]?\s*([A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)",
     re.IGNORECASE,
 )
 _EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+_EMAIL_LABEL_PREFIX = re.compile(
+    r"^\s*(?:邮箱|郵箱|电子邮箱|電子郵件|电子邮件|e-?mail|mail)\s*(?:地址)?\s*[:：]?\s*",
+    re.IGNORECASE,
+)
+# 站点客服/系统类邮箱不当作账号邮箱，避免页脚或公告中的联系方式污染身份汇总。
+_EMAIL_ROLE_LOCALS = frozenset(
+    {
+        "admin",
+        "administrator",
+        "root",
+        "webmaster",
+        "support",
+        "contact",
+        "service",
+        "info",
+        "sales",
+        "help",
+        "helpdesk",
+        "noreply",
+        "no-reply",
+        "postmaster",
+        "abuse",
+        "security",
+        "privacy",
+        "billing",
+        "marketing",
+        "staff",
+        "team",
+        "mail",
+        "email",
+        "hr",
+        "pr",
+        "cs",
+        "kf",
+        "system",
+        "sysadmin",
+    }
+)
+# 页面资源/图片文件名偶尔会被邮箱正则误匹配（如 logo@2x.png）。
+_EMAIL_BAD_SUFFIXES = (
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".svg",
+    ".bmp",
+    ".ico",
+    ".css",
+    ".js",
+    ".json",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".eot",
+)
+_USERNAME_LABEL = re.compile(
+    r"^\s*(?:用户名|用戶名|账号|帳號|帐号|登录名|登錄名|username|user\s*name|login\s*name)"
+    r"\s*[:：]?\s*",
+    re.IGNORECASE,
+)
+_USERNAME_NOISE = re.compile(
+    r"个人中心|個人中心|控制面板|用户控制|用戶控制|我的|首页|首頁|退出|登录|登錄|注册|註冊|"
+    r"发送|發送|邀请|邀請|详情|詳情|这里|這裡|历史|歷史|编辑|編輯|修改|设置|設置|管理|搜索|"
+    r"论坛|論壇|短消息|消息|积分|積分|魔力|上传|上傳|下载|下載|分享率|做种|做種|种子|種子|"
+    r"发布|發佈|候选|候選|收藏|密码|密碼|邮箱|郵箱|清除|冗余|冗餘|统计|統計|公告|群聊|"
+    r"收缩|擴大|扩大|保存",
+    re.IGNORECASE,
+)
+_USERNAME_NOISE_EXACT = re.compile(
+    r"^(?:login|logout|register|sign\s*in|sign\s*up|profile|settings?|invite|upload|"
+    r"download|home|forums?|search|users?|details?|edit|history|reset|messages?|send|claim)$",
+    re.IGNORECASE,
+)
+_USERNAME_TRAFFIC = re.compile(
+    r"^(?:\d[\d.,]*\s*(?:[KMGTPE]i?B|B)|\d[\d.,]*)$", re.IGNORECASE
+)
 _UID_LABEL = re.compile(
     r"(?:用户\s*ID|用戶\s*ID|User\s*ID|UID)\s*[:：=]?\s*(\d{1,20})", re.IGNORECASE
 )
@@ -1696,13 +1774,93 @@ def _decode_cf_email(value: str) -> str:
         return ""
 
 
+def _label_value_nodes(node: Any) -> list[Any]:
+    """标签节点后的值节点：下一个兄弟节点，或标签所在单元格的下一个兄弟。"""
+    out: list[Any] = []
+    try:
+        nxt = node.getnext()
+        if nxt is not None:
+            out.append(nxt)
+        parent = node.getparent()
+        if parent is not None and isinstance(parent.tag, str):
+            p_next = parent.getnext()
+            if p_next is not None:
+                out.append(p_next)
+    except (AttributeError, TypeError, ValueError):
+        pass
+    return out
+
+
+def _emails_in_node(node: Any) -> list[str]:
+    """收集节点子树中的邮箱：文本、mailto、Cloudflare cfemail 与 email-protection 链接。"""
+    found: list[str] = []
+    if node is None:
+        return found
+    try:
+        found.extend(_EMAIL_PATTERN.findall(_text(node)))
+        for attr in node.xpath(
+            "self::*[@data-cfemail]/@data-cfemail | .//*[@data-cfemail]/@data-cfemail"
+        ):
+            decoded = _decode_cf_email(str(attr))
+            if decoded:
+                found.append(decoded)
+        for href in node.xpath("self::a/@href | .//a/@href"):
+            value = str(href)
+            lower = value.lower()
+            if lower.startswith("mailto:"):
+                found.append(value[len("mailto:") :].split("?", 1)[0])
+            elif "/cdn-cgi/l/email-protection#" in value:
+                decoded = _decode_cf_email(value.split("#", 1)[-1])
+                if decoded:
+                    found.append(decoded)
+    except (AttributeError, TypeError, ValueError):
+        pass
+    return found
+
+
+def _email_allowed(raw: str, domain: str) -> str:
+    for match in _EMAIL_PATTERN.findall(str(raw or "")):
+        email = _valid_email(match)
+        if not email:
+            continue
+        local, _, host = email.rpartition("@")
+        host_lower = host.lower()
+        if any(host_lower.endswith(suffix) for suffix in _EMAIL_BAD_SUFFIXES):
+            continue
+        if local.lower() in _EMAIL_ROLE_LOCALS:
+            continue
+        if domain and (host_lower == domain or host_lower.endswith("." + domain)):
+            continue
+        return email
+    return ""
+
+
 def _parse_email(root: Any, text: str, site_url: str = "") -> str:
     host = (urlsplit(site_url).hostname or "").lower() if site_url else ""
     domain = host.removeprefix("www.")
     candidates: list[str] = []
-    labeled = _EMAIL_TEXT.search(text)
-    if labeled:
-        candidates.append(labeled.group(1))
+    # 1) 资料表标签字段：<td>邮箱</td><td>xxx@yyy</td> 或 <td>邮箱地址 xxx@yyy</td>（冒号可省略）。
+    try:
+        for node in root.xpath(
+            "//*[self::td or self::th or self::dt or self::dd or self::span or "
+            "self::label or self::div or self::p or self::li]"
+        ):
+            direct = str(node.text or "").strip()
+            if not direct:
+                continue
+            match = _EMAIL_LABEL_PREFIX.match(direct)
+            if not match:
+                continue
+            rest = direct[match.end() :].strip()
+            if rest:
+                candidates.append(rest)
+            for sibling in _label_value_nodes(node):
+                candidates.extend(_emails_in_node(sibling))
+            candidates.extend(_emails_in_node(node))
+    except (AttributeError, TypeError, ValueError):
+        pass
+    if text:
+        candidates.extend(match.group(1) for match in _EMAIL_TEXT.finditer(text))
     try:
         for href in root.xpath(
             "//a[starts-with(translate(@href,'MAILTO','mailto'),'mailto:')]/@href"
@@ -1717,12 +1875,81 @@ def _parse_email(root: Any, text: str, site_url: str = "") -> str:
     except (AttributeError, TypeError, ValueError):
         pass
     for raw in candidates:
-        email = _valid_email(raw)
-        if not email:
-            continue
-        if domain and email.rsplit("@", 1)[-1].lower().endswith(domain):
-            continue
-        return email
+        email = _email_allowed(raw, domain)
+        if email:
+            return email
+    return ""
+
+
+def _valid_username(value: str) -> str:
+    name = " ".join(str(value or "").split()).strip(" -·|:：")
+    if not name or len(name) > 40:
+        return ""
+    if any(ch in name for ch in ("@", ":", "：", "/", "\\", "<", ">", "|")):
+        return ""
+    if _USERNAME_TRAFFIC.match(name) or re.fullmatch(r"[\d\s()/.,%+_-]+", name):
+        return ""
+    if _USERNAME_NOISE.search(name) or _USERNAME_NOISE_EXACT.match(name):
+        return ""
+    return name
+
+
+def _parse_username(root: Any, userid: str = "", username: str = "") -> str:
+    """从个人中心页解析真实用户名（优先页面用户名元素与指向本人账号的链接）。"""
+    if root is None:
+        return ""
+    uid = str(userid or "").strip()
+    expected = str(username or "").strip()
+    candidates: list[str] = []
+    try:
+        # 1) 站点用户名元素：NexusPHP 的 PowerUser_Name / User_Name 等、Unit3D 的 username 类。
+        for el in root.xpath(
+            "//*[@class and (contains(@class,'username') or contains(@class,'user-name') or "
+            "contains(@class,'user_name') or contains(@class,'User_Name') or contains(@class,'_Name'))]"
+        ):
+            candidates.append(_text(el))
+        # 2) 指向本人 UID / 用户名主页的链接文本。
+        if uid:
+            uid_href = re.compile(
+                rf"(?:userdetails\.php|user\.php)\?(?:[^\"']*&(?:amp;)?)?"
+                rf"(?:id|u|uid|user_id|userid)={re.escape(uid)}(?:\D|$)"
+            )
+            for anchor in root.xpath("//a[@href]"):
+                if uid_href.search(str(anchor.get("href") or "")):
+                    candidates.append(_text(anchor))
+        if expected:
+            name_href = re.compile(
+                rf"(?:^|/)(?:u|users?)/(?:{re.escape(expected)})(?:[/?#]|$)",
+                re.IGNORECASE,
+            )
+            for anchor in root.xpath("//a[@href]"):
+                if name_href.search(str(anchor.get("href") or "")):
+                    candidates.append(_text(anchor))
+        # 3) 标签字段：<td>用户名</td><td>xxx</td> 或 用户名：xxx。
+        for node in root.xpath(
+            "//*[self::td or self::th or self::dt or self::dd or self::span or "
+            "self::label or self::div or self::p or self::li]"
+        ):
+            direct = str(node.text or "").strip()
+            if not direct:
+                continue
+            match = _USERNAME_LABEL.match(direct)
+            if not match:
+                continue
+            rest = direct[match.end() :].strip()
+            if rest:
+                candidates.append(rest)
+            for sibling in _label_value_nodes(node):
+                candidates.append(_text(sibling))
+        # 4) 标题里的用户名链接。
+        for heading in root.xpath("//h1//a | //h2//a"):
+            candidates.append(_text(heading))
+    except (AttributeError, TypeError, ValueError):
+        pass
+    for raw in candidates:
+        name = _valid_username(raw)
+        if name:
+            return name
     return ""
 
 
@@ -1896,6 +2123,25 @@ def _read_bonus_hourly(
     return None
 
 
+def _read_usercp_email(
+    host_site: Any,
+    base: str,
+    userid: str,
+    username: str,
+    use_system_proxy: bool = False,
+) -> str:
+    """NexusPHP 个人中心不展示邮箱时，从控制面板首页（usercp.php）只读补充。"""
+    html = _fetch_profile_aux(
+        host_site, urljoin(base, "usercp.php"), use_system_proxy=use_system_proxy
+    )
+    if not html:
+        return ""
+    root = _clean_root(html)
+    if root is None or not _looks_logged_in(root, userid, username):
+        return ""
+    return _parse_email(root, _text(root), str(getattr(host_site, "url", "") or ""))
+
+
 def read_profile_stats(
     host_site: Any,
     adapter: Any = None,
@@ -1958,11 +2204,23 @@ def read_profile_stats(
                 use_system_proxy=use_system_proxy,
             )
             releases = _parse_upload_list(html)
+    # 个人中心不展示邮箱（或未读到邮箱）时，回退读取站点控制面板首页。
+    if (
+        not email
+        and base.startswith("https://")
+        and engine != "unit3d"
+        and str(getattr(host_site, "cookie", "") or "").strip()
+    ):
+        email = _read_usercp_email(host_site, base, userid, username, use_system_proxy)
+    parsed_username = (
+        _parse_username(root, userid, username) if root is not None else ""
+    )
     return {
         "releases": releases,
         "email": email,
         "bonus_per_hour": hourly,
         "uid": uid,
+        "username": parsed_username,
         "engine": engine,
         "message": page.message,
     }

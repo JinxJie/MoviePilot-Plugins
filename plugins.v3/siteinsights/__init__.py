@@ -101,7 +101,13 @@ from .retention import (
     suggestion,
 )
 from .retention_profile import (
+    MESSAGE_DYNAMIC,
+    MESSAGE_LOGGED_OUT,
+    MESSAGE_MISMATCH,
+    MESSAGE_NO_ACCOUNT,
+    MESSAGE_NO_COOKIE,
     MESSAGE_NO_DATE,
+    MESSAGE_NOT_SECURE,
     MESSAGE_OK,
     MESSAGE_UNAVAILABLE,
     ProfileResult,
@@ -169,10 +175,20 @@ PROFILE_STATS_TTL = timedelta(hours=24)
 PROFILE_STATS_FAIL = timedelta(minutes=30)
 PROFILE_STATS_LIMIT = 12
 # 缓存结构或解析口径变化时递增，旧缓存条目会在下次刷新时自动重读。
-PROFILE_STATS_VERSION = 4
+PROFILE_STATS_VERSION = 8
 # 宿主用户数据偶发把流量等数值误填进用户名，汇总身份时排除这类非账号名。
 _IDENTITY_REJECT = re.compile(
     r"^(?:\d[\d.,]*\s*(?:[KMGTPE]i?B|B)|\d[\d.,]*)$", re.IGNORECASE
+)
+# 个人中心读取失败（或动态渲染无数据）时缩短缓存时间以便尽快重试；成功读取（含无日期）按 24 小时缓存。
+_PROFILE_FAIL_MESSAGES = (
+    MESSAGE_LOGGED_OUT,
+    MESSAGE_NO_COOKIE,
+    MESSAGE_NOT_SECURE,
+    MESSAGE_UNAVAILABLE,
+    MESSAGE_MISMATCH,
+    MESSAGE_NO_ACCOUNT,
+    MESSAGE_DYNAMIC,
 )
 
 
@@ -205,7 +221,7 @@ class SiteInsights(_PluginBase):
         "等级保号、自动签到、定期报告与仪表盘。"
     )
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/siteinsights.png?h=6264376a"
-    plugin_version = "3.2.0"
+    plugin_version = "3.2.1"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "siteinsights_"
@@ -710,16 +726,19 @@ class SiteInsights(_PluginBase):
         return dict(stored) if isinstance(stored, dict) else {}
 
     def _remember_profile_stats(self, site_id: str, stats: dict[str, Any]) -> None:
+        message = str(stats.get("message") or "").strip()
+        has_data = bool(
+            stats.get("releases") is not None
+            or stats.get("email")
+            or stats.get("bonus_per_hour") is not None
+            or stats.get("username")
+            or stats.get("uid")
+        )
+        fetched = message not in _PROFILE_FAIL_MESSAGES and (bool(message) or has_data)
         value = {
             "version": PROFILE_STATS_VERSION,
             "saved_at": plugin_now().isoformat(timespec="seconds"),
-            "ok": bool(
-                stats.get("releases") is not None
-                or stats.get("email")
-                or stats.get("bonus_per_hour") is not None
-                or stats.get("username")
-                or stats.get("uid")
-            ),
+            "ok": fetched,
             "releases": stats.get("releases"),
             "email": str(stats.get("email") or ""),
             "bonus_per_hour": stats.get("bonus_per_hour"),
@@ -788,6 +807,9 @@ class SiteInsights(_PluginBase):
                 ValueError,
             ):
                 userid, username = "", ""
+        if username and _IDENTITY_REJECT.match(username.strip()):
+            # 宿主偶发把流量数值写入用户名，丢弃后仅用 UID 校验个人中心并读取真实用户名。
+            username = ""
         adapter = cfg.site_adapters.get(site_id)
         stats: dict[str, Any] = {
             "releases": None,
@@ -917,10 +939,18 @@ class SiteInsights(_PluginBase):
                     else None
                 )
                 site.email = str(entry.get("email") or "")
-            name = (
-                getattr(site, "_username", "") or site.username or cached_name
-            ).strip()
-            if name and not _IDENTITY_REJECT.match(name):
+            # 优先使用个人中心解析并缓存的用户名，其次宿主快照；过滤误填的流量等非账号值。
+            name = ""
+            for candidate in (
+                cached_name,
+                getattr(site, "_username", ""),
+                site.username,
+            ):
+                value = str(candidate or "").strip()
+                if value and not _IDENTITY_REJECT.match(value):
+                    name = value
+                    break
+            if name:
                 names[name] = names.get(name, 0) + 1
             if site.email:
                 emails[site.email] = emails.get(site.email, 0) + 1
