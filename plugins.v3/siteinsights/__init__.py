@@ -221,7 +221,7 @@ class SiteInsights(_PluginBase):
         "等级保号、自动签到、定期报告与仪表盘。"
     )
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/siteinsights.png?h=6264376a"
-    plugin_version = "3.2.1"
+    plugin_version = "3.2.2"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "siteinsights_"
