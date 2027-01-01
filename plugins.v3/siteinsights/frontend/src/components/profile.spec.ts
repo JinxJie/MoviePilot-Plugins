@@ -236,10 +236,13 @@ describe('PT 档案汇总', () => {
       expect(dialog.classes()).toContain('sp-poster');
       // 标题展示各站最常用的用户名与邮箱，其余身份默认折叠。
       expect(dialog.text()).toContain('jiediao');
-      expect(dialog.text()).toContain('48 站');
       expect(dialog.text()).toContain('jiediao1995@gmail.com');
+      // 主用户名与邮箱后不再显示站点计数徽标。
+      expect(dialog.find('.sp-count').exists()).toBe(false);
+      expect(dialog.text()).not.toContain('48 站');
+      expect(dialog.text()).not.toContain('40 站');
       expect(dialog.text()).not.toContain('Alex');
-      expect(dialog.text()).not.toContain('diaojie');
+      expect(dialog.findAll('.sp-alias')).toHaveLength(0);
       expect(dialog.text()).not.toContain('244017248@qq.com');
       const more = dialog.get('.sp-more');
       expect(more.text()).toContain('1 个其他用户名');

@@ -61,9 +61,7 @@ const emails = computed<Identity[]>(() => {
   return fallback ? [{ value: fallback, count: 0 }] : [];
 });
 const primaryName = computed(() => usernames.value[0]?.value || 'PT 用户');
-const primaryNameCount = computed(() => usernames.value[0]?.count ?? 0);
 const primaryEmail = computed(() => emails.value[0]?.value || '');
-const primaryEmailCount = computed(() => emails.value[0]?.count ?? 0);
 const otherNames = computed(() => usernames.value.slice(1));
 const otherEmails = computed(() => emails.value.slice(1));
 const otherCount = computed(() => otherNames.value.length + otherEmails.value.length);
@@ -525,8 +523,7 @@ onBeforeUnmount(() => {
           </span>
           <div class="sp-who">
             <h2 id="sp-title">
-              <span class="sp-name">{{ primaryName }}</span
-              ><span v-if="primaryNameCount > 1" class="sp-count">{{ primaryNameCount }} 站</span>
+              <span class="sp-name">{{ primaryName }}</span>
               <button
                 v-if="identityCopyText"
                 type="button"
@@ -581,7 +578,6 @@ onBeforeUnmount(() => {
                 <path d="M4 7l8 6 8-6" />
               </svg>
               <span class="sp-mail">{{ primaryEmail }}</span>
-              <span v-if="primaryEmailCount > 1" class="sp-count">{{ primaryEmailCount }} 站</span>
             </p>
             <button
               v-if="otherCount"
@@ -998,9 +994,6 @@ onBeforeUnmount(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.sp-who h2 .sp-count {
-  margin-left: 0;
-}
 .sp-copy-id {
   flex: none;
   display: inline-grid;
@@ -1053,24 +1046,6 @@ onBeforeUnmount(() => {
 .sp-who p span.sp-mail {
   overflow: hidden;
   text-overflow: ellipsis;
-}
-.sp-count {
-  flex: none;
-  margin-left: 6px;
-  padding: 0 6px;
-  border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--blue) 30%, transparent);
-  background: color-mix(in srgb, var(--blue) 10%, transparent);
-  font-size: 10px;
-  font-weight: 650;
-  line-height: 1.6;
-  letter-spacing: 0.02em;
-  color: var(--blue);
-  vertical-align: 1px;
-}
-.sp-who p .sp-count {
-  margin-left: 2px;
-  font-size: 9.5px;
 }
 .sp-more {
   display: inline-flex;
@@ -1265,7 +1240,7 @@ onBeforeUnmount(() => {
   height: 100%;
   object-fit: cover;
   display: block;
-  filter: blur(1.5px) saturate(0.92);
+  filter: blur(2.4px) saturate(0.9);
   transform: scale(1.22);
   opacity: 0.94;
 }
@@ -1353,9 +1328,6 @@ onBeforeUnmount(() => {
     gap: 4px;
     font-size: 17px;
   }
-  .sp-who h2 .sp-count {
-    margin-left: 0;
-  }
   .sp-copy-id {
     width: 20px;
     height: 20px;
@@ -1371,14 +1343,6 @@ onBeforeUnmount(() => {
   .sp-who p svg {
     width: 12px;
     height: 12px;
-  }
-  .sp-count {
-    margin-left: 4px;
-    padding: 0 4px;
-    font-size: 8.5px;
-  }
-  .sp-who p .sp-count {
-    font-size: 8.5px;
   }
   .sp-more {
     margin-top: 3px;
@@ -1450,6 +1414,9 @@ onBeforeUnmount(() => {
     height: 14px;
     border-radius: 4px;
     font-size: 8px;
+  }
+  .sp-icon img {
+    filter: blur(1.8px) saturate(0.9);
   }
   .sp-t3 b {
     font-size: 10px;
