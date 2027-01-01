@@ -540,6 +540,56 @@ describe('一键截图与原生桥保存', () => {
     }
   });
 
+  it('导出按 3 倍分辨率栅格化，SVG 输出尺寸放大而 viewBox 保持 CSS 像素', async () => {
+    let svgSrc = '';
+    const captured: { canvas: HTMLCanvasElement | null } = { canvas: null };
+    const drawImage = vi.fn();
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (
+      this: HTMLCanvasElement,
+    ) {
+      captured.canvas = this;
+      return { drawImage } as unknown as CanvasRenderingContext2D;
+    } as unknown as HTMLCanvasElement['getContext']);
+    vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation((callback) => {
+      callback(new Blob(['png'], { type: 'image/png' }));
+    });
+    vi.stubGlobal(
+      'Image',
+      class {
+        onload: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        set src(value: string) {
+          svgSrc = decodeURIComponent(value.slice(value.indexOf(',') + 1));
+          window.setTimeout(() => this.onload?.(), 0);
+        }
+      },
+    );
+    const widthSpy = vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(800);
+    const heightSpy = vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(600);
+    const saveMedia = vi
+      .fn()
+      .mockResolvedValue({ saved: true, mimeType: 'image/png', destination: 'photos' });
+    const dialog = await mountDialog({ saveMedia });
+    try {
+      await dialog.get('.sp-shot').trigger('click');
+      await flushPromises();
+      await new Promise((resolve) => window.setTimeout(resolve, 30));
+      await flushPromises();
+      expect(svgSrc).toContain('width="2400" height="1800" viewBox="0 0 800 600"');
+      expect(captured.canvas?.width).toBe(2400);
+      expect(captured.canvas?.height).toBe(1800);
+      expect(drawImage).toHaveBeenCalledTimes(1);
+      expect(drawImage.mock.calls[0].slice(1)).toEqual([0, 0, 2400, 1800]);
+      expect(saveMedia).toHaveBeenCalledTimes(1);
+    } finally {
+      dialog.unmount();
+      widthSpy.mockRestore();
+      heightSpy.mockRestore();
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('无 saveMedia 时回退系统分享，取消时提示已取消', async () => {
     stubCanvas();
     const share = vi.fn().mockResolvedValue({ outcome: 'cancelled' });

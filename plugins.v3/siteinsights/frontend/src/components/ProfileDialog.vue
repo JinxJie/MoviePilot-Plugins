@@ -340,20 +340,20 @@ async function exportPoster() {
     wrapper.appendChild(clone);
     // foreignObject 内是 XHTML，必须用 XMLSerializer 生成闭合规范的标记。
     const markup = new XMLSerializer().serializeToString(wrapper);
+    // 以 3 倍像素栅格化：SVG 输出尺寸放大、viewBox 保持 CSS 像素，避免 1 倍位图被 Canvas 拉伸导致文字发虚。
+    const ratio = 3;
     const svg =
-      `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">` +
+      `<svg xmlns="http://www.w3.org/2000/svg" width="${width * ratio}" height="${height * ratio}" viewBox="0 0 ${width} ${height}">` +
       `<foreignObject x="0" y="0" width="${width}" height="${height}">` +
       `<div xmlns="http://www.w3.org/1999/xhtml" style="width:${width}px;height:${height}px;background:transparent">` +
       `<style>${collectStyles()}</style>${markup}</div></foreignObject></svg>`;
     const image = await loadImage(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`);
-    const ratio = 2;
     const canvas = document.createElement('canvas');
     canvas.width = Math.round(width * ratio);
     canvas.height = Math.round(height * ratio);
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('canvas');
-    ctx.scale(ratio, ratio);
-    ctx.drawImage(image, 0, 0, width, height);
+    ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
     const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
     if (!blob) throw new Error('blob');
     const name = (stamp.value || props.today).replace(/[^0-9]/g, '').slice(0, 12) || 'profile';
