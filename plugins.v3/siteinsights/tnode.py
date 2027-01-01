@@ -166,6 +166,7 @@ def read_user(site: Any, use_system_proxy: bool = False) -> ApiUser | None:
         seeding_size=_number(data.get("seedSize")),
         leeching=_integer(data.get("leeching")),
         last_active=_stamp(data.get("lastActivity")),
+        email=str(data.get("email") or data.get("regEmail") or "").strip(),
         sign_message="TNode 站点 API 未提供签到状态",
         profile_message="已读取站点 API 最近活动时间。",
     )

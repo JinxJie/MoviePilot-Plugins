@@ -1601,6 +1601,373 @@ def read_level_profile(
     }
 
 
+_HOURLY_BONUS_PATTERNS = (
+    re.compile(
+        r"(\d[\d,]*(?:\.\d+)?)\s*(?:魔力\s*/\s*(?:小时|小時)|魔力每小时|每小时魔力)"
+    ),
+    re.compile(
+        r"(?:你当前每小时能获取|你當前每小時能獲取|You are currently getting)"
+        r"[^0-9]{0,16}(\d[\d,]*(?:\.\d+)?)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:bonus|magic)\s*(?:/|per)\s*hour\s*[:：]?\s*(\d[\d,]*(?:\.\d+)?)",
+        re.IGNORECASE,
+    ),
+)
+_RELEASE_PATTERNS = (
+    re.compile(r"发布资源\s*(\d[\d,]*)\s*个"),
+    re.compile(r"发布种子\s*共有\s*(\d[\d,]*)\s*记录"),
+    re.compile(r"(?:总)?发布(?:数|量|种子)?\s*[:：]\s*(\d[\d,]*)"),
+    re.compile(r"(?:^|\s)发布(?:数|量)\s+(\d[\d,]*)"),
+    re.compile(
+        r"\b(?:uploads?|torrents?\s+uploaded|total\s+uploads)\s*[:：]?\s*(\d[\d,]*)\b",
+        re.IGNORECASE,
+    ),
+)
+_EMAIL_TEXT = re.compile(
+    r"(?:邮箱|郵箱|電子郵件|电子邮件|(?<![A-Za-z])(?:e-?mail|mail)(?![A-Za-z]))"
+    r"\s*(?:地址)?\s*[:：]\s*([A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)",
+    re.IGNORECASE,
+)
+_EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+_UID_LABEL = re.compile(
+    r"(?:用户\s*ID|用戶\s*ID|User\s*ID|UID)\s*[:：=]?\s*(\d{1,20})", re.IGNORECASE
+)
+_UID_LINK = re.compile(r"userdetails\.php\?[^\"'\s>]*?\bid=(\d{1,20})")
+_UPLOAD_COUNT_TEXT = re.compile(
+    r"<b>\s*(\d[\d,]*)\s*</b>\s*(?:条记录|條記錄|records)", re.IGNORECASE
+)
+_UPLOAD_NONE_TEXT = re.compile(r"No record\.?|没有记录|沒有記錄", re.IGNORECASE)
+
+
+def _first_number(text: str) -> float | None:
+    match = re.search(r"\d[\d,]*(?:\.\d+)?", text or "")
+    if not match:
+        return None
+    try:
+        return float(match.group().replace(",", ""))
+    except ValueError:
+        return None
+
+
+def _parse_hourly_bonus(text: str) -> float | None:
+    for pattern in _HOURLY_BONUS_PATTERNS:
+        for match in pattern.finditer(text):
+            raw = match.group(1)
+            if not raw:
+                continue
+            try:
+                value = float(raw.replace(",", ""))
+            except ValueError:
+                continue
+            if value >= 0:
+                return value
+    return None
+
+
+def _parse_releases(text: str) -> int | None:
+    for pattern in _RELEASE_PATTERNS:
+        match = pattern.search(text)
+        if not match:
+            continue
+        try:
+            return int(match.group(1).replace(",", ""))
+        except ValueError:
+            continue
+    return None
+
+
+def _valid_email(value: str) -> str:
+    email = str(value or "").strip().strip("<>\"'").rstrip(".,;")
+    if not email or len(email) > 254 or not _EMAIL_PATTERN.fullmatch(email):
+        return ""
+    return email
+
+
+def _decode_cf_email(value: str) -> str:
+    raw = str(value or "").strip()
+    if len(raw) < 4 or len(raw) % 2:
+        return ""
+    try:
+        data = bytes.fromhex(raw)
+        return "".join(chr(byte ^ data[0]) for byte in data[1:])
+    except ValueError:
+        return ""
+
+
+def _parse_email(root: Any, text: str, site_url: str = "") -> str:
+    host = (urlsplit(site_url).hostname or "").lower() if site_url else ""
+    domain = host.removeprefix("www.")
+    candidates: list[str] = []
+    labeled = _EMAIL_TEXT.search(text)
+    if labeled:
+        candidates.append(labeled.group(1))
+    try:
+        for href in root.xpath(
+            "//a[starts-with(translate(@href,'MAILTO','mailto'),'mailto:')]/@href"
+        ):
+            candidates.append(str(href)[len("mailto:") :].split("?", 1)[0])
+        for attr in root.xpath("//*[@data-cfemail]/@data-cfemail"):
+            candidates.append(_decode_cf_email(str(attr)))
+        for href in root.xpath(
+            "//a[contains(@href,'/cdn-cgi/l/email-protection#')]/@href"
+        ):
+            candidates.append(_decode_cf_email(str(href).split("#", 1)[-1]))
+    except (AttributeError, TypeError, ValueError):
+        pass
+    for raw in candidates:
+        email = _valid_email(raw)
+        if not email:
+            continue
+        if domain and email.rsplit("@", 1)[-1].lower().endswith(domain):
+            continue
+        return email
+    return ""
+
+
+def _parse_uid(root: Any, text: str) -> str:
+    """从个人中心读取账号数字 UID（优先标签，其次个人中心链接后缀）。"""
+    match = _UID_LABEL.search(text or "")
+    if match:
+        return match.group(1)
+    try:
+        for href in root.xpath("//a[contains(@href,'userdetails.php')]/@href"):
+            found = _UID_LINK.search(str(href))
+            if found:
+                return found.group(1)
+    except (AttributeError, TypeError, ValueError):
+        pass
+    match = _UID_LINK.search(text or "")
+    return match.group(1) if match else ""
+
+
+def _parse_upload_list(html: str) -> int | None:
+    """解析 NexusPHP 发布列表 AJAX（type=uploaded）响应中的发布数。"""
+    if not html or not html.strip():
+        return None
+    match = _UPLOAD_COUNT_TEXT.search(html)
+    if match:
+        return int(match.group(1).replace(",", ""))
+    if _UPLOAD_NONE_TEXT.search(html):
+        return 0
+    if "<table" not in html.lower():
+        return None
+    root = _clean_root(html)
+    if root is None:
+        return None
+    tables = root.xpath("//table")
+    if not tables:
+        return None
+    table = tables[-1]
+    # 列表上方汇总行（如「12 | 1.23 TB」）优先，其次按表格行数计数（去掉表头）。
+    for node in table.xpath("preceding-sibling::div[contains(., ' | ')][1]"):
+        text = _text(node)
+        if not text or len(text) > 80:
+            continue
+        number = _first_number(text.split("|", 1)[0])
+        if number is not None:
+            return int(number)
+    rows = table.xpath(".//tr")
+    return max(len(rows) - 1, 0) if rows else None
+
+
+def _parse_unit3d_uploads(root: Any) -> int | None:
+    """Unit3D 个人资料页：发布数位于指向 /uploads 的统计项或徽章旁。"""
+    try:
+        total = 0
+        found = False
+        for dd in root.xpath(
+            "//dl[contains(@class,'key-value')][.//a[contains(@href,'/uploads')]]//dd"
+        ):
+            number = _first_number(_text(dd))
+            if number is not None:
+                total += int(number)
+                found = True
+        if found:
+            return total
+        for span in root.xpath(
+            "//*[contains(@class,'badge-user')]//*[contains(@class,'fa-upload')]"
+            "/following-sibling::span[1]"
+        ):
+            number = _first_number(_text(span))
+            if number is not None:
+                return int(number)
+    except (AttributeError, TypeError, ValueError):
+        pass
+    return None
+
+
+def _fetch_profile_aux(
+    host_site: Any,
+    url: str,
+    *,
+    params: dict[str, str] | None = None,
+    referer: str = "",
+    use_system_proxy: bool = False,
+) -> str:
+    """只读 GET 个人中心附属页面（mybonus / earnings / 发布列表 AJAX）。"""
+    try:
+        kwargs: dict[str, Any] = {"allow_redirects": False}
+        if params:
+            kwargs["params"] = params
+        if referer:
+            kwargs["headers"] = {"Referer": referer}
+        with closing(
+            RequestUtils(
+                cookies=host_site.cookie,
+                ua=getattr(host_site, "ua", "") or settings.SITE_USER_AGENT,
+                proxies=proxy_for(host_site, use_system_proxy),
+                timeout=6,
+                verify=True,
+                accept_type="text/html",
+            )
+        ) as client:
+            response = client.get_res(url=url, **kwargs)
+            if response is None or getattr(response, "status_code", 0) != 200:
+                return ""
+            html = RequestUtils.get_decoded_html_content(response)
+            return html if isinstance(html, str) else ""
+    except _READ_EXCEPTIONS:
+        return ""
+
+
+def _is_donor(root: Any) -> bool:
+    """NexusPHP 个人中心页上的捐赠者（黄星）标识，捐赠者时魔为默认值的 2 倍。"""
+    try:
+        return bool(
+            root.xpath(
+                "//h1//img[starts-with(@src,'pic/flag') "
+                "and translate(@alt,'DONOR','donor')='donor']"
+            )
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def _read_bonus_hourly(
+    host_site: Any,
+    base: str,
+    engine: str,
+    userid: str,
+    username: str,
+    use_system_proxy: bool = False,
+    *,
+    donor: bool = False,
+) -> float | None:
+    """读取 mybonus.php / earnings 页面上的每小时魔力（标准 NexusPHP 时魔不在个人中心页）。"""
+    template = field_rules.bonus_page_template(engine)
+    if not template or not base:
+        return None
+    url = site_routes.expand_template(
+        template, base, userid=userid, username=username, purpose="profile"
+    )
+    if not url:
+        return None
+    html = _fetch_profile_aux(host_site, url, use_system_proxy=use_system_proxy)
+    if not html:
+        return None
+    root = _clean_root(html)
+    if root is None or not _looks_logged_in(root, userid, username):
+        return None
+
+    def scaled(value: float | None) -> float | None:
+        if value is None:
+            return None
+        return value * 2 if donor else value
+
+    hourly = _parse_hourly_bonus(_text(root))
+    if hourly is not None:
+        return scaled(hourly)
+    if engine == "unit3d":
+        for node in root.xpath(
+            "//*[contains(@class,'panelV2')]//dl[contains(@class,'key-value')]//dd[2]"
+        ):
+            number = _first_number(_text(node))
+            if number is not None:
+                return scaled(number)
+    for node in root.xpath("//*[@id='outer']//td[@rowspan]"):
+        text = _text(node)
+        if not any(word in text.lower() for word in ("小时", "小時", "hour")):
+            continue
+        number = _first_number(text)
+        if number is not None:
+            return scaled(number)
+    return None
+
+
+def read_profile_stats(
+    host_site: Any,
+    adapter: Any = None,
+    userid: str = "",
+    username: str = "",
+    today: date | None = None,
+    use_system_proxy: bool = False,
+) -> dict[str, Any]:
+    """读取个人中心的发布数、邮箱与每小时魔力，供「PT 档案」汇总（不依赖等级规则）。"""
+    now = today or plugin_now().date()
+    userid = str(userid or "").strip()
+    username = str(username or "").strip()
+    profile_template = getattr(adapter, "profile_url", "") if adapter else ""
+    page = read_profile_page(
+        host_site,
+        userid=userid,
+        username=username,
+        today=now,
+        profile_template=profile_template,
+        adapter=adapter,
+        need_gazelle=True,
+        max_requests=8,
+        use_system_proxy=use_system_proxy,
+    )
+    root = page.root
+    text = _text(root) if root is not None else ""
+    hourly = _parse_hourly_bonus(text) if text else None
+    if hourly is None and isinstance(page.gazelle.get("bonus_per_hour"), (int, float)):
+        hourly = float(page.gazelle["bonus_per_hour"])
+    releases = _parse_releases(text) if text else None
+    email = ""
+    uid = ""
+    if root is not None:
+        email = _parse_email(root, text, str(getattr(host_site, "url", "") or ""))
+        uid = _parse_uid(root, text)
+        if releases is None:
+            releases = _parse_unit3d_uploads(root)
+    base = homepage(getattr(host_site, "url", "") or "")
+    if base.startswith("http://"):
+        base = "https://" + base[len("http://") :]
+    engine = page.engine or (getattr(adapter, "engine", "") if adapter else "")
+    if root is not None and base.startswith("https://"):
+        # 标准 NexusPHP 的时魔在 mybonus.php、发布数在发布列表 AJAX 中，个人中心页本身不展示。
+        if hourly is None:
+            hourly = _read_bonus_hourly(
+                host_site,
+                base,
+                engine,
+                userid,
+                username,
+                use_system_proxy,
+                donor=_is_donor(root),
+            )
+        if releases is None and engine == "nexusphp" and userid:
+            html = _fetch_profile_aux(
+                host_site,
+                urljoin(base, "getusertorrentlistajax.php"),
+                params={"userid": userid, "type": "uploaded"},
+                referer=urljoin(base, "userdetails.php"),
+                use_system_proxy=use_system_proxy,
+            )
+            releases = _parse_upload_list(html)
+    return {
+        "releases": releases,
+        "email": email,
+        "bonus_per_hour": hourly,
+        "uid": uid,
+        "engine": engine,
+        "message": page.message,
+    }
+
+
 def read_seed_points(
     host_site: Any,
     userid: str = "",

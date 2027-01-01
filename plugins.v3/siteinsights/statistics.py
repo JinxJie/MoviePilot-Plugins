@@ -44,7 +44,17 @@ PB_STEP = 1024**5 / 1000
 PB_MIN = 1000 * 1024**4
 
 
+class LowPrivacySite(BaseModel):
+    """「PT 档案」低隐私站点条目：站点、UID 与低隐私主页链接。"""
+
+    id: str = ""
+    name: str = ""
+    uid: str = ""
+    link: str = ""
+
+
 class Preferences(BaseModel):
+    low_privacy_sites: list[LowPrivacySite] = []
     retention: bool = False
     retention_notify: bool = False
     retention_notify_days: int = Field(default=20, ge=1, le=3650)
@@ -133,6 +143,33 @@ class Preferences(BaseModel):
                 result[str(key)] = adapter
         return result
 
+    @field_validator("low_privacy_sites", mode="before")
+    @classmethod
+    def _low_privacy_sites(cls, value: Any) -> list[dict[str, str]]:
+        if not isinstance(value, list):
+            return []
+        result: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for item in value:
+            if not isinstance(item, dict):
+                continue
+            site_id = str(item.get("id") or "").strip()[:32]
+            name = str(item.get("name") or "").strip()[:60]
+            uid = str(item.get("uid") or "").strip()[:40]
+            link = str(item.get("link") or "").strip()[:300]
+            if (
+                not site_id
+                or not uid
+                or not link.startswith("https://")
+                or site_id in seen
+            ):
+                continue
+            seen.add(site_id)
+            result.append({"id": site_id, "name": name, "uid": uid, "link": link})
+            if len(result) >= 3:
+                break
+        return result
+
     @field_validator("days", mode="before")
     @classmethod
     def _migrate_legacy_days(cls, value: Any) -> Any:
@@ -207,15 +244,34 @@ class Site(Entry):
     scarcity: list[Bucket] = []
     history: list[Point] = []
     monitor: MonitorSite | None = None
+    # 以下字段来自个人中心解析缓存（发布数、每小时魔力、邮箱、UID），供「PT 档案」展示。
+    releases: int | None = None
+    hourly_bonus: float | None = None
+    email: str = ""
+    uid: str = ""
+    low_privacy: str = ""
 
 
 class Profile(BaseModel):
     name: str
     avatar: str
+    email: str = ""
 
 
-def viewer(user: Any, cfg: Preferences) -> Profile | None:
-    if cfg.privacy or cfg.hide_username:
+class Identity(BaseModel):
+    value: str
+    count: int = 0
+
+
+class Identities(BaseModel):
+    usernames: list[Identity] = []
+    emails: list[Identity] = []
+
+
+def viewer(
+    user: Any, cfg: Preferences, *, hide_username: bool = True
+) -> Profile | None:
+    if cfg.privacy or (hide_username and cfg.hide_username):
         return None
     name = getattr(user, "name", None)
     settings = getattr(user, "settings", None)
@@ -232,7 +288,13 @@ def viewer(user: Any, cfg: Preferences) -> Profile | None:
         )
     ):
         avatar = ""
-    return Profile(name=name if isinstance(name, str) else "", avatar=avatar)
+    email = getattr(user, "email", None)
+    email = email.strip() if isinstance(email, str) else ""
+    if "@" not in email or len(email) > 254:
+        email = ""
+    return Profile(
+        name=name if isinstance(name, str) else "", avatar=avatar, email=email
+    )
 
 
 class Snapshot(BaseModel):
@@ -240,6 +302,10 @@ class Snapshot(BaseModel):
     next_day_at: str = ""
     sites: list[Site]
     profile: Profile | None = None
+    # 「PT 档案」展示用账号资料：不受「隐藏用户名」影响，隐私模式下仍为空。
+    owner: Profile | None = None
+    # 各站账号名与邮箱按使用次数汇总，供「PT 档案」展示最多使用的身份。
+    identities: Identities | None = None
     revision: str = ""
     monitor: MonitorMeta | None = None
 

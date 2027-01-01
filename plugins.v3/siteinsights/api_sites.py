@@ -101,6 +101,10 @@ class ApiUser(BaseModel):
     signed_today: bool | None = None
     sign_message: str = ""
     profile_message: str = ""
+    # 「PT 档案」汇总用：账号邮箱、发布数与每小时魔力（开放接口提供时填充）。
+    email: str = ""
+    releases: int | None = None
+    hourly_bonus: float | None = None
     # 站点仅允许 API Key 接入且开放接口不提供网页个人中心数据。
     api_only: bool = False
 
@@ -297,6 +301,47 @@ def _read_mteam(site: Any, key: str, use_system_proxy: bool) -> ApiUser:
     ]
     last_active = max((stamp for stamp in stamps if stamp), default="")
     role = str(info.get("role") or "")
+    hourly_bonus = None
+    _status, bonus_data, bonus_error = _request(
+        site,
+        "POST",
+        "https://api.m-team.cc/api/tracker/mybonus",
+        {"x-api-key": key},
+        use_system_proxy,
+        {},
+    )
+    if (
+        not bonus_error
+        and isinstance(bonus_data, dict)
+        and str(bonus_data.get("code")) == "0"
+    ):
+        bonus_payload = (
+            bonus_data.get("data") if isinstance(bonus_data.get("data"), dict) else {}
+        )
+        params = (
+            bonus_payload.get("formulaParams")
+            if isinstance(bonus_payload.get("formulaParams"), dict)
+            else {}
+        )
+        hourly_bonus = _number(params.get("finalBs"))
+    releases = None
+    _status, peer_data, peer_error = _request(
+        site,
+        "POST",
+        "https://api.m-team.cc/api/tracker/myPeerStatistics",
+        {"x-api-key": key},
+        use_system_proxy,
+        {},
+    )
+    if (
+        not peer_error
+        and isinstance(peer_data, dict)
+        and str(peer_data.get("code")) == "0"
+    ):
+        peer_payload = (
+            peer_data.get("data") if isinstance(peer_data.get("data"), dict) else {}
+        )
+        releases = _integer(peer_payload.get("uploadCount"))
     return ApiUser(
         source="M-Team API",
         userid=str(info.get("id") or ""),
@@ -309,6 +354,9 @@ def _read_mteam(site: Any, key: str, use_system_proxy: bool) -> ApiUser:
         bonus=_number(counts.get("bonus")),
         unread=None,
         last_active=last_active,
+        email=str(info.get("email") or "").strip(),
+        releases=releases,
+        hourly_bonus=hourly_bonus,
         sign_message="M-Team 开放接口未提供签到状态",
         profile_message="已读取站点 API 最近登录时间。",
     )
@@ -356,6 +404,9 @@ def _read_hdarea(site: Any, key: str, use_system_proxy: bool) -> ApiUser:
         signed_today=signed_today,
         sign_message=sign_message,
         profile_message="已读取站点 API 最近活跃时间。",
+        email=str(info.get("email") or "").strip(),
+        releases=_integer(info.get("uploaded_torrents_count")),
+        hourly_bonus=_number(info.get("hourly_bonus")),
     )
 
 
@@ -464,6 +515,9 @@ def _read_piggo(site: Any, key: str, use_system_proxy: bool) -> ApiUser:
     stats = user.get("stats") if isinstance(user.get("stats"), dict) else {}
     level = user.get("class") if isinstance(user.get("class"), dict) else {}
     last_active = _stamp(str(user.get("last_access") or "").split(" (")[0])
+    hourly_bonus = _number(stats.get("seedbonus_per_hour"))
+    if hourly_bonus is None:
+        hourly_bonus = _number(stats.get("seed_points_per_hour"))
     return ApiUser(
         source="Piggo API",
         userid=str(user.get("id") or ""),
@@ -474,6 +528,9 @@ def _read_piggo(site: Any, key: str, use_system_proxy: bool) -> ApiUser:
         download=_number(stats.get("downloaded")),
         bonus=_number(stats.get("bonus")),
         last_active=last_active,
+        email=str(user.get("email") or "").strip(),
+        releases=_integer(stats.get("uploads")),
+        hourly_bonus=hourly_bonus,
         sign_message="猪猪实验室开放接口未提供签到状态",
         profile_message=(
             "已读取站点 API 最近活跃时间。"

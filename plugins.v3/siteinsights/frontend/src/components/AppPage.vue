@@ -19,6 +19,8 @@ import { resolveTheme, useHostEnvironment } from '../hostEnv';
 import {
   type Host,
   type Config,
+  type LowPrivacySite,
+  type NativeBridge,
   type Snapshot,
   type Metric,
   type RefreshStatus,
@@ -56,10 +58,16 @@ const AnniversaryDialog = defineAsyncComponent(() => import('./AnniversaryDialog
 const StatusDialog = defineAsyncComponent(() => import('./StatusDialog.vue'));
 const ShareDialog = defineAsyncComponent(() => import('./ShareDialog.vue'));
 const RankingDialog = defineAsyncComponent(() => import('./RankingDialog.vue'));
+const ProfileDialog = defineAsyncComponent(() => import('./ProfileDialog.vue'));
 const props = defineProps<Host>();
 const emit = defineEmits<{ close: [] }>();
 const canClose = typeof getCurrentInstance()?.vnode.props?.onClose === 'function';
 const { host } = useHostEnvironment(() => props.hostSdk);
+// App 原生桥：优先宿主显式传入的 nativeHost，其次 hostSdk.native（浏览器宿主两者皆无）。
+const nativeBridge = computed<NativeBridge | null>(() => {
+  const legacy = (props as unknown as { nativeHost?: NativeBridge | null }).nativeHost;
+  return legacy ?? props.hostSdk?.native ?? null;
+});
 const root = ref<HTMLElement>();
 const config = ref(settings());
 const theme = computed(() => resolveTheme(config.value.theme, host.value.theme));
@@ -99,6 +107,7 @@ const rankBy = ref<Metric>('up'),
   insightDialog = ref(false),
   anniversaryDialog = ref(false),
   limitDialog = ref(false),
+  profileDialog = ref(false),
   levelId = ref(''),
   period = ref(7),
   start = ref(''),
@@ -310,6 +319,7 @@ function navigate(tab: string, id = '') {
   insightDialog.value = false;
   anniversaryDialog.value = false;
   limitDialog.value = false;
+  profileDialog.value = false;
   levelId.value = '';
   editing.value = false;
   if (returning) void nextTick(restoreDirectory);
@@ -375,6 +385,21 @@ async function save(next: Config) {
     saving.value = false;
   }
 }
+// 低隐私站点存插件配置：先乐观更新界面，保存失败时回滚并提示。
+async function saveLowPrivacy(next: LowPrivacySite[]) {
+  const previous = config.value.low_privacy_sites;
+  const updated = settings({ ...config.value, low_privacy_sites: next });
+  config.value = updated;
+  if (!props.api.put) return;
+  try {
+    const res = await props.api.put(`plugin/${props.pluginId}`, updated);
+    if (!res || typeof res !== 'object' || !('success' in res) || res.success !== true)
+      throw Error();
+  } catch {
+    config.value = { ...config.value, low_privacy_sites: previous };
+    error.value = '低隐私站点保存未成功，请重试。';
+  }
+}
 function favorite(id: string) {
   const fav = config.value.favorites;
   return save({
@@ -391,6 +416,7 @@ const dialogOpen = computed(
     insightDialog.value ||
     anniversaryDialog.value ||
     limitDialog.value ||
+    profileDialog.value ||
     !!levelId.value,
 );
 watch(dialogOpen, (open) => root.value?.classList.toggle('si-dialog-open', open));
@@ -440,6 +466,7 @@ onDeactivated(() => {
   insightDialog.value = false;
   anniversaryDialog.value = false;
   limitDialog.value = false;
+  profileDialog.value = false;
   levelId.value = '';
   if (loading.value || saving.value || detail.value?.working) requestRefresh();
   loading.value = false;
@@ -456,6 +483,7 @@ onBeforeUnmount(() => {
   insightDialog.value = false;
   anniversaryDialog.value = false;
   limitDialog.value = false;
+  profileDialog.value = false;
   levelId.value = '';
   root.value?.classList.remove('si-dialog-open');
 });
@@ -529,10 +557,13 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
           <div v-if="sites.length && (site || active === '总览')" class="si-intro">
             <div class="si-welcome">
               {{ site ? '站点详情' : '数据总览' }}
-              <span
+              <button
                 v-if="!site && pageAgeInfo"
+                type="button"
                 class="si-pageage"
-                :title="`入圈自 ${pageAgeInfo.day}（${pageAgeInfo.site.name}），按最早注册站点起算`"
+                aria-haspopup="dialog"
+                :title="`入圈自 ${pageAgeInfo.day}（${pageAgeInfo.site.name}），按最早注册站点起算 · 点击查看 PT 档案`"
+                @click="profileDialog = true"
               >
                 <svg
                   viewBox="0 0 24 24"
@@ -547,7 +578,19 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
                   <path d="M12 7v5l3 2" />
                 </svg>
                 总P龄 <b>{{ pageAgeInfo.label }}</b>
-              </span>
+                <svg
+                  class="si-pageage-chev"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2.4"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M9 6l6 6-6 6" />
+                </svg>
+              </button>
               <small v-if="last">最近更新 {{ last }}</small>
             </div>
             <div class="si-segment">
@@ -828,6 +871,19 @@ const rounded = computed(() => history.value.some((p) => p.up_approx || p.down_a
       :version="last || today"
       :sites="data.sites"
       @close="limitDialog = false"
+    />
+    <ProfileDialog
+      v-if="profileDialog && !site && today"
+      :sites="data.sites"
+      :today="today"
+      :profile="data.owner ?? data.profile ?? null"
+      :identities="data.identities ?? null"
+      :low-privacy="config.low_privacy_sites"
+      :native="nativeBridge"
+      :generated="last || today"
+      close-label="关闭 PT 档案"
+      @update:low-privacy="saveLowPrivacy"
+      @close="profileDialog = false"
     />
     <LevelDialog
       v-if="levelSite && today"

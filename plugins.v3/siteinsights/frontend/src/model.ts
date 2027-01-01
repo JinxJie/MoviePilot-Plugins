@@ -112,7 +112,13 @@ export interface Site {
   alerts: string[];
   scarcity: { label: string; count: number; size: number }[];
   history: Point[];
+  releases?: number | null;
+  hourly_bonus?: number | null;
+  email?: string;
+  uid?: string;
+  low_privacy?: string;
 }
+export type LowPrivacySite = { id: string; name: string; uid: string; link: string };
 export const ENGINES = ['', 'nexusphp', 'unit3d', 'gazelle_json', 'custom'] as const;
 export type EngineOption = (typeof ENGINES)[number];
 export const ENGINE_LABELS: Record<EngineOption, string> = {
@@ -171,15 +177,48 @@ export interface LevelInfo {
   seeding_bonus_per_hour: number | null;
   progress: LevelProgress | null;
 }
-export type Profile = { name: string; avatar: string };
+export type Profile = { name: string; avatar: string; email?: string };
+export type Identity = { value: string; count: number };
+export type Identities = { usernames: Identity[]; emails: Identity[] };
 export type Snapshot = {
   revision?: string;
   today: string;
   next_day_at?: string;
   sites: Site[];
   profile?: Profile | null;
+  owner?: Profile | null;
+  identities?: Identities | null;
   monitor?: MonitorMeta | null;
 };
+export type NativePermission = { permission?: string; status?: string };
+export type NativeSaveResult = {
+  saved?: boolean;
+  cancelled?: boolean;
+  mimeType?: string;
+  destination?: string;
+};
+export type NativeDevice = {
+  checkPermission?: (
+    name: string,
+    options?: { request?: boolean },
+  ) => Promise<NativePermission | null>;
+  saveMedia?: (options: {
+    base64?: string;
+    apiPath?: string;
+    url?: string;
+    mimeType?: string;
+    fileName?: string;
+  }) => Promise<NativeSaveResult | null>;
+  share?: (options: {
+    title?: string;
+    text?: string;
+    url?: string;
+    base64?: string;
+    mimeType?: string;
+    fileName?: string;
+  }) => Promise<Record<string, unknown> | null>;
+};
+export type NativeBridge = { device?: NativeDevice };
 export interface HostSdk {
   readonly apiVersion: number;
   supports(capability: string): boolean;
@@ -187,6 +226,7 @@ export interface HostSdk {
     getSnapshot(): { theme: 'light' | 'dark' };
     subscribe(listener: (state: { theme: 'light' | 'dark' }) => void): () => void;
   };
+  readonly native?: NativeBridge;
 }
 export type RefreshRequest = { site_id?: string; force?: boolean };
 export type LimitRuleRefreshRequest = { site_id?: string; site?: string };
@@ -308,6 +348,7 @@ export const defaults = {
   days: 7,
   view: 'cards',
   favorites: [] as string[],
+  low_privacy_sites: [] as LowPrivacySite[],
   groups: {} as Record<string, string>,
   site_adapters: {} as Record<string, SiteAdapter>,
   metrics: ['upload', 'download', 'ratio', 'seeding'] as Tile[],
@@ -358,6 +399,23 @@ export function settings(input?: Partial<Config>): Config {
     }
   }
   cfg.site_adapters = adapters;
+  const lowPrivacy: LowPrivacySite[] = [];
+  const rawLowPrivacy = (cfg as unknown as { low_privacy_sites?: unknown }).low_privacy_sites;
+  if (Array.isArray(rawLowPrivacy)) {
+    for (const item of rawLowPrivacy) {
+      if (!item || typeof item !== 'object') continue;
+      const source = item as Record<string, unknown>;
+      const id = typeof source.id === 'string' ? source.id.trim().slice(0, 32) : '';
+      const name = typeof source.name === 'string' ? source.name.trim().slice(0, 60) : '';
+      const uid = typeof source.uid === 'string' ? source.uid.trim().slice(0, 40) : '';
+      const link = typeof source.link === 'string' ? source.link.trim().slice(0, 300) : '';
+      if (!id || !uid || !link.startsWith('https://')) continue;
+      if (lowPrivacy.some((entry) => entry.id === id)) continue;
+      lowPrivacy.push({ id, name, uid, link });
+      if (lowPrivacy.length >= 3) break;
+    }
+  }
+  cfg.low_privacy_sites = lowPrivacy;
   return cfg;
 }
 export function payload<T>(raw: unknown): T {
@@ -787,4 +845,209 @@ export function totalPageAge(sites: Site[], today: string) {
     if (!earliest || day < earliest.day) earliest = { site, day, label };
   }
   return earliest;
+}
+export type ProfileMetricKey =
+  | 'sites'
+  | 'releases'
+  | 'upload'
+  | 'download'
+  | 'seeding'
+  | 'size'
+  | 'bonus'
+  | 'hourly'
+  | 'ratio'
+  | 'pageage';
+export type ProfileTop = { id: string; name: string; icon: string; value: string };
+export type ProfileMetric = {
+  key: ProfileMetricKey;
+  label: string;
+  value: string;
+  unit: string;
+  note: string;
+  top: ProfileTop[];
+};
+function sizeParts(n: number | null) {
+  if (n == null) return { value: '—', unit: '' };
+  const text = fmt(n);
+  const gap = text.lastIndexOf(' ');
+  return gap < 0
+    ? { value: text, unit: '' }
+    : { value: text.slice(0, gap), unit: text.slice(gap + 1) };
+}
+function compactParts(n: number | null) {
+  if (n == null || !Number.isFinite(n)) return { value: '—', unit: '' };
+  const abs = Math.abs(n);
+  if (abs >= 1e9) return { value: (n / 1e9).toFixed(2), unit: 'B' };
+  if (abs >= 1e6) return { value: (n / 1e6).toFixed(2), unit: 'M' };
+  if (abs >= 1e3) return { value: (n / 1e3).toFixed(2), unit: 'K' };
+  return { value: Number(n.toFixed(2)).toLocaleString('zh-CN'), unit: '' };
+}
+function compactText(n: number) {
+  const parts = compactParts(n);
+  return parts.unit ? `${parts.value} ${parts.unit}` : parts.value;
+}
+function countText(n: number) {
+  return Math.round(n).toLocaleString('zh-CN');
+}
+// 「PT 档案」汇总：各指标取站点最新快照合计，并列出贡献前三的站点；
+// 时魔按最近一日魔力增量 ÷ 24 折算，发布数待接入站点个人中心后自动出现。
+export function profileSummary(sites: Site[], today: string): ProfileMetric[] {
+  const points = sites
+    .map((site) => ({ site, point: site.history.at(-1) }))
+    .filter((row): row is { site: Site; point: Point } => !!row.point);
+  const total = (pick: (p: Point) => number | null | undefined) =>
+    sum(points.map((row) => pick(row.point) ?? null));
+  const ranked = (pick: (p: Point) => number | null) =>
+    points
+      .map((row) => ({ site: row.site, n: pick(row.point) }))
+      .filter(
+        (row): row is { site: Site; n: number } =>
+          row.n != null && Number.isFinite(row.n) && row.n > 0,
+      )
+      .sort((a, b) => b.n - a.n);
+  const items = (list: { site: Site; n: number }[], format: (n: number) => string): ProfileTop[] =>
+    list.map((row) => ({
+      id: row.site.id,
+      name: row.site.name,
+      icon: row.site.icon,
+      value: format(row.n),
+    }));
+  const metric = (
+    key: ProfileMetricKey,
+    label: string,
+    value: { value: string; unit: string },
+    top: ProfileTop[],
+    note: string,
+  ): ProfileMetric => ({
+    key,
+    label,
+    value: value.value,
+    unit: value.unit,
+    note: top.length ? '' : note,
+    top,
+  });
+  const upload = total((p) => p.upload);
+  const download = total((p) => p.download);
+  const seeding = total((p) => p.seeding);
+  const size = total((p) => p.size);
+  const bonus = total((p) => p.bonus);
+  // 时魔优先取个人中心实测值，缺失时按最近一日魔力增量 ÷ 24 折算。
+  const hourlyOf = (site: Site, p: Point) => {
+    if (
+      typeof site.hourly_bonus === 'number' &&
+      Number.isFinite(site.hourly_bonus) &&
+      site.hourly_bonus >= 0
+    )
+      return site.hourly_bonus;
+    return p.bonus_delta != null && p.bonus_delta > 0 ? p.bonus_delta / 24 : null;
+  };
+  const hourly = points
+    .map((row) => ({ site: row.site, n: hourlyOf(row.site, row.point) }))
+    .filter((row): row is { site: Site; n: number } => row.n != null && row.n > 0)
+    .sort((a, b) => b.n - a.n);
+  const ratioOf = (p: Point) =>
+    p.download != null && p.download > 0 && p.upload != null ? p.upload / p.download : null;
+  const ratio = upload != null && download != null && download > 0 ? upload / download : null;
+  const ages = sites
+    .map((site) => {
+      const day = (site.joined || '').slice(0, 10);
+      return { site, day, label: pageAge(day, today) };
+    })
+    .filter((row) => row.label)
+    .sort((a, b) => a.day.localeCompare(b.day));
+  const releases = sites
+    .filter(
+      (site): site is Site & { releases: number } =>
+        typeof site.releases === 'number' && Number.isFinite(site.releases) && site.releases >= 0,
+    )
+    .sort((a, b) => b.releases - a.releases);
+  const releasesTotal = releases.length ? sum(releases.map((site) => site.releases)) : null;
+  const levels = new Set(sites.map((site) => site.level).filter(Boolean));
+  const snapshots = sites.filter((site) => site.history.length > 0).length;
+  const none = '暂无快照数据';
+  return [
+    metric(
+      'sites',
+      '总站点数',
+      { value: sites.length.toLocaleString('zh-CN'), unit: '站' },
+      [],
+      `已采集快照 ${snapshots} 站 · 覆盖等级 ${levels.size} 种`,
+    ),
+    metric(
+      'releases',
+      '总发布数',
+      releasesTotal != null
+        ? { value: countText(releasesTotal), unit: '个' }
+        : { value: '—', unit: '' },
+      items(
+        releases
+          .filter((site) => site.releases > 0)
+          .slice(0, 3)
+          .map((site) => ({ site, n: site.releases })),
+        countText,
+      ),
+      releases.length ? `已采集 ${releases.length} 站发布数` : '个人中心未显示发布数',
+    ),
+    metric(
+      'upload',
+      '总上传量',
+      sizeParts(upload),
+      items(ranked((p) => p.upload).slice(0, 3), (n) => fmt(n)),
+      none,
+    ),
+    metric(
+      'download',
+      '总下载量',
+      sizeParts(download),
+      items(ranked((p) => p.download).slice(0, 3), (n) => fmt(n)),
+      none,
+    ),
+    metric(
+      'seeding',
+      '总做种数',
+      seeding != null ? { value: countText(seeding), unit: '个' } : { value: '—', unit: '' },
+      items(ranked((p) => p.seeding).slice(0, 3), countText),
+      none,
+    ),
+    metric(
+      'size',
+      '总做种量',
+      sizeParts(size),
+      items(ranked((p) => p.size).slice(0, 3), (n) => fmt(n)),
+      none,
+    ),
+    metric(
+      'bonus',
+      '总积分值',
+      compactParts(bonus),
+      items(ranked((p) => p.bonus).slice(0, 3), compactText),
+      none,
+    ),
+    metric(
+      'hourly',
+      '总时魔值',
+      compactParts(hourly.length ? hourly.reduce((acc, row) => acc + row.n, 0) : null),
+      items(hourly.slice(0, 3), compactText),
+      '暂无魔力增量数据',
+    ),
+    metric(
+      'ratio',
+      '总分享率',
+      ratio != null ? { value: ratio.toFixed(2), unit: '' } : { value: '—', unit: '' },
+      items(ranked(ratioOf).slice(0, 3), (n) => n.toFixed(2)),
+      '暂无下载记录',
+    ),
+    metric(
+      'pageage',
+      '总P龄',
+      ages.length ? { value: ages[0].label, unit: '' } : { value: '—', unit: '' },
+      ages.slice(0, 3).map((row) => ({
+        id: row.site.id,
+        name: row.site.name,
+        icon: row.site.icon,
+        value: row.label,
+      })),
+      '缺少注册时间',
+    ),
+  ];
 }

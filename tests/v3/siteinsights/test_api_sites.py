@@ -83,7 +83,13 @@ def test_piggo_api_reads_last_access(monkeypatch):
                 "last_access": "2026-12-18 17:47:07 (1天20小时前)",
                 "created_at": "2025-11-24 22:40:31",
                 "class": {"name": "猪仔"},
-                "stats": {"uploaded": 1231453023109, "downloaded": 251427385508},
+                "email": "jiediao1995@gmail.com",
+                "stats": {
+                    "uploaded": 1231453023109,
+                    "downloaded": 251427385508,
+                    "uploads": 4,
+                    "seedbonus_per_hour": 109.738,
+                },
             }
         }
     }
@@ -96,6 +102,8 @@ def test_piggo_api_reads_last_access(monkeypatch):
     assert result.username == "jiediao" and result.level == "猪仔"
     assert result.join_at == "2025-11-24 22:40:31"
     assert result.last_active == "2026-12-18 17:47:07"
+    assert result.email == "jiediao1995@gmail.com"
+    assert result.releases == 4 and result.hourly_bonus == 109.738
     assert "最近活跃" in result.profile_message
     assert calls[0][0] == "POST"
     assert calls[0][1] == "https://api.piggo.me/v1/api/me"
@@ -118,6 +126,9 @@ def test_hdarea_and_mteam_api_fields(monkeypatch):
             "seeding_size": 9256942219748,
             "unread_messages_count": 0,
             "signed_in_today": True,
+            "email": "jiediao1995@gmail.com",
+            "uploaded_torrents_count": 6,
+            "hourly_bonus": 88.5,
         },
     }
     _client(
@@ -129,6 +140,8 @@ def test_hdarea_and_mteam_api_fields(monkeypatch):
     assert result.level == "Elite User"
     assert result.last_active == "2026-12-16 22:21:06"
     assert result.signed_today is True
+    assert result.email == "jiediao1995@gmail.com"
+    assert result.releases == 6 and result.hourly_bonus == 88.5
     assert "已签到" in result.sign_message
 
     mteam = {
@@ -148,17 +161,37 @@ def test_hdarea_and_mteam_api_fields(monkeypatch):
                 "lastLogin": "2026-12-12 12:30:43",
                 "lastBrowse": "2026-12-12 12:34:31",
             },
+            "email": "jiediao1995@gmail.com",
         },
     }
-    _client(
-        monkeypatch,
-        lambda url: SimpleNamespace(status_code=200, text=json.dumps(mteam)),
-    )
+    mteam_bonus = {
+        "code": "0",
+        "data": {"formulaParams": {"finalBs": "115.409"}},
+    }
+    mteam_peer = {
+        "code": "0",
+        "data": {"uploadCount": "35", "seederCount": "1505"},
+    }
+
+    def mteam_response(url):
+        payload = mteam
+        if url.endswith("/api/tracker/mybonus"):
+            payload = mteam_bonus
+        elif url.endswith("/api/tracker/myPeerStatistics"):
+            payload = mteam_peer
+        return SimpleNamespace(status_code=200, text=json.dumps(payload))
+
+    calls = _client(monkeypatch, mteam_response)
     result = api_sites.read_api_user(_site("https://kp.m-team.cc/"))
     assert result is not None and result.ok
     assert result.level == "Ultimate User"
     assert result.last_active == "2026-12-12 12:34:31"
     assert result.signed_today is None
+    assert result.email == "jiediao1995@gmail.com"
+    assert result.hourly_bonus == 115.409 and result.releases == 35
+    urls = [call[1] for call in calls]
+    assert "https://api.m-team.cc/api/tracker/mybonus" in urls
+    assert "https://api.m-team.cc/api/tracker/myPeerStatistics" in urls
 
 
 def test_api_error_is_sanitized(monkeypatch):

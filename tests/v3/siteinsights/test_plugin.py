@@ -659,18 +659,34 @@ def test_api_models_and_admin(monkeypatch):
     user.name = "admin"
     user.settings = {"nickname": "Alex"}
     user.avatar = "data:image/ico;base64,YWJj"
-    assert client.get("/snapshot").json()["profile"] == {
+    user.email = "alex@example.org"
+    snapshot = client.get("/snapshot").json()
+    assert snapshot["profile"] == {
         "name": "Alex",
         "avatar": user.avatar,
+        "email": "alex@example.org",
     }
-    for flag in ("privacy", "hide_username"):
-        inst.init_plugin({flag: True})
-        assert client.get("/snapshot").json()["profile"] is None
+    assert snapshot["owner"] == snapshot["profile"]
+    inst.init_plugin({"hide_username": True})
+    hidden = client.get("/snapshot").json()
+    assert hidden["profile"] is None
+    # 「隐藏用户名」只影响站点账号与页面称呼，「PT 档案」仍展示账号资料。
+    assert hidden["owner"] == {
+        "name": "Alex",
+        "avatar": user.avatar,
+        "email": "alex@example.org",
+    }
+    inst.init_plugin({"privacy": True})
+    private = client.get("/snapshot").json()
+    assert private["profile"] is None
+    assert private["owner"] is None
     user.avatar = "https://example.org/external"
     user.settings = None
     assert stats.viewer(user, stats.Preferences()) == stats.Profile(
-        name="admin", avatar=""
+        name="admin", avatar="", email="alex@example.org"
     )
+    user.email = "not-an-email"
+    assert stats.viewer(user, stats.Preferences()).email == ""
 
 
 def test_homepage_and_privacy(monkeypatch):
@@ -845,3 +861,278 @@ def test_fallback_skips_invalid_older_timestamp():
     assert site.updated.startswith("2026-12-10")
     assert "最近采集失败" in site.alerts
     assert "暂无有效快照" not in site.alerts
+
+
+def test_profile_stats_cache_and_identities(monkeypatch):
+    instance = SiteInsights()
+    instance.init_plugin({"enabled": True})
+    storage: dict = {}
+    monkeypatch.setattr(
+        instance, "get_data", lambda key, plugin_id=None: storage.get(key)
+    )
+    monkeypatch.setattr(
+        instance, "save_data", lambda key, value: storage.__setitem__(key, value)
+    )
+    calls: list = []
+    monkeypatch.setattr(
+        plugin,
+        "read_profile_stats",
+        lambda host, **kwargs: (
+            calls.append(kwargs)
+            or {
+                "releases": 9,
+                "email": "jiediao1995@gmail.com",
+                "bonus_per_hour": 147.17,
+                "message": "ok",
+            }
+        ),
+    )
+    host = SimpleNamespace(id=1, domain="a.invalid", cookie="c=1", is_active=True)
+    now = plugin.plugin_now()
+    instance._load_profile_stats(
+        "1", host, stats.Preferences(), now, userid="1", username="jiediao"
+    )
+    assert calls and storage["profile-stats"]["1"]["releases"] == 9
+    assert storage["profile-stats"]["1"]["ok"] is True
+    # 24 小时内重复刷新复用缓存，不重复请求个人中心。
+    instance._load_profile_stats(
+        "1", host, stats.Preferences(), now, userid="1", username="jiediao"
+    )
+    assert len(calls) == 1
+    # 缺少 Cookie 与隐私模式都不请求。
+    instance._load_profile_stats(
+        "2",
+        SimpleNamespace(id=2, domain="b.invalid", cookie="", is_active=True),
+        stats.Preferences(),
+        now,
+    )
+    instance._load_profile_stats(
+        "1", host, stats.Preferences(privacy=True), now, force=True
+    )
+    assert len(calls) == 1
+
+    def site(site_id, username):
+        item = stats.Site(id=site_id, name=f"站点{site_id}", username="")
+        item._username = username
+        return item
+
+    storage["profile-stats"]["3"] = {
+        "saved_at": now.isoformat(timespec="seconds"),
+        "ok": True,
+        "releases": None,
+        "email": "jiediao1995@gmail.com",
+        "bonus_per_hour": None,
+    }
+    storage["profile-stats"]["2"] = {
+        "saved_at": now.isoformat(timespec="seconds"),
+        "ok": True,
+        "releases": None,
+        "email": "244017248@qq.com",
+        "bonus_per_hour": 20.0,
+    }
+    data = stats.Snapshot(
+        today="2026-12-31",
+        sites=[
+            site("1", "jiediao"),
+            site("2", "diaojie"),
+            site("3", "jiediao"),
+            site("4", "2.156 TB"),
+        ],
+    )
+    instance._apply_profile_stats(data, stats.Preferences())
+    first, second, third = data.sites[:3]
+    assert first.releases == 9 and first.hourly_bonus == 147.17
+    assert first.email == "jiediao1995@gmail.com"
+    assert second.releases is None and second.hourly_bonus == 20.0
+    assert third.email == "jiediao1995@gmail.com"
+    # 流量数值误填的用户名（如 "2.156 TB"）不计入身份汇总。
+    assert data.identities.usernames == [
+        stats.Identity(value="jiediao", count=2),
+        stats.Identity(value="diaojie", count=1),
+    ]
+    assert data.identities.emails == [
+        stats.Identity(value="jiediao1995@gmail.com", count=2),
+        stats.Identity(value="244017248@qq.com", count=1),
+    ]
+
+    private = stats.Snapshot(today="2026-12-31", sites=[stats.Site(id="1", name="A")])
+    instance._apply_profile_stats(private, stats.Preferences(privacy=True))
+    assert private.sites[0].email == "" and private.sites[0].releases is None
+    assert private.identities.usernames == [] and private.identities.emails == []
+
+
+def test_profile_stats_merges_api_and_tnode(monkeypatch):
+    from app.plugins.siteinsights.api_sites import ApiUser
+
+    instance = SiteInsights()
+    instance.init_plugin({"enabled": True})
+    storage: dict = {}
+    monkeypatch.setattr(
+        instance, "get_data", lambda key, plugin_id=None: storage.get(key)
+    )
+    monkeypatch.setattr(
+        instance, "save_data", lambda key, value: storage.__setitem__(key, value)
+    )
+    now = plugin.plugin_now()
+    page_calls: list = []
+    monkeypatch.setattr(
+        plugin,
+        "read_profile_stats",
+        lambda *a, **k: (
+            page_calls.append("page")
+            or {
+                "releases": None,
+                "email": "",
+                "bonus_per_hour": None,
+                "message": "",
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        plugin,
+        "read_api_user",
+        lambda host, proxy=False: ApiUser(
+            source="API",
+            username="jiediao",
+            email="jiediao1995@gmail.com",
+            releases=35,
+            hourly_bonus=115.409,
+        ),
+    )
+    # 仅 API Key 的站点不发网页请求，直接使用开放接口字段。
+    host = SimpleNamespace(
+        id=9,
+        domain="m-team.cc",
+        cookie="",
+        apikey="key",
+        ua="",
+        url="https://kp.m-team.cc/",
+    )
+    instance._load_profile_stats("9", host, stats.Preferences(), now)
+    assert page_calls == []
+    saved = storage["profile-stats"]["9"]
+    assert saved["version"] == plugin.PROFILE_STATS_VERSION
+    assert saved["email"] == "jiediao1995@gmail.com"
+    assert saved["releases"] == 35 and saved["bonus_per_hour"] == 115.409
+    assert saved["username"] == "jiediao"
+
+    # TNode 站点通过开放接口补邮箱与用户名。
+    monkeypatch.setattr(plugin, "read_api_user", lambda host, proxy=False: None)
+    monkeypatch.setattr(plugin.tnode, "is_tnode", lambda host: True)
+    monkeypatch.setattr(
+        plugin.tnode,
+        "read_user",
+        lambda host, proxy=False: ApiUser(
+            source="TNode API", username="jiediao", email="zhuque@example.org"
+        ),
+    )
+    tnode_host = SimpleNamespace(
+        id=35,
+        domain="zhuque.in",
+        cookie="c=1",
+        apikey="",
+        ua="",
+        url="https://zhuque.in/",
+    )
+    instance._load_profile_stats("35", tnode_host, stats.Preferences(), now)
+    tnode_saved = storage["profile-stats"]["35"]
+    assert tnode_saved["email"] == "zhuque@example.org"
+    assert tnode_saved["username"] == "jiediao"
+    assert page_calls == ["page"]
+
+
+def test_profile_stats_low_privacy_uid_and_link(monkeypatch):
+    instance = SiteInsights()
+    instance.init_plugin({"enabled": True})
+    storage: dict = {}
+    monkeypatch.setattr(
+        instance, "get_data", lambda key, plugin_id=None: storage.get(key)
+    )
+    monkeypatch.setattr(
+        instance, "save_data", lambda key, value: storage.__setitem__(key, value)
+    )
+    now = plugin.plugin_now()
+    monkeypatch.setattr(
+        plugin,
+        "read_profile_stats",
+        lambda *a, **k: {
+            "releases": None,
+            "email": "",
+            "bonus_per_hour": None,
+            "uid": "5962",
+            "engine": "unit3d",
+            "message": "",
+        },
+    )
+    host = SimpleNamespace(
+        id=43,
+        domain="monikadesign.uk",
+        cookie="c=1",
+        apikey="",
+        ua="",
+        url="https://monikadesign.uk/",
+    )
+    instance._load_profile_stats(
+        "43", host, stats.Preferences(), now, username="jiediao"
+    )
+    saved = storage["profile-stats"]["43"]
+    assert saved["uid"] == "5962"
+    assert saved["low_privacy"] == "https://monikadesign.uk/users/jiediao"
+
+    site = stats.Site(id="43", name="莫妮卡", url="https://monikadesign.uk/")
+    data = stats.Snapshot(today="2026-12-31", sites=[site])
+    instance._apply_profile_stats(data, stats.Preferences())
+    assert site.uid == "5962"
+    assert site.low_privacy == "https://monikadesign.uk/users/jiediao"
+
+    # 无解析缓存时用宿主 userid 兜底 NexusPHP 低隐私链接
+    fallback = stats.Site(id="10", name="观众", url="https://audiences.me/")
+    fallback._userid = "29756"
+    data2 = stats.Snapshot(today="2026-12-31", sites=[fallback])
+    instance._apply_profile_stats(data2, stats.Preferences())
+    assert fallback.uid == "29756"
+    assert fallback.low_privacy == "https://audiences.me/userdetails.php?id=29756"
+
+    private = stats.Snapshot(
+        today="2026-12-31",
+        sites=[stats.Site(id="43", name="X", url="https://x.invalid/")],
+    )
+    instance._apply_profile_stats(private, stats.Preferences(privacy=True))
+    assert private.sites[0].uid == "" and private.sites[0].low_privacy == ""
+
+    cfg = stats.Preferences(
+        low_privacy_sites=[
+            {
+                "id": "10",
+                "name": "观众",
+                "uid": "29756",
+                "link": "https://audiences.me/userdetails.php?id=29756",
+            },
+            {
+                "id": "10",
+                "name": "观众",
+                "uid": "29756",
+                "link": "https://audiences.me/userdetails.php?id=29756",
+            },
+            {"id": "2", "name": "无链接", "uid": "1", "link": "javascript:alert(1)"},
+            {
+                "id": "3",
+                "name": "家园",
+                "uid": "132629",
+                "link": "https://hdhome.org/userdetails.php?id=132629",
+            },
+            {
+                "id": "4",
+                "name": "朱雀",
+                "uid": "2046",
+                "link": "https://zhuque.in/user/info/2046",
+            },
+            {
+                "id": "5",
+                "name": "莫妮卡",
+                "uid": "5962",
+                "link": "https://monikadesign.uk/users/jiediao",
+            },
+        ]
+    )
+    assert [item.id for item in cfg.low_privacy_sites] == ["10", "3", "4"]

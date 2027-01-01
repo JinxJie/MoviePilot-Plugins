@@ -7,7 +7,7 @@ from pathlib import Path
 from threading import Event, Lock, Thread
 from time import monotonic
 from typing import TYPE_CHECKING, Annotated, Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
 from app.api.dependencies.auth import get_current_active_superuser
 from app.db.oper.site import SiteOper
@@ -47,6 +47,7 @@ from .levels import (
     preset_levels,
     read_level_profile,
     read_level_rules,
+    read_profile_stats,
 )
 from .limit_rules import parse_limit_quotes
 from .monitor import (
@@ -127,12 +128,15 @@ from .site_routes import adapter_fingerprint, adapter_signature
 from .statistics import (
     CronCheck,
     Directory,
+    Identities,
+    Identity,
     Preferences,
     Site,
     Snapshot,
     collect,
     collect_site,
     entries,
+    homepage,
     stored_icon,
     viewer,
 )
@@ -160,6 +164,38 @@ JOIN_TIME_RETRY = timedelta(minutes=30)
 SNAPSHOT_PERIODS = (1, 7, 30, 365)
 SNAPSHOT_EXTRA_LIMIT = 4
 SNAPSHOT_WAIT_SECONDS = 120.0
+# 个人中心「发布数 / 邮箱 / 每小时魔力」解析缓存有效期与失败重试间隔。
+PROFILE_STATS_TTL = timedelta(hours=24)
+PROFILE_STATS_FAIL = timedelta(minutes=30)
+PROFILE_STATS_LIMIT = 12
+# 缓存结构或解析口径变化时递增，旧缓存条目会在下次刷新时自动重读。
+PROFILE_STATS_VERSION = 4
+# 宿主用户数据偶发把流量等数值误填进用户名，汇总身份时排除这类非账号名。
+_IDENTITY_REJECT = re.compile(
+    r"^(?:\d[\d.,]*\s*(?:[KMGTPE]i?B|B)|\d[\d.,]*)$", re.IGNORECASE
+)
+
+
+def _low_privacy_link(host_site: Any, engine: str, uid: str, username: str) -> str:
+    """按站点实际架构生成低隐私个人主页链接；信息不足时返回空串。"""
+    base = homepage(getattr(host_site, "url", "") or "")
+    if base.startswith("http://"):
+        base = "https://" + base[len("http://") :]
+    if not base.startswith("https://"):
+        return ""
+    host = (urlsplit(base).hostname or "").lower().removeprefix("www.")
+    uid = str(uid or "").strip()
+    name = str(username or "").strip()
+    if host.endswith("m-team.cc"):
+        return urljoin(base, f"profile/detail?uid={quote(uid)}") if uid else ""
+    if host.endswith("zhuque.in"):
+        return urljoin(base, f"user/info/{quote(uid)}") if uid else ""
+    if engine == "unit3d" or host.endswith("colapt.com"):
+        target = name or uid
+        return urljoin(base, f"users/{quote(target)}") if target else ""
+    if engine == "gazelle_json":
+        return urljoin(base, f"user.php?id={quote(uid)}") if uid else ""
+    return urljoin(base, f"userdetails.php?id={quote(uid)}") if uid else ""
 
 
 class SiteInsights(_PluginBase):
@@ -169,7 +205,7 @@ class SiteInsights(_PluginBase):
         "等级保号、自动签到、定期报告与仪表盘。"
     )
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/siteinsights.png?h=6264376a"
-    plugin_version = "3.1.5"
+    plugin_version = "3.2.0"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "siteinsights_"
@@ -423,6 +459,8 @@ class SiteInsights(_PluginBase):
                 for site in snapshot.sites
             ]
         result.profile = viewer(_, cfg)
+        result.owner = viewer(_, cfg, hide_username=False)
+        self._apply_profile_stats(result, cfg)
         result.revision = str(cached.get("revision") or "")
         self._apply_join_times(result, cfg)
         self._apply_monitor(result, cfg)
@@ -657,6 +695,245 @@ class SiteInsights(_PluginBase):
             if cached_user and site.username and cached_user != site.username:
                 continue
             site.joined = join_at
+
+    def _profile_stats_cache(self) -> dict[str, Any]:
+        try:
+            stored = self.get_data(key="profile-stats")
+        except (
+            SQLAlchemyError,
+            RuntimeError,
+            AttributeError,
+            TypeError,
+            ValueError,
+        ):
+            return {}
+        return dict(stored) if isinstance(stored, dict) else {}
+
+    def _remember_profile_stats(self, site_id: str, stats: dict[str, Any]) -> None:
+        value = {
+            "version": PROFILE_STATS_VERSION,
+            "saved_at": plugin_now().isoformat(timespec="seconds"),
+            "ok": bool(
+                stats.get("releases") is not None
+                or stats.get("email")
+                or stats.get("bonus_per_hour") is not None
+                or stats.get("username")
+                or stats.get("uid")
+            ),
+            "releases": stats.get("releases"),
+            "email": str(stats.get("email") or ""),
+            "bonus_per_hour": stats.get("bonus_per_hour"),
+            "username": str(stats.get("username") or "").strip(),
+            "uid": str(stats.get("uid") or "").strip(),
+            "low_privacy": str(stats.get("low_privacy") or "").strip(),
+        }
+        lock = getattr(self, "_profile_stats_lock", None)
+        if lock is None:
+            lock = Lock()
+            self._profile_stats_lock = lock
+        with lock:
+            cache = self._profile_stats_cache()
+            cache[str(site_id)] = value
+            self.save_data(key="profile-stats", value=cache)
+
+    def _load_profile_stats(
+        self,
+        site_id: str,
+        host_site: Any,
+        cfg: Preferences,
+        now: datetime,
+        *,
+        userid: str = "",
+        username: str = "",
+        force: bool = False,
+    ) -> None:
+        """按日读取个人中心的发布数、邮箱与真实时魔，失败后短暂退避。
+
+        有网页 Cookie 时读取个人中心与附属页面（mybonus / 发布列表）；
+        仅 API Key 的站点与 TNode 站点通过开放接口补充邮箱、发布数与时魔。
+        """
+        if self._stopped or cfg.privacy or host_site is None:
+            return
+        has_cookie = bool(str(getattr(host_site, "cookie", "") or "").strip())
+        has_key = bool(str(getattr(host_site, "apikey", "") or "").strip())
+        is_tnode = tnode.is_tnode(host_site)
+        if not has_cookie and not has_key and not is_tnode:
+            return
+        site_id = str(site_id)
+        cached = self._profile_stats_cache().get(site_id)
+        if (
+            isinstance(cached, dict)
+            and cached.get("version") == PROFILE_STATS_VERSION
+            and not force
+        ):
+            try:
+                saved_at = datetime.fromisoformat(str(cached.get("saved_at") or ""))
+                if saved_at.tzinfo is None:
+                    saved_at = saved_at.replace(tzinfo=now.tzinfo)
+                ttl = PROFILE_STATS_TTL if cached.get("ok") else PROFILE_STATS_FAIL
+                if timedelta(0) <= now - saved_at <= ttl:
+                    return
+            except (TypeError, ValueError):
+                pass
+        if not userid and not username:
+            try:
+                userid, username = latest_account(
+                    SiteOper().get_userdata_by_domain(host_site.domain)
+                )
+            except (
+                SQLAlchemyError,
+                RuntimeError,
+                AttributeError,
+                TypeError,
+                ValueError,
+            ):
+                userid, username = "", ""
+        adapter = cfg.site_adapters.get(site_id)
+        stats: dict[str, Any] = {
+            "releases": None,
+            "email": "",
+            "bonus_per_hour": None,
+            "username": "",
+            "uid": "",
+            "engine": "",
+            "message": "",
+        }
+        if has_cookie:
+            try:
+                with site_slot():
+                    stats.update(
+                        read_profile_stats(
+                            host_site,
+                            adapter=adapter,
+                            userid=userid,
+                            username=username,
+                            today=now.date(),
+                            use_system_proxy=cfg.use_system_proxy,
+                        )
+                    )
+            except (
+                SQLAlchemyError,
+                RuntimeError,
+                ValueError,
+                TypeError,
+                AttributeError,
+                OSError,
+                OverflowError,
+            ):
+                pass
+        if (
+            not stats.get("email")
+            or stats.get("releases") is None
+            or stats.get("bonus_per_hour") is None
+        ):
+            try:
+                api_user = read_api_user(host_site, cfg.use_system_proxy)
+            except (
+                SQLAlchemyError,
+                RuntimeError,
+                ValueError,
+                TypeError,
+                AttributeError,
+                OSError,
+                OverflowError,
+            ):
+                api_user = None
+            if api_user is not None and api_user.ok:
+                stats["email"] = stats.get("email") or api_user.email
+                if stats.get("releases") is None:
+                    stats["releases"] = api_user.releases
+                if stats.get("bonus_per_hour") is None:
+                    stats["bonus_per_hour"] = api_user.hourly_bonus
+                if not stats.get("username"):
+                    stats["username"] = api_user.username
+                if not stats.get("uid"):
+                    stats["uid"] = api_user.userid
+        if is_tnode and (not stats.get("email") or not stats.get("username")):
+            try:
+                tnode_user = tnode.read_user(host_site, cfg.use_system_proxy)
+            except (
+                SQLAlchemyError,
+                RuntimeError,
+                ValueError,
+                TypeError,
+                AttributeError,
+                OSError,
+                OverflowError,
+            ):
+                tnode_user = None
+            if tnode_user is not None and tnode_user.ok:
+                stats["email"] = stats.get("email") or tnode_user.email
+                if not stats.get("username"):
+                    stats["username"] = tnode_user.username
+                if not stats.get("uid"):
+                    stats["uid"] = tnode_user.userid
+        if not stats.get("uid"):
+            stats["uid"] = str(userid or "").strip()
+        if not stats.get("username"):
+            stats["username"] = str(username or "").strip()
+        stats["low_privacy"] = _low_privacy_link(
+            host_site,
+            str(stats.get("engine") or ""),
+            str(stats.get("uid") or ""),
+            str(stats.get("username") or ""),
+        )
+        self._remember_profile_stats(site_id, stats)
+
+    @staticmethod
+    def _rank_identities(counts: dict[str, int]) -> list[Identity]:
+        ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+        return [
+            Identity(value=value, count=count)
+            for value, count in ranked[:PROFILE_STATS_LIMIT]
+        ]
+
+    def _apply_profile_stats(self, data: Snapshot, cfg: Preferences) -> None:
+        """把个人中心解析结果附加到快照站点，并汇总各站账号名与邮箱。"""
+        if cfg.privacy:
+            data.identities = Identities()
+            return
+        cache = self._profile_stats_cache()
+        names: dict[str, int] = {}
+        emails: dict[str, int] = {}
+        for site in data.sites:
+            entry = cache.get(str(site.id))
+            cached_name = ""
+            uid = ""
+            link = ""
+            if isinstance(entry, dict):
+                cached_name = str(entry.get("username") or "").strip()
+                uid = str(entry.get("uid") or "").strip()
+                link = str(entry.get("low_privacy") or "").strip()
+                releases = entry.get("releases")
+                site.releases = (
+                    int(releases)
+                    if isinstance(releases, (int, float)) and releases >= 0
+                    else None
+                )
+                hourly = entry.get("bonus_per_hour")
+                site.hourly_bonus = (
+                    float(hourly)
+                    if isinstance(hourly, (int, float)) and hourly >= 0
+                    else None
+                )
+                site.email = str(entry.get("email") or "")
+            name = (
+                getattr(site, "_username", "") or site.username or cached_name
+            ).strip()
+            if name and not _IDENTITY_REJECT.match(name):
+                names[name] = names.get(name, 0) + 1
+            if site.email:
+                emails[site.email] = emails.get(site.email, 0) + 1
+            if not uid:
+                uid = str(getattr(site, "_userid", "") or "").strip()
+            if not link and uid:
+                link = _low_privacy_link(site, "", uid, cached_name)
+            site.uid = uid
+            site.low_privacy = link
+        data.identities = Identities(
+            usernames=self._rank_identities(names),
+            emails=self._rank_identities(emails),
+        )
 
     def _remember_join_time(
         self, site_id: str, join_at: str, *, username: str = ""
@@ -967,6 +1244,8 @@ class SiteInsights(_PluginBase):
                     raw = getattr(self, "_snapshot_cache", None) or {}
                     result = stored.model_copy()
                     result.profile = viewer(_, cfg)
+                    result.owner = viewer(_, cfg, hide_username=False)
+                    self._apply_profile_stats(result, cfg)
                     result.revision = str(raw.get("revision") or "")
                     self._apply_monitor(result, cfg)
                     return result
@@ -1016,6 +1295,8 @@ class SiteInsights(_PluginBase):
             result = collect(cfg, days)
             self._apply_join_times(result, cfg)
             result.profile = viewer(_, cfg)
+            result.owner = viewer(_, cfg, hide_username=False)
+            self._apply_profile_stats(result, cfg)
             self._supplement_signins(result)
             if cfg.retention:
                 with self._retention_lock:
@@ -3051,6 +3332,16 @@ class SiteInsights(_PluginBase):
                     self._checks.check(
                         host, attendance, fresh_profile, cfg.use_system_proxy
                     )
+                # 「PT 档案」所需的发布数、邮箱与真实时魔按日缓存，随刷新补齐。
+                self._load_profile_stats(
+                    site_id,
+                    host,
+                    cfg,
+                    now,
+                    userid=site._userid,
+                    username=site._username,
+                    force=fresh_profile,
+                )
         except (
             SQLAlchemyError,
             RuntimeError,

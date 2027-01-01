@@ -738,3 +738,219 @@ def test_level_info_cache_invalidates_on_adapter_or_domain_change(monkeypatch):
     site._domain = "two.invalid"
     assert instance.level(None, 1).parsed and calls == {"rules": 1, "seed": 4}
     assert storage["levels-info"]["1"]["signature"] != second_signature
+
+
+def test_profile_stats_parse_releases_email_and_hourly(monkeypatch):
+    from app.plugins.siteinsights.levels import read_profile_stats
+    from app.plugins.siteinsights.retention_profile import ProfilePage
+
+    html = """
+    <html><body>
+      <div>欢迎回来, diaojie (UID: 111014)</div>
+      <div>魔力值(147.17魔力/小时)</div>
+      <div>邮箱 <a href="/cdn-cgi/l/email-protection#bed4d7dbdad7dfd18f87878bfed9d3dfd7d290ddd1d3">[email protected]</a></div>
+      <div>发布员等级（发布资源9个）</div>
+    </body></html>
+    """
+    page = ProfilePage(root=LH.fromstring(html), message="ok", engine="nexusphp")
+    monkeypatch.setattr(levels, "read_profile_page", lambda *a, **k: page)
+    stats = read_profile_stats(SimpleNamespace(url="https://pttime.example/"))
+    assert stats["releases"] == 9
+    assert stats["email"] == "jiediao1995@gmail.com"
+    assert stats["bonus_per_hour"] == 147.17
+
+    unit3d = ProfilePage(
+        root=LH.fromstring(
+            '<p>发布 : 12 邮箱 admin@site.example</p><a href="mailto:me@other.example">mail</a>'
+        ),
+        message="ok",
+    )
+    monkeypatch.setattr(levels, "read_profile_page", lambda *a, **k: unit3d)
+    other = read_profile_stats(SimpleNamespace(url="https://www.site.example/"))
+    assert other["releases"] == 12
+    # 站点自身域名邮箱视为站点联系方式，不当作账号邮箱。
+    assert other["email"] == "me@other.example"
+
+    english = ProfilePage(
+        root=LH.fromstring("<p>Uploads: 1,204</p><p>Bonus per hour: 88.5</p>"),
+        message="ok",
+    )
+    monkeypatch.setattr(levels, "read_profile_page", lambda *a, **k: english)
+    en = read_profile_stats(SimpleNamespace(url="https://demo.example/"))
+    assert en["releases"] == 1204
+    assert en["bonus_per_hour"] == 88.5
+    assert en["email"] == ""
+
+    unit3d_zero = ProfilePage(
+        root=LH.fromstring("<p>总发布 : 0 总下载 : 59</p>"), message="ok"
+    )
+    monkeypatch.setattr(levels, "read_profile_page", lambda *a, **k: unit3d_zero)
+    zero = read_profile_stats(SimpleNamespace(url="https://demo.example/"))
+    assert zero["releases"] == 0
+
+    monkeypatch.setattr(
+        levels, "read_profile_page", lambda *a, **k: ProfilePage(message="no")
+    )
+    empty = read_profile_stats(SimpleNamespace(url="https://demo.example/"))
+    assert empty == {
+        "releases": None,
+        "email": "",
+        "bonus_per_hour": None,
+        "uid": "",
+        "engine": "",
+        "message": "no",
+    }
+
+
+def test_profile_stats_fetches_bonus_page_and_uploads_ajax(monkeypatch):
+    from app.plugins.siteinsights.levels import read_profile_stats
+    from app.plugins.siteinsights.retention_profile import ProfilePage
+
+    profile_html = """
+    <html><body>
+      <a href="logout.php">退出</a>
+      <a href="userdetails.php?id=123">个人中心</a>
+      <div>欢迎回来, diaojie (UID: 123)</div>
+    </body></html>
+    """
+    page = ProfilePage(
+        root=LH.fromstring(profile_html), message="ok", engine="nexusphp"
+    )
+    monkeypatch.setattr(levels, "read_profile_page", lambda *a, **k: page)
+    calls: list = []
+
+    def fake_fetch(host, url, *, params=None, referer="", use_system_proxy=False):
+        calls.append((url, params, referer))
+        if url.endswith("/mybonus.php"):
+            return (
+                '<html><body><a href="logout.php">退出</a>'
+                '<a href="userdetails.php?id=123">个人中心</a>'
+                "<div>你当前每小时能获取 88.5 个魔力值</div></body></html>"
+            )
+        if url.endswith("/getusertorrentlistajax.php"):
+            return "共有 <b>12</b>条记录"
+        return ""
+
+    monkeypatch.setattr(levels, "_fetch_profile_aux", fake_fetch)
+    site = SimpleNamespace(url="https://demo.example/", cookie="c=1", ua="")
+    stats = read_profile_stats(site, userid="123", username="diaojie")
+    assert stats["bonus_per_hour"] == 88.5
+    assert stats["releases"] == 12
+    assert calls[0][0] == "https://demo.example/mybonus.php"
+    assert calls[1][1] == {"userid": "123", "type": "uploaded"}
+    assert calls[1][2] == "https://demo.example/userdetails.php"
+
+    # 无记录、表格行数与汇总行三种发布列表响应
+    assert levels._parse_upload_list("No record.") == 0
+    table = (
+        "<table><tr><th>名称</th></tr><tr><td>a</td></tr><tr><td>b</td></tr></table>"
+    )
+    assert levels._parse_upload_list(table) == 2
+    summary = (
+        "<div>7 | 1.2 TB</div><table><tr><th>x</th></tr><tr><td>a</td></tr></table>"
+    )
+    assert levels._parse_upload_list(summary) == 7
+
+    # Unit3D：earnings 页取时魔，个人资料页 DOM 取发布数
+    unit_html = """
+    <html><body>
+      <a href="/logout">Logout</a>
+      <dl class="key-value">
+        <dt><a href="/users/diaojie/uploads">Uploads</a></dt><dd>5</dd>
+      </dl>
+    </body></html>
+    """
+    unit_page = ProfilePage(
+        root=LH.fromstring(unit_html), message="ok", engine="unit3d"
+    )
+    monkeypatch.setattr(levels, "read_profile_page", lambda *a, **k: unit_page)
+
+    def unit_fetch(host, url, **kwargs):
+        calls.append((url, None, ""))
+        if url.endswith("/users/diaojie/earnings"):
+            return (
+                '<html><body><a href="/logout">Logout</a>'
+                '<div class="panelV2"><dl class="key-value"><dt>a</dt><dd>1</dd>'
+                "<dt>Hourly</dt><dd>66.6</dd></dl></div></body></html>"
+            )
+        return ""
+
+    monkeypatch.setattr(levels, "_fetch_profile_aux", unit_fetch)
+    unit = read_profile_stats(site, userid="", username="diaojie")
+    assert unit["releases"] == 5
+    assert unit["bonus_per_hour"] == 66.6
+    assert calls[-1][0] == "https://demo.example/users/diaojie/earnings"
+
+
+def test_profile_stats_donor_doubles_mybonus_hourly(monkeypatch):
+    from app.plugins.siteinsights.levels import read_profile_stats
+    from app.plugins.siteinsights.retention_profile import ProfilePage
+
+    donor_html = """
+    <html><body>
+      <h1><img src="pic/flag.png" alt="Donor" /> diaojie</h1>
+      <a href="logout.php">退出</a>
+      <a href="userdetails.php?id=123">个人中心</a>
+    </body></html>
+    """
+    page = ProfilePage(root=LH.fromstring(donor_html), message="ok", engine="nexusphp")
+    monkeypatch.setattr(levels, "read_profile_page", lambda *a, **k: page)
+    monkeypatch.setattr(
+        levels,
+        "_fetch_profile_aux",
+        lambda host, url, **kwargs: (
+            '<html><body><a href="logout.php">退出</a>'
+            '<a href="userdetails.php?id=123">个人中心</a>'
+            "<div>你当前每小时能获取 50 个魔力值</div></body></html>"
+            if url.endswith("/mybonus.php")
+            else ""
+        ),
+    )
+    site = SimpleNamespace(url="https://demo.example/", cookie="c=1", ua="")
+    stats = read_profile_stats(site, userid="123", username="diaojie")
+    assert stats["bonus_per_hour"] == 100.0
+
+
+def test_profile_stats_reads_uid_from_profile(monkeypatch):
+    from app.plugins.siteinsights.levels import read_profile_stats
+    from app.plugins.siteinsights.retention_profile import ProfilePage
+
+    nexus = ProfilePage(
+        root=LH.fromstring(
+            '<a href="logout.php">退出</a>'
+            '<a href="userdetails.php?id=262778">个人中心</a>'
+            "<div>欢迎回来, jiediao</div>"
+        ),
+        message="ok",
+        engine="nexusphp",
+    )
+    monkeypatch.setattr(levels, "read_profile_page", lambda *a, **k: nexus)
+    monkeypatch.setattr(levels, "_fetch_profile_aux", lambda *a, **k: "")
+    stats = read_profile_stats(
+        SimpleNamespace(url="https://www.colapt.com/", cookie="c=1", ua=""),
+        userid="262778",
+        username="jiediao",
+    )
+    assert stats["uid"] == "262778"
+    assert stats["engine"] == "nexusphp"
+
+    unit3d = ProfilePage(
+        root=LH.fromstring(
+            '<a href="/logout">Logout</a>'
+            "<table><tr><td>用户 ID</td><td>5962</td></tr></table>"
+        ),
+        message="ok",
+        engine="unit3d",
+    )
+    monkeypatch.setattr(levels, "read_profile_page", lambda *a, **k: unit3d)
+    monkeypatch.setattr(
+        levels,
+        "_fetch_profile_aux",
+        lambda *a, **k: '<html><body><a href="/logout">Logout</a></body></html>',
+    )
+    unit = read_profile_stats(
+        SimpleNamespace(url="https://monikadesign.uk/", cookie="c=1", ua=""),
+        username="jiediao",
+    )
+    assert unit["uid"] == "5962"
+    assert unit["engine"] == "unit3d"
