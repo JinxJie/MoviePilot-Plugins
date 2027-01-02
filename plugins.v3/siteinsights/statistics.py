@@ -23,7 +23,14 @@ from app.sdk.logging import logger
 from app.sdk.network import RequestUtils
 from lxml import etree
 from PIL import Image
-from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    PrivateAttr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from sqlalchemy.exc import SQLAlchemyError
 
 from .clock import plugin_now
@@ -42,6 +49,37 @@ USERDATA_TRUNCATED_ALERT = "历史记录超过读取上限，仅读取最近部�
 # 部分站点页面只显示三位小数的 PB 流量，最小步长 0.001 PiB（约 1.02 TiB）。
 PB_STEP = 1024**5 / 1000
 PB_MIN = 1000 * 1024**4
+# 定时报告（日报 / 周报 / 月报）可独立勾选的汇报项目，顺序即通知中的展示顺序。
+REPORT_KINDS = ("daily", "weekly", "monthly")
+REPORT_ITEM_IDS = ("summary", "traffic", "signin", "online", "bonus")
+ALERT_ITEM_IDS = ("ratio", "idle", "seed_drop", "stale", "unread", "collect")
+ANNIVERSARY_ITEM_IDS = ("countdown", "date_years", "opened")
+DIAGNOSE_ITEM_IDS = ("modules", "network")
+RETENTION_NOTIFY_ITEM_IDS = ("overdue", "zero")
+SIGNIN_NOTIFY_ITEM_IDS = (
+    "summary",
+    "login_retry",
+    "failures",
+    "unconfirmed",
+    "done",
+)
+
+
+def default_report_items() -> dict[str, list[str]]:
+    return {kind: list(REPORT_ITEM_IDS) for kind in REPORT_KINDS}
+
+
+def _normalize_items(value: Any, allowed: tuple[str, ...]) -> list[str]:
+    """校验通知内容/提醒项目：非列表回退全选，过滤未知项并按固定顺序。"""
+    if not isinstance(value, list):
+        return list(allowed)
+    selected = {str(item) for item in value}
+    return [item for item in allowed if item in selected]
+
+
+def _legacy_alert_items(unread: bool) -> list[str]:
+    """旧配置没有 alert_items 时，按 warn_unread 迁移「未读消息」项。"""
+    return [item for item in ALERT_ITEM_IDS if item != "unread" or unread]
 
 
 class LowPrivacySite(BaseModel):
@@ -57,6 +95,9 @@ class Preferences(BaseModel):
     low_privacy_sites: list[LowPrivacySite] = []
     retention: bool = False
     retention_notify: bool = False
+    retention_notify_items: list[str] = Field(
+        default_factory=lambda: list(RETENTION_NOTIFY_ITEM_IDS)
+    )
     retention_notify_days: int = Field(default=20, ge=1, le=3650)
     retention_community: bool = False
     retention_time: str = Field(
@@ -67,6 +108,7 @@ class Preferences(BaseModel):
     diagnose_enabled: bool = False
     diagnose_notify: bool = False
     diagnose_interval_minutes: int = Field(default=60, ge=1, le=1440)
+    diagnose_items: list[str] = Field(default_factory=lambda: list(DIAGNOSE_ITEM_IDS))
     monitor_enabled: bool = True
     monitor_url: str = "https://savept.icu/"
     monitor_interval_hours: int = Field(default=12, ge=1, le=168)
@@ -80,13 +122,17 @@ class Preferences(BaseModel):
     ratios: dict[str, float] = {}
     drop_percent: int = Field(default=30, ge=0, le=100)
     idle_days: int = Field(default=7, ge=0)
-    warn_unread: bool = False
     daily: bool = True
     weekly: bool = False
     monthly: bool = False
+    report_items: dict[str, list[str]] = Field(default_factory=default_report_items)
+    alert_items: list[str] = Field(default_factory=lambda: list(ALERT_ITEM_IDS))
     anniversary_notify: bool = False
     anniversary_days: int = Field(default=7, ge=1, le=365)
     anniversary_cron: str = "0 9 * * *"
+    anniversary_items: list[str] = Field(
+        default_factory=lambda: list(ANNIVERSARY_ITEM_IDS)
+    )
     cron: str = "0 */12 * * *"
     notify: bool = True
     top_n: int = Field(default=3, ge=1, le=20)
@@ -98,6 +144,9 @@ class Preferences(BaseModel):
     groups: dict[str, str] = {}
     signin_enabled: bool = False
     signin_notify: bool = True
+    signin_notify_items: list[str] = Field(
+        default_factory=lambda: list(SIGNIN_NOTIFY_ITEM_IDS)
+    )
     signin_cron: str = ""
     signin_sites: list[str] = Field(default_factory=list)
     signin_login_sites: list[str] = Field(default_factory=list)
@@ -107,6 +156,58 @@ class Preferences(BaseModel):
     metrics: list[str] = ["upload", "download", "ratio", "seeding"]
     order: list[str] = []
     site_adapters: dict[str, SiteAdapter] = {}
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_warn_unread(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        if "alert_items" in value or "warn_unread" not in value:
+            return value
+        data = dict(value)
+        data["alert_items"] = _legacy_alert_items(bool(data.get("warn_unread")))
+        return data
+
+    @field_validator("alert_items", mode="before")
+    @classmethod
+    def _alert_items(cls, value: Any) -> list[str]:
+        return _normalize_items(value, ALERT_ITEM_IDS)
+
+    @field_validator("anniversary_items", mode="before")
+    @classmethod
+    def _anniversary_items(cls, value: Any) -> list[str]:
+        return _normalize_items(value, ANNIVERSARY_ITEM_IDS)
+
+    @field_validator("diagnose_items", mode="before")
+    @classmethod
+    def _diagnose_items(cls, value: Any) -> list[str]:
+        return _normalize_items(value, DIAGNOSE_ITEM_IDS)
+
+    @field_validator("retention_notify_items", mode="before")
+    @classmethod
+    def _retention_notify_items(cls, value: Any) -> list[str]:
+        return _normalize_items(value, RETENTION_NOTIFY_ITEM_IDS)
+
+    @field_validator("signin_notify_items", mode="before")
+    @classmethod
+    def _signin_notify_items(cls, value: Any) -> list[str]:
+        return _normalize_items(value, SIGNIN_NOTIFY_ITEM_IDS)
+
+    @field_validator("report_items", mode="before")
+    @classmethod
+    def _report_items(cls, value: Any) -> dict[str, list[str]]:
+        if not isinstance(value, dict):
+            return default_report_items()
+        result: dict[str, list[str]] = {}
+        for kind in REPORT_KINDS:
+            raw = value.get(kind)
+            if not isinstance(raw, list):
+                # 旧配置没有该字段或字段损坏时默认全选，保持原有输出不变。
+                result[kind] = list(REPORT_ITEM_IDS)
+                continue
+            selected = {str(item) for item in raw}
+            result[kind] = [item for item in REPORT_ITEM_IDS if item in selected]
+        return result
 
     @field_validator("signin_sites", "signin_login_sites", mode="before")
     @classmethod
@@ -241,6 +342,7 @@ class Site(Entry):
     checked_at: str = ""
     signed_today: bool | None = None
     alerts: list[str] = []
+    alert_kinds: list[str] = []
     scarcity: list[Bucket] = []
     history: list[Point] = []
     monitor: MonitorSite | None = None
@@ -250,6 +352,12 @@ class Site(Entry):
     email: str = ""
     uid: str = ""
     low_privacy: str = ""
+
+
+def append_alert(site: Site, kind: str, text: str) -> None:
+    """同步记录告警文案与稳定类型码，便于按通知勾选项过滤。"""
+    site.alerts.append(text)
+    site.alert_kinds.append(kind)
 
 
 class Profile(BaseModel):
@@ -419,17 +527,17 @@ def alerts(
     p = history[-1]
     limit = cfg.ratios.get(site.id, cfg.min_ratio)
     if limit > 0 and p.ratio is not None and p.ratio < limit and p.download != 0:
-        site.alerts.append("分享率偏低")
-    if cfg.warn_unread and p.unread:
-        site.alerts.append(f"{int(p.unread)} 条未读消息")
+        append_alert(site, "ratio", "分享率偏低")
+    if "unread" in cfg.alert_items and p.unread:
+        append_alert(site, "unread", f"{int(p.unread)} 条未读消息")
     if cfg.stale_hours and age.total_seconds() >= cfg.stale_hours * 3600:
-        site.alerts.append("数据过期")
+        append_alert(site, "stale", "数据过期")
     if (
         cfg.idle_days
         and len(history) >= cfg.idle_days
         and all(r.up == 0 for r in history[-cfg.idle_days :])
     ):
-        site.alerts.append(f"连续 {cfg.idle_days} 天上传无增长")
+        append_alert(site, "idle", f"连续 {cfg.idle_days} 天上传无增长")
     for label, total, change in [
         ("做种数", p.seeding, p.seed_delta),
         ("做种体积", p.size, p.size_delta),
@@ -441,7 +549,9 @@ def alerts(
             and change < 0
             and -change * 100 >= cfg.drop_percent * (total - change)
         ):
-            site.alerts.append(f"{label}下降 {-change / (total - change):.0%}")
+            append_alert(
+                site, "seed_drop", f"{label}下降 {-change / (total - change):.0%}"
+            )
 
 
 def _row_time(row: Any, now: datetime) -> datetime | None:
@@ -517,9 +627,9 @@ def project(
         if timestamp.date() >= cutoff:
             by_date[timestamp.date().isoformat()] = row
     if last_error:
-        site.alerts.append(last_error)
+        append_alert(site, "collect", last_error)
     if not last:
-        site.alerts.append("暂无有效快照")
+        append_alert(site, "collect", "暂无有效快照")
         return site
     if not by_date:
         by_date[last_time.date().isoformat()] = last
@@ -963,7 +1073,7 @@ def userdata_rows(
 def _mark_truncated(site: Site) -> None:
     if USERDATA_TRUNCATED_ALERT in site.alerts:
         return
-    site.alerts.append(USERDATA_TRUNCATED_ALERT)
+    append_alert(site, "collect", USERDATA_TRUNCATED_ALERT)
     logger.warning(
         f"站点数仓：{site.name} 历史记录超过读取上限"
         f"（{USERDATA_PAGE_SIZE * USERDATA_MAX_PAGES} 条），仅使用最近部分记录"

@@ -1,6 +1,7 @@
 from datetime import date, datetime, timedelta
 from unittest.mock import Mock
 
+import pytest
 from app.db.oper.site import SiteOper
 from app.plugins import siteinsights as plugin
 from app.plugins.siteinsights import SiteInsights, report
@@ -14,7 +15,15 @@ from app.plugins.siteinsights.reports import (
     zero_notice,
 )
 from app.plugins.siteinsights.retention import Status
-from app.plugins.siteinsights.statistics import Point, Site, Snapshot, access_records
+from app.plugins.siteinsights.statistics import (
+    REPORT_ITEM_IDS,
+    Point,
+    Preferences,
+    Site,
+    Snapshot,
+    access_records,
+    default_report_items,
+)
 
 
 def test_daily_report():
@@ -493,6 +502,244 @@ def test_notice_icons_titles_and_zero_notice():
     )
 
 
+@pytest.mark.parametrize(
+    ("items", "present", "absent"),
+    [
+        (
+            ["summary"],
+            [
+                "📅 12-14",
+                "📤上传 300.0B",
+                "📥下载 250.0B",
+                "🌱做种 26个",
+                "📦体积 4.0KiB",
+            ],
+            ["📋", "✅", "🌐", "💎"],
+        ),
+        (
+            ["traffic"],
+            ["📅 12-14", "📋 今日流量 2/3站", "• 甲", "上传：40.0B", "下载：5.0B"],
+            ["📤上传", "✅", "🌐", "💎"],
+        ),
+        (
+            ["signin"],
+            ["📅 12-14", "✅ 签到 1/3", "⏳ 未确认 1", "⚠️ 未签到 乙"],
+            ["📅 今日状态", "🌐 在线", "❔ 未知", "🚫 访问失败", "📋"],
+        ),
+        (
+            ["online"],
+            ["📅 12-14", "🌐 在线 50.0%", "❔ 未知 1", "🚫 访问失败 甲"],
+            ["✅ 签到", "⏳ 未确认", "⚠️ 未签到", "📅 今日状态", "📋"],
+        ),
+        (
+            ["bonus"],
+            ["📅 12-14", "💎 魔力排行", "1. 乙 +25", "2. 甲 -10"],
+            ["📤上传", "📋", "✅", "🌐"],
+        ),
+    ],
+)
+def test_report_items_filter_sections(items, present, absent):
+    today = date(2026, 12, 14)
+    data = Snapshot(
+        today=str(today),
+        sites=[
+            Site(
+                id="1",
+                name="甲",
+                signed_today=True,
+                reachable=False,
+                checked_at=str(today) + " 15:00:00",
+                history=[
+                    Point(
+                        day=str(today),
+                        upload=100,
+                        download=50,
+                        ratio=2,
+                        up=40,
+                        down=5,
+                        seeding=15,
+                        size=2048,
+                        bonus_delta=-10,
+                    )
+                ],
+            ),
+            Site(
+                id="2",
+                name="乙",
+                signed_today=False,
+                reachable=True,
+                checked_at=str(today) + " 15:00:00",
+                history=[
+                    Point(
+                        day=str(today),
+                        upload=200,
+                        download=200,
+                        ratio=1,
+                        up=20,
+                        down=5,
+                        seeding=11,
+                        size=2048,
+                        bonus_delta=25,
+                    )
+                ],
+            ),
+            Site(id="3", name="丙", reachable=False, checked_at="2026-12-13 23:59:59"),
+        ],
+    )
+    body = report(data, today, today, 3, items)
+    for line in present:
+        assert line in body, body
+    for text in absent:
+        assert text not in body, body
+    assert all(len(line) <= 14 for line in body.splitlines()), body
+
+
+def test_report_items_empty_or_unknown_returns_nothing():
+    today = date(2026, 12, 14)
+    data = Snapshot(today=str(today), sites=[Site(id="1", name="甲")])
+    assert report(data, today, today, 3, []) == ""
+    assert report(data, today, today, 3, ["unknown"]) == ""
+    only_summary = report(data, today, today, 3, ["summary"])
+    assert report(data, today, today, 3, ["summary", "unknown"]) == only_summary
+    assert "📅 12-14\n📤上传 —" in only_summary
+    assert report(data, today, today, 3, None) == report(data, today, today, 3)
+
+
+def test_report_items_weekly_and_monthly_status_heading():
+    today = date(2026, 12, 14)
+    data = Snapshot(
+        today=str(today),
+        sites=[
+            Site(
+                id="1",
+                name="甲",
+                signed_today=False,
+                reachable=False,
+                checked_at=str(today) + " 15:00:00",
+            )
+        ],
+    )
+    start = date(2026, 12, 8)
+    both = report(data, start, today, 3, ["signin", "online"])
+    assert (
+        "📅 12-08~12-14\n\n📅 今日状态\n✅ 签到 0/1\n⚠️ 未签到 甲\n"
+        "🌐 在线 0.0%\n🚫 访问失败 甲"
+    ) in both
+    signin_only = report(data, start, today, 3, ["signin"])
+    assert "📅 今日状态" in signin_only and "✅ 签到 0/1" in signin_only
+    assert "🌐 在线" not in signin_only and "🚫 访问失败" not in signin_only
+    online_only = report(data, start, today, 3, ["online"])
+    assert "📅 今日状态" in online_only and "🌐 在线" in online_only
+    assert "✅ 签到" not in online_only
+
+
+def test_preferences_report_items_defaults_and_normalization():
+    all_items = {
+        "daily": list(REPORT_ITEM_IDS),
+        "weekly": list(REPORT_ITEM_IDS),
+        "monthly": list(REPORT_ITEM_IDS),
+    }
+    assert Preferences().report_items == all_items
+    assert default_report_items() == all_items
+    legacy = Preferences.model_validate({"enabled": True, "daily": True})
+    assert legacy.report_items == all_items
+    partial = Preferences.model_validate(
+        {"report_items": {"daily": ["bonus", "summary", "unknown"]}}
+    )
+    assert partial.report_items == {
+        "daily": ["summary", "bonus"],
+        "weekly": list(REPORT_ITEM_IDS),
+        "monthly": list(REPORT_ITEM_IDS),
+    }
+    cleared = Preferences.model_validate(
+        {
+            "daily": False,
+            "report_items": {"daily": [], "weekly": ["online", "signin"]},
+        }
+    )
+    assert cleared.report_items == {
+        "daily": [],
+        "weekly": ["signin", "online"],
+        "monthly": list(REPORT_ITEM_IDS),
+    }
+    malformed = Preferences.model_validate(
+        {"report_items": {"daily": "summary", "weekly": None, "monthly": 1}}
+    )
+    assert malformed.report_items == all_items
+
+
+def test_digest_respects_report_items_and_skips_empty(monkeypatch):
+    instance = SiteInsights()
+    instance.init_plugin(
+        {
+            "enabled": True,
+            "daily": True,
+            "weekly": True,
+            "monthly": True,
+            "report_items": {
+                "daily": ["summary"],
+                "weekly": ["traffic"],
+                "monthly": ["signin"],
+            },
+        }
+    )
+    now = datetime.fromisoformat("2024-04-01T06:00:00+08:00")
+    monkeypatch.setattr(plugin, "plugin_now", lambda: now)
+    data = Snapshot(
+        today="2024-04-01",
+        sites=[
+            Site(
+                id="1",
+                name="A",
+                signed_today=False,
+                history=[
+                    Point(
+                        day="2024-03-31",
+                        upload=10,
+                        download=5,
+                        seeding=1,
+                        size=1024,
+                        up=100,
+                        down=50,
+                        bonus_delta=3,
+                    )
+                ],
+            )
+        ],
+    )
+    monkeypatch.setattr(plugin, "collect", Mock(return_value=data))
+    monkeypatch.setattr(instance, "_supplement_signins", Mock())
+    send = Mock()
+    monkeypatch.setattr(instance, "post_message", send)
+    instance._digest(instance._generation)
+    assert [call.kwargs["title"] for call in send.call_args_list] == [
+        "📊 站点数仓·日报",
+        "📊 站点数仓·周报",
+        "📊 站点数仓·月报",
+    ]
+    daily, weekly, monthly = [call.kwargs["text"] for call in send.call_args_list]
+    assert daily.startswith("📅 04-01\n📤上传") and "📋" not in daily
+    assert "✅" not in daily and "💎" not in daily
+    assert weekly.startswith("📅 03-25~03-31\n\n📋 本期流量") and "📤上传" not in weekly
+    assert "✅" not in weekly and "💎" not in weekly
+    assert monthly.startswith("📅 03-01~03-31\n\n📅 今日状态\n✅ 签到")
+    assert "📋" not in monthly and "🌐 在线" not in monthly and "💎" not in monthly
+
+    send.reset_mock()
+    instance.init_plugin(
+        {
+            "enabled": True,
+            "daily": True,
+            "report_items": {"daily": []},
+        }
+    )
+    job = next(
+        item for item in instance.get_service() if item["id"] == "SiteInsights.digest"
+    )
+    job["func"](**job["func_kwargs"])
+    assert send.call_count == 0
+
+
 def test_access_in_scheduler_thread():
     oper = SiteOper()
     domain = "report-test.invalid"
@@ -500,3 +747,131 @@ def test_access_in_scheduler_thread():
     assert access_records(oper)[domain][0] is True
     oper.fail(domain)
     assert access_records(oper)[domain][0] is False
+
+
+def test_preferences_notification_items_defaults_and_migration():
+    from app.plugins.siteinsights.statistics import (
+        ALERT_ITEM_IDS,
+        ANNIVERSARY_ITEM_IDS,
+        DIAGNOSE_ITEM_IDS,
+        RETENTION_NOTIFY_ITEM_IDS,
+        SIGNIN_NOTIFY_ITEM_IDS,
+    )
+
+    cfg = Preferences()
+    assert cfg.alert_items == list(ALERT_ITEM_IDS)
+    assert cfg.anniversary_items == list(ANNIVERSARY_ITEM_IDS)
+    assert cfg.diagnose_items == list(DIAGNOSE_ITEM_IDS)
+    assert cfg.retention_notify_items == list(RETENTION_NOTIFY_ITEM_IDS)
+    assert cfg.signin_notify_items == list(SIGNIN_NOTIFY_ITEM_IDS)
+
+    legacy_off = Preferences.model_validate({"warn_unread": False})
+    assert legacy_off.alert_items == [
+        item for item in ALERT_ITEM_IDS if item != "unread"
+    ]
+    legacy_on = Preferences.model_validate({"warn_unread": True})
+    assert legacy_on.alert_items == list(ALERT_ITEM_IDS)
+    explicit = Preferences.model_validate(
+        {"alert_items": ["collect", "ratio", "unknown"], "warn_unread": True}
+    )
+    assert explicit.alert_items == ["ratio", "collect"]
+    empty = Preferences.model_validate(
+        {
+            "alert_items": [],
+            "signin_notify_items": ["done", "summary", "bad"],
+        }
+    )
+    assert empty.alert_items == []
+    assert empty.signin_notify_items == ["summary", "done"]
+    assert Preferences.model_validate({"diagnose_items": "bad"}).diagnose_items == list(
+        DIAGNOSE_ITEM_IDS
+    )
+
+
+def test_alert_lines_filter_by_items_and_fallback_kind():
+    sites = [
+        Site(
+            id="1",
+            name="甲",
+            alerts=["分享率偏低", "连续 7 天上传无增长"],
+            alert_kinds=["ratio", "idle"],
+        ),
+        Site(
+            id="2",
+            name="乙",
+            alerts=["暂无有效快照"],
+            alert_kinds=["collect"],
+        ),
+        Site(id="3", name="丙", alerts=["数据过期"]),
+    ]
+    all_lines = alert_lines(sites)
+    assert any("分享率偏低" in line for line in all_lines)
+    assert any("上传停滞7天" in line for line in all_lines)
+    assert any("甲" in line for line in alert_lines(sites, ["ratio"])) or any(
+        "甲" in line for line in alert_lines(sites, ["idle"])
+    )
+    ratio_only = alert_lines(sites, ["ratio"])
+    assert ratio_only and "甲" in ratio_only[0] and "分享率偏低" in ratio_only[0]
+    assert "上传停滞" not in "\n".join(ratio_only)
+    idle_only = alert_lines(sites, ["idle"])
+    assert idle_only == ["🔴 甲 · 上传停滞7天"]
+    stale_only = alert_lines(sites, ["stale"])
+    assert stale_only and "丙" in stale_only[0] and "数据过期" in stale_only[0]
+    assert alert_lines(sites, []) == []
+    collect_only = alert_lines(sites, ["collect"])
+    assert collect_only and "乙" in collect_only[0]
+
+
+def test_digest_alert_items_filter_and_skip_empty(monkeypatch):
+    instance = SiteInsights()
+    instance.init_plugin(
+        {
+            "enabled": True,
+            "daily": False,
+            "warn": True,
+            "alert_items": ["ratio"],
+        }
+    )
+    now = datetime.fromisoformat("2024-04-01T06:00:00+08:00")
+    monkeypatch.setattr(plugin, "plugin_now", lambda: now)
+    data = Snapshot(
+        today="2024-04-01",
+        sites=[
+            Site(
+                id="1",
+                name="A",
+                alerts=["分享率偏低", "连续 7 天上传无增长"],
+                alert_kinds=["ratio", "idle"],
+            )
+        ],
+    )
+    monkeypatch.setattr(plugin, "collect", Mock(return_value=data))
+    send = Mock()
+    monkeypatch.setattr(instance, "post_message", send)
+    instance._digest(instance._generation)
+    assert send.call_count == 1
+    kwargs = send.call_args.kwargs
+    assert kwargs["title"] == "⚠️ 站点数仓·站点异常"
+    assert "共 1 站异常" in kwargs["text"]
+    assert "分享率偏低" in kwargs["text"]
+    assert "上传停滞" not in kwargs["text"]
+
+    # 勾选项无匹配告警时不发送
+    send.reset_mock()
+    instance.init_plugin(
+        {
+            "enabled": True,
+            "daily": False,
+            "warn": True,
+            "alert_items": ["stale"],
+        }
+    )
+    instance._digest(instance._generation)
+    assert send.call_count == 0
+
+    # 异常提醒勾选为空时跳过
+    instance.init_plugin(
+        {"enabled": True, "daily": False, "warn": True, "alert_items": []}
+    )
+    instance._digest(instance._generation)
+    assert send.call_count == 0

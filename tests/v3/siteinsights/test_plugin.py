@@ -120,7 +120,18 @@ def test_missing_and_alerts():
         ratios={"1": 0.9},
     )
     assert len(site.alerts) == 4
-    assert project([row(10, ratio=0)], stale_hours=0, min_ratio=0).alerts == []
+    assert len(site.alert_kinds) == len(site.alerts)
+    assert "unread" in site.alert_kinds and "ratio" in site.alert_kinds
+    default_alerts = ["ratio", "idle", "seed_drop", "stale", "collect"]
+    assert (
+        project(
+            [row(10, ratio=0)],
+            stale_hours=0,
+            min_ratio=0,
+            alert_items=default_alerts,
+        ).alerts
+        == []
+    )
     assert project([row(14)], hide_username=True).username == ""
     assert project([row(14, err_msg="sensitive")]).history == []
 

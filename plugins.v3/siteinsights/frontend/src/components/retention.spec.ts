@@ -133,6 +133,11 @@ describe('保号总览和配置', () => {
     });
     try {
       await flushPromises();
+      const rules = wrapper
+        .findAll('.si-rkind')
+        .find((block) => block.get('.si-rkind-title b').text() === '逐站保号规则')!;
+      await rules.get('.si-rkind-trigger').trigger('click');
+      await rules.get('.si-rule-head').trigger('click');
       const adopt = wrapper
         .findAll('button')
         .find((button) => button.text() === '一键采用社区建议');

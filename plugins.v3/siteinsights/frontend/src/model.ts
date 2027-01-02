@@ -309,16 +309,56 @@ export interface Host {
   pluginId: string;
   hostSdk?: HostSdk;
 }
+export const reportItems = ['summary', 'traffic', 'signin', 'online', 'bonus'] as const;
+export type ReportItem = (typeof reportItems)[number];
+export const reportKinds = ['daily', 'weekly', 'monthly'] as const;
+export type ReportKind = (typeof reportKinds)[number];
+export type ReportItems = Record<ReportKind, ReportItem[]>;
+export const alertItemIds = ['ratio', 'idle', 'seed_drop', 'stale', 'unread', 'collect'] as const;
+export type AlertItem = (typeof alertItemIds)[number];
+export const anniversaryItemIds = ['countdown', 'date_years', 'opened'] as const;
+export type AnniversaryItem = (typeof anniversaryItemIds)[number];
+export const diagnoseItemIds = ['modules', 'network'] as const;
+export type DiagnoseItem = (typeof diagnoseItemIds)[number];
+export const retentionNotifyItemIds = ['overdue', 'zero'] as const;
+export type RetentionNotifyItem = (typeof retentionNotifyItemIds)[number];
+export const signinNotifyItemIds = [
+  'summary',
+  'login_retry',
+  'failures',
+  'unconfirmed',
+  'done',
+] as const;
+export type SigninNotifyItem = (typeof signinNotifyItemIds)[number];
+
+export function normalizeItemIds<T extends string>(
+  value: unknown,
+  allowed: readonly T[],
+  fallback: readonly T[] = allowed,
+): T[] {
+  if (!Array.isArray(value)) return [...fallback];
+  const selected = new Set(value.map((item) => String(item)));
+  return allowed.filter((item) => selected.has(item));
+}
+export function defaultReportItems(): ReportItems {
+  return {
+    daily: [...reportItems],
+    weekly: [...reportItems],
+    monthly: [...reportItems],
+  };
+}
 export const defaults = {
   enabled: false,
   diagnose_enabled: false,
   diagnose_notify: false,
   diagnose_interval_minutes: 60,
+  diagnose_items: [...diagnoseItemIds] as DiagnoseItem[],
   monitor_enabled: true,
   monitor_url: 'https://savept.icu/',
   monitor_interval_hours: 12,
   retention: false,
   retention_notify: false,
+  retention_notify_items: [...retentionNotifyItemIds] as RetentionNotifyItem[],
   retention_notify_days: 20,
   refresh_interval_minutes: 60,
   use_system_proxy: false,
@@ -333,13 +373,15 @@ export const defaults = {
   ratios: {} as Record<string, number>,
   drop_percent: 30,
   idle_days: 7,
-  warn_unread: false,
   daily: true,
   weekly: false,
   monthly: false,
+  report_items: defaultReportItems(),
+  alert_items: [...alertItemIds] as AlertItem[],
   anniversary_notify: false,
   anniversary_days: 7,
   anniversary_cron: '0 9 * * *',
+  anniversary_items: [...anniversaryItemIds] as AnniversaryItem[],
   cron: '0 */12 * * *',
   notify: true,
   top_n: 3,
@@ -355,6 +397,7 @@ export const defaults = {
   order: [] as string[],
   signin_enabled: false,
   signin_notify: true,
+  signin_notify_items: [...signinNotifyItemIds] as SigninNotifyItem[],
   signin_cron: '',
   signin_sites: [] as string[],
   signin_login_sites: [] as string[],
@@ -364,7 +407,26 @@ export const defaults = {
 };
 export type Config = typeof defaults;
 export function settings(input?: Partial<Config>): Config {
+  const rawInput = (input && typeof input === 'object' ? input : {}) as unknown as Record<
+    string,
+    unknown
+  >;
   const cfg = JSON.parse(JSON.stringify({ ...defaults, ...input })) as Config;
+  const hasAlertItems = Object.prototype.hasOwnProperty.call(rawInput, 'alert_items');
+  const legacyUnread = rawInput.warn_unread === true;
+  const alertFallback =
+    !hasAlertItems && Object.prototype.hasOwnProperty.call(rawInput, 'warn_unread') && !legacyUnread
+      ? alertItemIds.filter((item) => item !== 'unread')
+      : alertItemIds;
+  cfg.alert_items = normalizeItemIds(rawInput.alert_items, alertItemIds, alertFallback);
+  cfg.anniversary_items = normalizeItemIds(rawInput.anniversary_items, anniversaryItemIds);
+  cfg.diagnose_items = normalizeItemIds(rawInput.diagnose_items, diagnoseItemIds);
+  cfg.retention_notify_items = normalizeItemIds(
+    rawInput.retention_notify_items,
+    retentionNotifyItemIds,
+  );
+  cfg.signin_notify_items = normalizeItemIds(rawInput.signin_notify_items, signinNotifyItemIds);
+  delete (cfg as unknown as Record<string, unknown>).warn_unread;
   for (const [id, rule] of Object.entries(cfg.retention_rules)) {
     cfg.retention_rules[id] = {
       enabled: rule.enabled ?? true,
@@ -399,6 +461,21 @@ export function settings(input?: Partial<Config>): Config {
     }
   }
   cfg.site_adapters = adapters;
+  const rawReportItems = (cfg as unknown as { report_items?: unknown }).report_items;
+  const reportItemsByKind = {} as ReportItems;
+  for (const kind of reportKinds) {
+    const raw =
+      rawReportItems && typeof rawReportItems === 'object'
+        ? (rawReportItems as Record<string, unknown>)[kind]
+        : undefined;
+    if (!Array.isArray(raw)) {
+      reportItemsByKind[kind] = [...reportItems];
+      continue;
+    }
+    const selected = new Set(raw.map((item) => String(item)));
+    reportItemsByKind[kind] = reportItems.filter((item) => selected.has(item));
+  }
+  cfg.report_items = reportItemsByKind;
   const lowPrivacy: LowPrivacySite[] = [];
   const rawLowPrivacy = (cfg as unknown as { low_privacy_sites?: unknown }).low_privacy_sites;
   if (Array.isArray(rawLowPrivacy)) {

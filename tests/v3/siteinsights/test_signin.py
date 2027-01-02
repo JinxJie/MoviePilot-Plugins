@@ -857,3 +857,60 @@ def test_snapshot_does_not_cache_old_config_after_reload(monkeypatch):
     again = instance.snapshot(None, days=365)
     assert again.sites[0].name == "站点 1"
     assert seen.count(False) == 1 and seen.count(True) == 1
+
+
+def test_signin_notification_items_filter_lines(monkeypatch):
+    instance = SiteInsights()
+    instance.init_plugin({"signin_notify": True, "signin_notify_items": ["failures"]})
+    send = Mock()
+    monkeypatch.setattr(instance, "post_message", send)
+    summaries = [
+        {
+            "mode": "签到",
+            "success": 1,
+            "failed": 1,
+            "login_only": 0,
+            "retry": 1,
+            "issues": [("失败站", "签到失败")],
+        }
+    ]
+    runner._notify(instance, "signin", summaries)
+    assert send.call_count == 1
+    assert send.call_args.kwargs["text"].splitlines() == ["失败：失败站"]
+
+    # 仅选失败明细时，无失败不发送通知
+    send.reset_mock()
+    ok_summary = {
+        "mode": "签到",
+        "success": 2,
+        "failed": 0,
+        "login_only": 0,
+        "retry": 0,
+        "issues": [],
+    }
+    runner._notify(instance, "signin", [ok_summary])
+    assert send.call_count == 0
+
+    instance.init_plugin(
+        {"signin_notify": True, "signin_notify_items": ["summary", "done"]}
+    )
+    runner._notify(instance, "signin", [ok_summary])
+    assert send.call_args.kwargs["text"].splitlines() == [
+        "签到 成功2 失败0",
+        "全部完成",
+    ]
+
+    instance.init_plugin(
+        {"signin_notify": True, "signin_notify_items": ["unconfirmed"]}
+    )
+    send.reset_mock()
+    unconfirmed = {
+        "mode": "签到",
+        "success": 0,
+        "failed": 0,
+        "login_only": 1,
+        "retry": 0,
+        "issues": [],
+    }
+    runner._notify(instance, "signin", [unconfirmed])
+    assert send.call_args.kwargs["text"] == "签到未确认1站，本轮结束"

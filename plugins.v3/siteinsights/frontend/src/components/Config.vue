@@ -1,12 +1,20 @@
 <script setup lang="ts">
 import SiteIcon from './SiteIcon.vue';
-import { computed, provide, ref, watch } from 'vue';
+import { computed, provide, reactive, ref, watch } from 'vue';
 import {
   type Host,
   type Config,
   type Tile,
   type Entry,
   type MonitorMeta,
+  type ReportItem,
+  type ReportKind,
+  alertItemIds,
+  anniversaryItemIds,
+  diagnoseItemIds,
+  reportItems,
+  reportKinds,
+  signinNotifyItemIds,
   settings,
   payload,
   labels,
@@ -113,6 +121,37 @@ function resetForm() {
 async function submit() {
   if (validating.value || props.saving) return;
   const current = form.value;
+  const emptyReports = reportKinds.filter(
+    (kind) => current[kind] && current.report_items[kind].length === 0,
+  );
+  if (emptyReports.length) {
+    openReports.value[emptyReports[0]] = true;
+    return;
+  }
+  if (current.warn && current.alert_items.length === 0) {
+    openBlocks.value.alert = true;
+    return;
+  }
+  if (current.anniversary_notify && current.anniversary_items.length === 0) {
+    openBlocks.value.anniversary = true;
+    return;
+  }
+  if (current.diagnose_notify && current.diagnose_items.length === 0) {
+    openBlocks.value.diagnose = true;
+    return;
+  }
+  if (current.signin_notify && current.signin_notify_items.length === 0) {
+    openBlocks.value.signinNotify = true;
+    return;
+  }
+  if (
+    current.signin_enabled &&
+    !current.signin_sites.includes('all') &&
+    !current.signin_sites.some((id) => sorted.value.includes(id))
+  ) {
+    openBlocks.value.signinSites = true;
+    return;
+  }
   const cron = current.cron.trim().replace(/\s+/g, ' ');
   cronError.value = '';
   intervalError.value = '';
@@ -251,15 +290,203 @@ const thresholds = {
   drop_percent: '做种骤降（%）',
   idle_days: '上传无增长（天）',
 };
-const options = {
+const topOptions = {
   enabled: '启用定时任务',
   notify: '发送通知',
-  daily: '每日统计',
-  weekly: '每周一汇报上周',
-  monthly: '每月首日汇报上月',
-  warn: '异常提醒',
-  warn_unread: '关注未读消息',
 };
+const reportItemMeta: Record<ReportItem, { name: string; short: string }> = {
+  summary: { name: '累计概览', short: '概览' },
+  traffic: { name: '流量明细', short: '流量' },
+  signin: { name: '签到状态', short: '签到' },
+  online: { name: '站点在线', short: '在线' },
+  bonus: { name: '魔力排行', short: '魔力' },
+};
+const reportKindMeta: Record<
+  ReportKind,
+  {
+    label: string;
+    badge: string;
+    sub: string;
+    menu: string;
+    error: string;
+    desc: Record<ReportItem, string>;
+  }
+> = {
+  daily: {
+    label: '每日统计',
+    badge: '日报',
+    sub: '每天触发 · 汇总当日数据',
+    menu: '日报汇报项目',
+    error: '至少保留 1 项，否则日报不会发送',
+    desc: {
+      summary: '总上传、总下载、做种数与体积',
+      traffic: '各站今日上传 / 下载，按上传量排序',
+      signin: '当日签到成功、未确认与未签到站点',
+      online: '当日站点在线率、未知与访问失败站点',
+      bonus: '今日魔力增减排行，数量跟随「排行数量」',
+    },
+  },
+  weekly: {
+    label: '每周一汇报上周',
+    badge: '周报',
+    sub: '每周一触发 · 汇总上周数据',
+    menu: '周报汇报项目',
+    error: '至少保留 1 项，否则周报不会发送',
+    desc: {
+      summary: '截至上周末的总上传、总下载、做种数与体积',
+      traffic: '各站上周上传 / 下载，按上传量排序',
+      signin: '发送当天的签到成功、未确认与未签到站点',
+      online: '发送当天的在线率、未知与访问失败站点',
+      bonus: '上周魔力增减排行，数量跟随「排行数量」',
+    },
+  },
+  monthly: {
+    label: '每月首日汇报上月',
+    badge: '月报',
+    sub: '每月首日触发 · 汇总上月数据',
+    menu: '月报汇报项目',
+    error: '至少保留 1 项，否则月报不会发送',
+    desc: {
+      summary: '截至上月末的总上传、总下载、做种数与体积',
+      traffic: '各站上月上传 / 下载，按上传量排序',
+      signin: '发送当天的签到成功、未确认与未签到站点',
+      online: '发送当天的在线率、未知与访问失败站点',
+      bonus: '上月魔力增减排行，数量跟随「排行数量」',
+    },
+  },
+};
+const alertItemMeta = [
+  { id: 'ratio', name: '分享率偏低', short: '分享率', desc: '站点综合分享率低于全局或单站阈值' },
+  { id: 'idle', name: '上传无增长', short: '上传停滞', desc: '连续达到设定天数上传无增长' },
+  {
+    id: 'seed_drop',
+    name: '做种下降',
+    short: '做种下降',
+    desc: '做种数或做种体积下降达到百分比阈值',
+  },
+  { id: 'stale', name: '数据过期', short: '数据过期', desc: '快照超过设定小时数未更新' },
+  {
+    id: 'unread',
+    name: '未读消息',
+    short: '未读',
+    desc: '存在未读站内信时提醒；同时沿用原「关注未读消息」的页面告警展示',
+  },
+  {
+    id: 'collect',
+    name: '采集失败与无快照',
+    short: '采集失败',
+    desc: '站点数据读取失败或还没有有效快照',
+  },
+] as const;
+const anniversaryItemMeta = [
+  { id: 'countdown', name: '倒计时提示', short: '倒计时', desc: '今天站庆 / 明天站庆 / 还有 N 天' },
+  { id: 'date_years', name: '站庆日期与周年数', short: '日期周年', desc: '例如 01-02 · 第 3 周年' },
+  { id: 'opened', name: '开站日期', short: '开站日期', desc: '例如 开站 2024-01-02' },
+] as const;
+const diagnoseItemMeta = [
+  { id: 'modules', name: '宿主模块', short: '宿主模块', desc: '检查宿主模块加载与版本兼容' },
+  {
+    id: 'network',
+    name: '网络连通性',
+    short: '网络连通性',
+    desc: '检查常用服务 HTTP 可达性（含代理）',
+  },
+] as const;
+const signinNotifyItemMeta = [
+  { id: 'summary', name: '汇总统计', short: '汇总统计', desc: '签到 / 登录的成功与失败站数' },
+  {
+    id: 'login_retry',
+    name: '仅登录与待重试',
+    short: '仅登录待重试',
+    desc: '仅确认登录、待重试的站数',
+  },
+  {
+    id: 'failures',
+    name: '失败站点明细',
+    short: '失败明细',
+    desc: '最多列出 8 个失败站点，其余合并为「另有 N 站失败」',
+  },
+  {
+    id: 'unconfirmed',
+    name: '未确认提示',
+    short: '未确认提示',
+    desc: '没有失败但有未确认登录时的提示行',
+  },
+  { id: 'done', name: '完成状态', short: '完成状态', desc: '全部完成时的收尾行' },
+] as const;
+type ItemListKey =
+  | 'alert_items'
+  | 'anniversary_items'
+  | 'diagnose_items'
+  | 'retention_notify_items'
+  | 'signin_notify_items';
+type SiteKey = 'signin_sites' | 'signin_login_sites';
+type PickerBlockKey = 'signinSites' | 'loginSites';
+type PickerMeta = { id: string; name: string; short: string; desc?: string };
+
+const openBlocks = ref<Record<string, boolean>>({
+  metrics: false,
+  scope: false,
+  alert: false,
+  anniversary: false,
+  diagnose: false,
+  signinNotify: false,
+  signinSites: false,
+  loginSites: false,
+});
+function toggleBlock(key: string) {
+  openBlocks.value[key] = !openBlocks.value[key];
+}
+function itemList(key: ItemListKey): string[] {
+  return (form.value as unknown as Record<ItemListKey, string[]>)[key];
+}
+function setItemListValue(key: ItemListKey, value: string[]) {
+  (form.value as unknown as Record<ItemListKey, string[]>)[key] = value;
+}
+function toggleItem(key: ItemListKey, allowed: readonly string[], id: string, event: Event) {
+  const checked = (event.target as HTMLInputElement).checked;
+  const selected = new Set(itemList(key));
+  if (checked) selected.add(id);
+  else selected.delete(id);
+  setItemListValue(
+    key,
+    allowed.filter((item) => selected.has(item)),
+  );
+}
+function setItems(key: ItemListKey, allowed: readonly string[], all: boolean) {
+  setItemListValue(key, all ? [...allowed] : []);
+}
+function itemSummary(list: readonly string[], meta: readonly PickerMeta[]) {
+  return list.length
+    ? list.map((id) => meta.find((item) => item.id === id)?.short || id).join(' · ')
+    : '未选择项目';
+}
+function setTopN(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const value = Math.round(Number(input.value));
+  form.value.top_n = Number.isFinite(value) ? Math.min(20, Math.max(1, value)) : 3;
+  input.value = String(form.value.top_n);
+}
+
+const openReports = ref<Record<ReportKind, boolean>>({
+  daily: false,
+  weekly: false,
+  monthly: false,
+});
+function reportSummary(kind: ReportKind) {
+  const items = form.value.report_items[kind];
+  return items.length ? items.map((item) => reportItemMeta[item].short).join(' · ') : '未选择项目';
+}
+function toggleReportItem(kind: ReportKind, item: ReportItem, event: Event) {
+  const checked = (event.target as HTMLInputElement).checked;
+  const selected = new Set(form.value.report_items[kind]);
+  if (checked) selected.add(item);
+  else selected.delete(item);
+  form.value.report_items[kind] = reportItems.filter((key) => selected.has(key));
+}
+function setReportItems(kind: ReportKind, all: boolean) {
+  form.value.report_items[kind] = all ? [...reportItems] : [];
+}
 const tiles = Object.keys(labels) as Tile[];
 const tabs = [
   '外观与显示',
@@ -350,14 +577,167 @@ function setTheme(value: Config['theme']) {
 function setPeriod(days: number) {
   form.value.days = days as Config['days'];
 }
-const metricsOpen = ref(false);
 const availableMetrics = computed(() => tiles.filter((t) => !form.value.metrics.includes(t)));
+const metricSummary = computed(
+  () => form.value.metrics.map((k) => labels[k]).join(' · ') || '未选择指标',
+);
 function addMetric(k: Tile) {
   if (!form.value.metrics.includes(k)) form.value.metrics.push(k);
 }
 function removeMetric(k: Tile) {
   if (form.value.metrics.length <= 1) return;
   form.value.metrics = form.value.metrics.filter((t) => t !== k);
+}
+function resetMetrics() {
+  form.value.metrics = [...tiles.slice(0, 4)];
+}
+
+const scopeFilters = [
+  { value: 'all', label: '全部' },
+  { value: 'excluded', label: '已排除' },
+  { value: 'grouped', label: '已分组' },
+  { value: 'ratio', label: '自定义分享率' },
+] as const;
+const scopeFilter = ref<(typeof scopeFilters)[number]['value']>('all');
+const scopeSearch = ref('');
+const scopeOpen = ref('');
+function siteIndex(id: string) {
+  return sorted.value.indexOf(id);
+}
+function siteName(id: string) {
+  if (form.value.privacy) return `站点 ${siteIndex(id) + 1}`;
+  return byId.value.get(id)?.name || id;
+}
+function scopeMeta(id: string) {
+  const parts = [form.value.excluded.includes(id) ? '已排除' : '统计中'];
+  const group = String(form.value.groups[id] || '').trim();
+  if (group) parts.push(`分组 ${group}`);
+  const ratio = form.value.ratios[id];
+  if (typeof ratio === 'number' && Number.isFinite(ratio)) parts.push(`分享率 ${ratio}`);
+  return parts.join(' · ');
+}
+const scopeSites = computed(() => {
+  const q = scopeSearch.value.trim().toLowerCase();
+  return sorted.value.filter((id) => {
+    if (q && !siteName(id).toLowerCase().includes(q) && !id.toLowerCase().includes(q)) return false;
+    if (scopeFilter.value === 'excluded') return form.value.excluded.includes(id);
+    if (scopeFilter.value === 'grouped') return !!String(form.value.groups[id] || '').trim();
+    if (scopeFilter.value === 'ratio') {
+      const ratio = form.value.ratios[id];
+      return typeof ratio === 'number' && Number.isFinite(ratio);
+    }
+    return true;
+  });
+});
+const scopeSummary = computed(() => {
+  const excluded = form.value.excluded.length;
+  const grouped = Object.values(form.value.groups).filter((v) => String(v || '').trim()).length;
+  const ratio = Object.values(form.value.ratios).filter(
+    (v) => typeof v === 'number' && Number.isFinite(v),
+  ).length;
+  return `已排除 ${excluded} · 已分组 ${grouped} · 自定义分享率 ${ratio}`;
+});
+function toggleScopeOpen(id: string) {
+  scopeOpen.value = scopeOpen.value === id ? '' : id;
+}
+function moveSiteUp(id: string) {
+  const index = siteIndex(id);
+  if (index > 0) form.value.order = move(sorted.value, index);
+}
+function toggleExcluded(id: string, event: Event) {
+  const checked = (event.target as HTMLInputElement).checked;
+  form.value.excluded = checked
+    ? [...new Set([...form.value.excluded, id])]
+    : form.value.excluded.filter((item) => item !== id);
+}
+function setScopeGroup(id: string, event: Event) {
+  const value = (event.target as HTMLInputElement).value.trim();
+  if (value) form.value.groups[id] = value;
+  else delete form.value.groups[id];
+}
+function setScopeRatio(id: string, event: Event) {
+  const raw = (event.target as HTMLInputElement).value;
+  if (raw === '') {
+    delete form.value.ratios[id];
+    return;
+  }
+  const value = Number(raw);
+  if (Number.isFinite(value)) form.value.ratios[id] = value;
+}
+function resetScope() {
+  form.value.excluded = [];
+  form.value.groups = {};
+  form.value.ratios = {};
+  form.value.order = [];
+  scopeOpen.value = '';
+  scopeSearch.value = '';
+  scopeFilter.value = 'all';
+}
+
+const pickerSearch = reactive<Record<SiteKey, string>>({
+  signin_sites: '',
+  signin_login_sites: '',
+});
+const pickerConfigs: {
+  kind: SiteKey;
+  block: PickerBlockKey;
+  title: string;
+  desc: string;
+  menu: string;
+  placeholder: string;
+  searchLabel: string;
+  cardClass: string;
+  tone: string;
+}[] = [
+  {
+    kind: 'signin_sites',
+    block: 'signinSites',
+    title: '签到站点',
+    desc: '选择需要执行签到的站点，全部站点自动包含后续新增',
+    menu: '签到站点选择',
+    placeholder: '搜索签到站点',
+    searchLabel: '搜索签到站点',
+    cardClass: 'si-bcard--teal',
+    tone: 'si-tile-teal',
+  },
+  {
+    kind: 'signin_login_sites',
+    block: 'loginSites',
+    title: '模拟登录站点',
+    desc: '选择仅模拟登录、不执行签到的站点',
+    menu: '模拟登录站点选择',
+    placeholder: '搜索模拟登录站点',
+    searchLabel: '搜索模拟登录站点',
+    cardClass: 'si-bcard--purple',
+    tone: 'si-tile-purple',
+  },
+];
+function pickerAll(kind: SiteKey) {
+  return form.value[kind].includes('all');
+}
+function pickerCount(kind: SiteKey) {
+  return sorted.value.filter((id) => form.value[kind].includes(id)).length;
+}
+function pickerInvalid(kind: SiteKey) {
+  return (
+    kind === 'signin_sites' &&
+    form.value.signin_enabled &&
+    !pickerAll(kind) &&
+    pickerCount(kind) === 0
+  );
+}
+function pickerSummary(kind: SiteKey) {
+  if (pickerAll(kind)) return '全部站点（自动包含新增）';
+  const picked = sorted.value.filter((id) => form.value[kind].includes(id));
+  if (!picked.length) return '未选择站点';
+  const names = picked.slice(0, 4).map((id) => siteName(id));
+  return `${names.join(' · ')}${picked.length > 4 ? ` 等 ${picked.length} 站` : ''}`;
+}
+function pickerRows(kind: SiteKey) {
+  const q = pickerSearch[kind].trim().toLowerCase();
+  return sorted.value.filter(
+    (id) => !q || siteName(id).toLowerCase().includes(q) || id.toLowerCase().includes(q),
+  );
 }
 </script>
 <template>
@@ -516,63 +896,103 @@ function removeMetric(k: Tile) {
           </div>
         </section>
 
-        <section class="si-card si-bcard si-span-12 si-bcard--purple si-metrics-card">
-          <div class="si-card-head si-card-head--split">
-            <div class="si-card-head-main">
-              <div class="si-icon-tile si-tile-purple">
-                <svg viewBox="0 0 24 24"><path d="M4 19V5M4 19h16M8 15l4-5 3 3 4-6" /></svg>
-              </div>
-              <div>
-                <h2>首页指标 · {{ form.metrics.length }} 项</h2>
-                <p>拖动排序，点击 × 移除；顺序同步到总览顶部指标卡。</p>
+        <section class="si-card si-bcard si-span-12 si-bcard--purple">
+          <div class="si-card-head">
+            <div class="si-icon-tile si-tile-purple">
+              <svg viewBox="0 0 24 24"><path d="M4 19V5M4 19h16M8 15l4-5 3 3 4-6" /></svg>
+            </div>
+            <div>
+              <h2>首页指标</h2>
+              <p>
+                勾选展示指标并用 ↑
+                调整顺序；摘要行常驻显示已选指标与数量，顺序同步到总览顶部指标卡。
+              </p>
+            </div>
+          </div>
+          <div class="si-rkind" :class="{ 'is-open': openBlocks.metrics }">
+            <div class="si-rkind-head">
+              <div class="si-rkind-id">
+                <span class="si-rkind-ico" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><path d="M4 19V5M4 19h16M8 15l4-5 3 3 4-6" /></svg>
+                </span>
+                <div class="si-rkind-title">
+                  <div class="si-rkind-title-row">
+                    <b>首页指标</b><span class="si-rkind-badge">总览顶部</span>
+                  </div>
+                  <small>勾选展示指标，并用 ↑ 调整展示顺序</small>
+                </div>
               </div>
             </div>
             <button
               type="button"
-              class="si-btn si-btn-ghost si-metrics-toggle"
-              :aria-expanded="metricsOpen"
-              @click="metricsOpen = !metricsOpen"
+              class="si-rkind-trigger"
+              :aria-expanded="openBlocks.metrics"
+              @click="toggleBlock('metrics')"
             >
-              {{ metricsOpen ? '收起' : '调整指标' }}
-            </button>
-          </div>
-          <div class="si-metric-chips">
-            <span v-for="(k, i) in form.metrics" :key="k" class="si-metric-chip">
-              <i :class="`d${i % 4}`"></i>{{ labels[k] }}
-              <button
-                v-if="i > 0"
-                type="button"
-                class="si-chip-move"
-                :aria-label="`上移 ${labels[k]}`"
-                @click="form.metrics = move(form.metrics, i)"
+              <span class="si-rkind-trigger-key">展示指标</span>
+              <span class="si-rkind-trigger-sum">{{ metricSummary }}</span>
+              <span class="si-rkind-trigger-count"
+                >{{ form.metrics.length }}/{{ tiles.length }}</span
               >
-                ↑
-              </button>
-              <button
-                type="button"
-                class="si-chip-remove"
-                :disabled="form.metrics.length === 1"
-                :aria-label="`移除 ${labels[k]}`"
-                @click="removeMetric(k)"
-              >
-                ×
-              </button>
-            </span>
-            <button type="button" class="si-metric-add" @click="metricsOpen = !metricsOpen">
-              ＋ 添加指标
+              <svg class="si-rkind-chev" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="m6 9 6 6 6-6" />
+              </svg>
             </button>
-          </div>
-          <div v-if="metricsOpen" class="si-metric-picker-panel">
-            <button
-              v-for="k in availableMetrics"
-              :key="k"
-              type="button"
-              class="si-metric-option"
-              @click="addMetric(k)"
-            >
-              ＋ {{ labels[k] }}
-            </button>
-            <span v-if="!availableMetrics.length" class="si-muted tiny">已添加全部指标</span>
+            <div class="si-rkind-panel">
+              <div class="si-rkind-panel-in">
+                <div class="si-ir-menu" role="group" aria-label="选择首页指标">
+                  <div class="si-ir-head">
+                    <span class="si-ir-title">选择首页指标</span>
+                    <span class="si-ir-tools">
+                      <button type="button" @click="resetMetrics">恢复默认</button>
+                    </span>
+                  </div>
+                  <div class="si-metric-chips">
+                    <span v-for="(k, i) in form.metrics" :key="k" class="si-mchipp">
+                      {{ labels[k] }}
+                      <button
+                        type="button"
+                        :disabled="i === 0"
+                        :aria-label="`上移 ${labels[k]}`"
+                        @click="form.metrics = move(form.metrics, i)"
+                      >
+                        ↑
+                      </button>
+                      <button
+                        type="button"
+                        :disabled="form.metrics.length === 1"
+                        :aria-label="`移除 ${labels[k]}`"
+                        @click="removeMetric(k)"
+                      >
+                        ×
+                      </button>
+                    </span>
+                  </div>
+                  <div class="si-metric-add-grid">
+                    <button
+                      v-for="k in availableMetrics"
+                      :key="k"
+                      type="button"
+                      class="si-madd"
+                      @click="addMetric(k)"
+                    >
+                      ＋ {{ labels[k] }}
+                    </button>
+                    <span v-if="!availableMetrics.length" class="si-ir-foot">已选全部指标</span>
+                  </div>
+                  <p v-if="form.metrics.length === 1" class="si-ir-err" role="alert">
+                    至少保留 1 个指标，再移除会被拦截
+                  </p>
+                  <p class="si-ir-foot">
+                    {{
+                      form.metrics.length > 1
+                        ? '顺序同步到总览顶部指标卡；点击 × 移除，↑ 上移。'
+                        : '至少保留 1 项；可点击「恢复默认」回到 4 项。'
+                    }}
+                  </p>
+                </div>
+              </div>
+            </div>
           </div>
         </section>
       </div>
@@ -628,37 +1048,133 @@ function removeMetric(k: Tile) {
             </div>
           </div>
           <p v-if="error" role="alert">站点列表读取失败，原有范围将保留。</p>
-          <div class="si-scope-list">
-            <details v-for="(id, i) in sorted" :key="id">
-              <summary>
-                <SiteIcon v-if="!form.privacy && byId.has(id)" :site="byId.get(id)!" small />
-                {{ form.privacy ? `站点 ${i + 1}` : byId.get(id)?.name }} ·
-                {{ form.excluded.includes(id) ? '已排除' : '统计中' }}
-              </summary>
-              <label class="si-line"
-                >排除该站<input v-model="form.excluded" type="checkbox" :value="id" /></label
-              ><label v-if="!form.privacy" class="si-line"
-                >分组<input
-                  v-model.trim="form.groups[id]"
-                  type="text"
-                  maxlength="24"
-                  placeholder="未分组" /></label
-              ><label class="si-line"
-                >最低分享率<input
-                  v-model.number="form.ratios[id]"
-                  type="number"
-                  step="0.01"
-                  min="0"
-                  placeholder="默认" /></label
-              ><button
-                v-if="i"
-                type="button"
-                class="si-link-btn"
-                @click="form.order = move(sorted, i)"
-              >
-                上移一位
-              </button>
-            </details>
+          <div class="si-rkind" :class="{ 'is-open': openBlocks.scope }">
+            <div class="si-rkind-head">
+              <div class="si-rkind-id">
+                <span class="si-rkind-ico" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><path d="M4 6h16M7 12h10M10 18h4" /></svg>
+                </span>
+                <div class="si-rkind-title">
+                  <div class="si-rkind-title-row">
+                    <b>逐站设置</b><span class="si-rkind-badge">{{ sorted.length }} 站</span>
+                  </div>
+                  <small>排除、分组、最低分享率与显示顺序</small>
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              class="si-rkind-trigger"
+              :aria-expanded="openBlocks.scope"
+              @click="toggleBlock('scope')"
+            >
+              <span class="si-rkind-trigger-key">站点范围</span>
+              <span class="si-rkind-trigger-sum">{{ scopeSummary }}</span>
+              <span class="si-rkind-trigger-count">{{ sorted.length }} 站</span>
+              <svg class="si-rkind-chev" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+            </button>
+            <div class="si-rkind-panel">
+              <div class="si-rkind-panel-in">
+                <div class="si-ir-menu" role="group" aria-label="逐站设置">
+                  <div class="si-ir-head">
+                    <span class="si-ir-title">逐站设置</span>
+                    <span class="si-ir-tools">
+                      <button type="button" @click="resetScope">恢复默认</button>
+                    </span>
+                  </div>
+                  <div class="si-picker-tools">
+                    <input
+                      v-model="scopeSearch"
+                      class="si-picker-search"
+                      placeholder="搜索站点"
+                      aria-label="搜索站点范围"
+                    />
+                    <div class="si-filter-chips">
+                      <button
+                        v-for="item in scopeFilters"
+                        :key="item.value"
+                        type="button"
+                        class="si-chip-btn"
+                        :class="{ 'is-on': scopeFilter === item.value }"
+                        @click="scopeFilter = item.value"
+                      >
+                        {{ item.label }}
+                      </button>
+                    </div>
+                  </div>
+                  <div class="si-rule-list">
+                    <div
+                      v-for="id in scopeSites"
+                      :key="id"
+                      class="si-rule-row"
+                      :class="{ 'is-open': scopeOpen === id }"
+                    >
+                      <button
+                        type="button"
+                        class="si-rule-head"
+                        :aria-expanded="scopeOpen === id"
+                        @click="toggleScopeOpen(id)"
+                      >
+                        <SiteIcon
+                          v-if="!form.privacy && byId.has(id)"
+                          :site="byId.get(id)!"
+                          small
+                        />
+                        <span v-else class="si-site-ico">{{ siteIndex(id) + 1 }}</span>
+                        <span class="si-rule-name">{{ siteName(id) }}</span>
+                        <span class="si-rule-meta">{{ scopeMeta(id) }}</span>
+                        <svg class="si-rkind-chev" viewBox="0 0 24 24" aria-hidden="true">
+                          <path d="m6 9 6 6 6-6" />
+                        </svg>
+                      </button>
+                      <div v-if="scopeOpen === id" class="si-rule-body">
+                        <label class="si-rule-check">
+                          <input
+                            type="checkbox"
+                            :checked="form.excluded.includes(id)"
+                            @change="toggleExcluded(id, $event)"
+                          />
+                          排除该站
+                        </label>
+                        <label v-if="!form.privacy" class="si-rule-field">
+                          分组
+                          <input
+                            type="text"
+                            maxlength="24"
+                            :value="form.groups[id] || ''"
+                            placeholder="未分组"
+                            @change="setScopeGroup(id, $event)"
+                          />
+                        </label>
+                        <label class="si-rule-field">
+                          最低分享率
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            :value="form.ratios[id] ?? ''"
+                            placeholder="默认"
+                            @change="setScopeRatio(id, $event)"
+                          />
+                        </label>
+                        <button
+                          v-if="siteIndex(id) > 0"
+                          type="button"
+                          class="si-link-review"
+                          @click="moveSiteUp(id)"
+                        >
+                          上移一位
+                        </button>
+                      </div>
+                    </div>
+                    <p v-if="!scopeSites.length" class="si-empty">没有符合条件的站点</p>
+                  </div>
+                  <p class="si-ir-foot">搜索与筛选只影响列表显示，不会修改已保存的逐站设置。</p>
+                </div>
+              </div>
+            </div>
           </div>
         </section>
       </div>
@@ -813,12 +1329,6 @@ function removeMetric(k: Tile) {
                   type="checkbox"
               /></label>
               <label class="si-line"
-                >发送签到通知<input
-                  v-model="form.signin_notify"
-                  name="signin_notify"
-                  type="checkbox"
-              /></label>
-              <label class="si-line"
                 >队列数量<input
                   v-model.number="form.signin_queue_cnt"
                   name="signin_queue_cnt"
@@ -867,113 +1377,252 @@ function removeMetric(k: Tile) {
               </p>
             </div>
           </div>
-        </section>
-        <section class="si-card si-bcard si-signin-config si-bcard--teal">
-          <div class="si-card-head">
-            <div class="si-icon-tile si-tile-teal">
-              <svg viewBox="0 0 24 24">
-                <rect x="4" y="5" width="16" height="15" rx="3" />
-                <path d="M8 3v4M16 3v4M4 10h16m-11 4 2 2 4-4" />
-              </svg>
-            </div>
-            <div>
-              <h2>签到站点</h2>
-              <p>选择需要执行签到的站点，可按全选 / 反选快速调整。</p>
-            </div>
-          </div>
-          <div class="si-line si-signin-all">
-            <input
-              type="checkbox"
-              aria-label="全部签到站点（自动包含后续新增站点）"
-              :checked="form.signin_sites.includes('all')"
-              @change="toggleSigninAll('signin_sites', $event)"
-            />
-            <div class="si-signin-bulk" role="group" aria-label="签到站点批量选择">
-              <button
-                type="button"
-                :disabled="form.signin_sites.includes('all')"
-                @click="selectAllSignin('signin_sites')"
-              >
-                全选
-              </button>
-              <button
-                type="button"
-                :disabled="form.signin_sites.includes('all')"
-                @click="invertSignin('signin_sites')"
-              >
-                反选
-              </button>
-            </div>
-            <span class="si-signin-all-label">全部站点（自动包含后续新增站点）</span>
-          </div>
           <div
-            class="si-signin-site-grid"
-            :class="{ 'si-signin-site-disabled': form.signin_sites.includes('all') }"
+            class="si-rkind"
+            :class="{
+              'is-open': openBlocks.signinNotify,
+              'is-off': !form.signin_notify,
+              'is-invalid': form.signin_notify && !form.signin_notify_items.length,
+            }"
           >
-            <label v-for="id in sorted" :key="id" :title="byId.get(id)?.name || id"
-              ><input
+            <div class="si-rkind-head">
+              <div class="si-rkind-id">
+                <span class="si-rkind-ico" aria-hidden="true">
+                  <svg viewBox="0 0 24 24">
+                    <path d="M21 3 10 14M21 3l-7 18-4-7-7-4 18-7Z" />
+                  </svg>
+                </span>
+                <div class="si-rkind-title">
+                  <div class="si-rkind-title-row">
+                    <b>发送签到通知</b><span class="si-rkind-badge">自动签到</span>
+                  </div>
+                  <small>本轮签到或模拟登录结束后推送执行结果</small>
+                </div>
+              </div>
+              <input
+                v-model="form.signin_notify"
+                name="signin_notify"
                 type="checkbox"
-                :checked="form.signin_sites.includes('all') || form.signin_sites.includes(id)"
-                :disabled="form.signin_sites.includes('all')"
-                @change="toggleSigninSite('signin_sites', id, $event)"
-              />{{ byId.get(id)?.name || id }}</label
+                aria-label="发送签到通知"
+              />
+            </div>
+            <button
+              type="button"
+              class="si-rkind-trigger"
+              :aria-expanded="openBlocks.signinNotify"
+              @click="toggleBlock('signinNotify')"
             >
-          </div>
-        </section>
-        <section class="si-card si-bcard si-signin-config si-bcard--purple">
-          <div class="si-card-head">
-            <div class="si-icon-tile si-tile-purple">
-              <svg viewBox="0 0 24 24">
-                <rect x="4" y="5" width="16" height="15" rx="3" />
-                <path d="M8 3v4M16 3v4M4 10h16" />
+              <span class="si-rkind-trigger-key">通知内容</span>
+              <span class="si-rkind-trigger-sum">{{
+                itemSummary(form.signin_notify_items, signinNotifyItemMeta)
+              }}</span>
+              <span
+                class="si-rkind-trigger-count"
+                :class="{ 'is-zero': !form.signin_notify_items.length }"
+                >{{ form.signin_notify_items.length }}/{{ signinNotifyItemIds.length }}</span
+              >
+              <svg class="si-rkind-chev" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="m6 9 6 6 6-6" />
               </svg>
+            </button>
+            <div class="si-rkind-panel">
+              <div class="si-rkind-panel-in">
+                <div class="si-ir-menu" role="group" aria-label="签到通知内容">
+                  <div class="si-ir-head">
+                    <span class="si-ir-title">签到通知内容</span>
+                    <span class="si-ir-tools">
+                      <button
+                        type="button"
+                        :disabled="form.signin_notify_items.length === signinNotifyItemIds.length"
+                        @click="setItems('signin_notify_items', signinNotifyItemIds, true)"
+                      >
+                        全选
+                      </button>
+                      <button
+                        type="button"
+                        :disabled="!form.signin_notify_items.length"
+                        @click="setItems('signin_notify_items', signinNotifyItemIds, false)"
+                      >
+                        清空
+                      </button>
+                    </span>
+                  </div>
+                  <label
+                    v-for="item in signinNotifyItemMeta"
+                    :key="item.id"
+                    class="si-ir-item"
+                    :class="{ 'is-picked': form.signin_notify_items.includes(item.id) }"
+                  >
+                    <input
+                      type="checkbox"
+                      :checked="form.signin_notify_items.includes(item.id)"
+                      @change="
+                        toggleItem('signin_notify_items', signinNotifyItemIds, item.id, $event)
+                      "
+                    />
+                    <span class="si-ir-text">
+                      <b>{{ item.name }}</b>
+                      <small>{{ item.desc }}</small>
+                    </span>
+                  </label>
+                  <p
+                    v-if="form.signin_notify && !form.signin_notify_items.length"
+                    class="si-ir-err"
+                    role="alert"
+                  >
+                    至少保留 1 项，否则签到通知不会发送
+                  </p>
+                  <p
+                    class="si-ir-foot"
+                    :class="{
+                      'is-off': !form.signin_notify,
+                      'is-warn': form.signin_notify && !form.signin_notify_items.length,
+                    }"
+                  >
+                    {{
+                      !form.signin_notify
+                        ? '通知已关闭，仍会正常执行签到。'
+                        : !form.signin_notify_items.length
+                          ? '至少勾选 1 项后才能保存；也可关闭此项。'
+                          : '未勾选的内容不会写入通知；旧版固定内容默认全选。'
+                    }}
+                  </p>
+                </div>
+              </div>
             </div>
-            <div>
-              <h2>模拟登录站点</h2>
-              <p>选择仅模拟登录、不执行签到的站点。</p>
-            </div>
-          </div>
-          <div class="si-line si-signin-all">
-            <input
-              type="checkbox"
-              aria-label="全部模拟登录站点（自动包含后续新增站点）"
-              :checked="form.signin_login_sites.includes('all')"
-              @change="toggleSigninAll('signin_login_sites', $event)"
-            />
-            <div class="si-signin-bulk" role="group" aria-label="模拟登录站点批量选择">
-              <button
-                type="button"
-                :disabled="form.signin_login_sites.includes('all')"
-                @click="selectAllSignin('signin_login_sites')"
-              >
-                全选
-              </button>
-              <button
-                type="button"
-                :disabled="form.signin_login_sites.includes('all')"
-                @click="invertSignin('signin_login_sites')"
-              >
-                反选
-              </button>
-            </div>
-            <span class="si-signin-all-label">全部站点（自动包含后续新增站点）</span>
-          </div>
-          <div
-            class="si-signin-site-grid"
-            :class="{ 'si-signin-site-disabled': form.signin_login_sites.includes('all') }"
-          >
-            <label v-for="id in sorted" :key="id" :title="byId.get(id)?.name || id"
-              ><input
-                type="checkbox"
-                :checked="
-                  form.signin_login_sites.includes('all') || form.signin_login_sites.includes(id)
-                "
-                :disabled="form.signin_login_sites.includes('all')"
-                @change="toggleSigninSite('signin_login_sites', id, $event)"
-              />{{ byId.get(id)?.name || id }}</label
-            >
           </div>
         </section>
+
+        <section
+          v-for="cfg in pickerConfigs"
+          :key="cfg.kind"
+          class="si-card si-bcard si-signin-config"
+          :class="cfg.cardClass"
+        >
+          <div
+            class="si-rkind"
+            :class="{ 'is-open': openBlocks[cfg.block], 'is-invalid': pickerInvalid(cfg.kind) }"
+            :data-kind="cfg.block"
+          >
+            <div class="si-rkind-head">
+              <div class="si-rkind-id">
+                <span class="si-rkind-ico" aria-hidden="true">
+                  <svg v-if="cfg.kind === 'signin_sites'" viewBox="0 0 24 24">
+                    <rect x="4" y="5" width="16" height="15" rx="3" />
+                    <path d="M8 3v4M16 3v4M4 10h16m-11 4 2 2 4-4" />
+                  </svg>
+                  <svg v-else viewBox="0 0 24 24">
+                    <rect x="4" y="5" width="16" height="15" rx="3" />
+                    <path d="M8 3v4M16 3v4M4 10h16M9 15h6" />
+                  </svg>
+                </span>
+                <div class="si-rkind-title">
+                  <div class="si-rkind-title-row">
+                    <b>{{ cfg.title }}</b>
+                    <span v-if="pickerAll(cfg.kind)" class="si-rkind-badge">全部站点</span>
+                  </div>
+                  <small>{{ cfg.desc }}</small>
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              class="si-rkind-trigger"
+              :aria-expanded="openBlocks[cfg.block]"
+              @click="toggleBlock(cfg.block)"
+            >
+              <span class="si-rkind-trigger-key">已选站点</span>
+              <span class="si-rkind-trigger-sum">{{ pickerSummary(cfg.kind) }}</span>
+              <span
+                class="si-rkind-trigger-count"
+                :class="{ 'is-zero': pickerInvalid(cfg.kind) }"
+                >{{
+                  pickerAll(cfg.kind) ? '全部' : `${pickerCount(cfg.kind)}/${sorted.length}`
+                }}</span
+              >
+              <svg class="si-rkind-chev" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+            </button>
+            <div class="si-rkind-panel">
+              <div class="si-rkind-panel-in">
+                <div class="si-ir-menu" role="group" :aria-label="cfg.menu">
+                  <div class="si-ir-head">
+                    <span class="si-ir-title">{{ cfg.menu }}</span>
+                    <span class="si-ir-tools">
+                      <button
+                        type="button"
+                        :disabled="pickerAll(cfg.kind)"
+                        @click="selectAllSignin(cfg.kind)"
+                      >
+                        全选
+                      </button>
+                      <button
+                        type="button"
+                        :disabled="pickerAll(cfg.kind)"
+                        @click="invertSignin(cfg.kind)"
+                      >
+                        反选
+                      </button>
+                    </span>
+                  </div>
+                  <label class="si-ir-all">
+                    <input
+                      type="checkbox"
+                      :checked="pickerAll(cfg.kind)"
+                      :aria-label="`全部${cfg.title}（自动包含后续新增站点）`"
+                      @change="toggleSigninAll(cfg.kind, $event)"
+                    />
+                    <span><b>全部站点</b><small>自动包含后续新增站点</small></span>
+                  </label>
+                  <div class="si-picker-tools">
+                    <input
+                      v-model="pickerSearch[cfg.kind]"
+                      class="si-picker-search"
+                      :placeholder="cfg.placeholder"
+                      :aria-label="cfg.searchLabel"
+                    />
+                  </div>
+                  <div class="si-site-grid" :class="{ 'is-disabled': pickerAll(cfg.kind) }">
+                    <label
+                      v-for="id in pickerRows(cfg.kind)"
+                      :key="id"
+                      class="si-site-opt"
+                      :class="{
+                        'is-picked': pickerAll(cfg.kind) || form[cfg.kind].includes(id),
+                      }"
+                      :title="siteName(id)"
+                    >
+                      <input
+                        type="checkbox"
+                        :checked="pickerAll(cfg.kind) || form[cfg.kind].includes(id)"
+                        :disabled="pickerAll(cfg.kind)"
+                        @change="toggleSigninSite(cfg.kind, id, $event)"
+                      />
+                      <span>{{ siteName(id) }}</span>
+                    </label>
+                    <p v-if="!pickerRows(cfg.kind).length" class="si-empty">没有匹配的站点</p>
+                  </div>
+                  <p v-if="pickerInvalid(cfg.kind)" class="si-ir-err" role="alert">
+                    至少保留 1 个站点，否则不会执行；也可以开启全部站点。
+                  </p>
+                  <p class="si-ir-foot" :class="{ 'is-warn': pickerInvalid(cfg.kind) }">
+                    {{
+                      pickerAll(cfg.kind)
+                        ? '当前包含全部站点（含以后新增）；关闭「全部站点」可改为逐站勾选。'
+                        : pickerCount(cfg.kind)
+                          ? '逐站勾选：仅选中的站点会执行；搜索只过滤列表，不改变已选站点。'
+                          : pickerInvalid(cfg.kind)
+                            ? '尚未选择站点，请勾选或开启「全部站点」。'
+                            : '未选择站点时不会执行；可逐站勾选或开启「全部站点」。'
+                    }}
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
         <section class="si-card si-bcard si-span-12 si-bcard--teal si-bcard-note">
           <p class="si-muted">若同时启用旧版 AutoSignIn 插件，请关闭其中一个，避免重复签到。</p>
         </section>
@@ -996,9 +1645,273 @@ function removeMetric(k: Tile) {
               </p>
             </div>
           </div>
-          <label v-for="(label, k) in options" :key="k" class="si-line"
+          <label v-for="(label, k) in topOptions" :key="k" class="si-line"
             >{{ label }}<input v-model="form[k]" type="checkbox"
           /></label>
+
+          <div class="si-report-group-head">
+            <span>报告类型与汇报项目</span>
+            <em>每类报告独立勾选推送内容</em>
+          </div>
+          <div class="si-report-kinds">
+            <div
+              v-for="kind in reportKinds"
+              :key="kind"
+              class="si-rkind"
+              :class="{
+                'is-open': openReports[kind],
+                'is-off': !form[kind],
+                'is-invalid': form[kind] && !form.report_items[kind].length,
+              }"
+            >
+              <div class="si-rkind-head">
+                <div class="si-rkind-id">
+                  <span class="si-rkind-ico" aria-hidden="true">
+                    <svg v-if="kind === 'daily'" viewBox="0 0 24 24">
+                      <circle cx="12" cy="12" r="4" />
+                      <path
+                        d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"
+                      />
+                    </svg>
+                    <svg v-else-if="kind === 'weekly'" viewBox="0 0 24 24">
+                      <rect x="3" y="5" width="18" height="16" rx="3" />
+                      <path d="M8 3v4M16 3v4M3 10h18M8 14h8M8 17.5h5" />
+                    </svg>
+                    <svg v-else viewBox="0 0 24 24">
+                      <rect x="3" y="5" width="18" height="16" rx="3" />
+                      <path
+                        d="M8 3v4M16 3v4M3 10h18M8 14h.01M12 14h.01M16 14h.01M8 17.5h.01M12 17.5h.01M16 17.5h.01"
+                      />
+                    </svg>
+                  </span>
+                  <div class="si-rkind-title">
+                    <div class="si-rkind-title-row">
+                      <b>{{ reportKindMeta[kind].label }}</b>
+                      <span class="si-rkind-badge">{{ reportKindMeta[kind].badge }}</span>
+                    </div>
+                    <small>{{ reportKindMeta[kind].sub }}</small>
+                  </div>
+                </div>
+                <input
+                  v-model="form[kind]"
+                  type="checkbox"
+                  :aria-label="reportKindMeta[kind].label"
+                />
+              </div>
+              <button
+                type="button"
+                class="si-rkind-trigger"
+                :aria-expanded="openReports[kind]"
+                :aria-controls="`report-menu-${kind}`"
+                @click="openReports[kind] = !openReports[kind]"
+              >
+                <span class="si-rkind-trigger-key">汇报项目</span>
+                <span class="si-rkind-trigger-sum">{{ reportSummary(kind) }}</span>
+                <span
+                  class="si-rkind-trigger-count"
+                  :class="{ 'is-zero': !form.report_items[kind].length }"
+                  >{{ form.report_items[kind].length }}/{{ reportItems.length }}</span
+                >
+                <svg class="si-rkind-chev" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </button>
+              <div :id="`report-menu-${kind}`" class="si-rkind-panel">
+                <div class="si-rkind-panel-in">
+                  <div class="si-ir-menu" role="group" :aria-label="reportKindMeta[kind].menu">
+                    <div class="si-ir-head">
+                      <span class="si-ir-title">{{ reportKindMeta[kind].menu }}</span>
+                      <span class="si-ir-tools">
+                        <button
+                          type="button"
+                          :disabled="form.report_items[kind].length === reportItems.length"
+                          @click="setReportItems(kind, true)"
+                        >
+                          全选
+                        </button>
+                        <button
+                          type="button"
+                          :disabled="!form.report_items[kind].length"
+                          @click="setReportItems(kind, false)"
+                        >
+                          清空
+                        </button>
+                      </span>
+                    </div>
+                    <template v-for="item in reportItems" :key="item">
+                      <div
+                        v-if="item === 'bonus'"
+                        class="si-ir-item"
+                        :class="{ 'is-picked': form.report_items[kind].includes(item) }"
+                      >
+                        <label class="si-ir-item-main">
+                          <input
+                            type="checkbox"
+                            :checked="form.report_items[kind].includes(item)"
+                            @change="toggleReportItem(kind, item, $event)"
+                          />
+                          <span class="si-ir-text">
+                            <b>{{ reportItemMeta[item].name }}</b>
+                            <small>{{ reportKindMeta[kind].desc[item] }}</small>
+                          </span>
+                        </label>
+                        <span class="si-ir-topn" title="三类报告共用排行数量">
+                          条数
+                          <input
+                            type="number"
+                            min="1"
+                            max="20"
+                            :value="form.top_n"
+                            aria-label="排行数量"
+                            @change="setTopN"
+                          />
+                        </span>
+                      </div>
+                      <label
+                        v-else
+                        class="si-ir-item"
+                        :class="{ 'is-picked': form.report_items[kind].includes(item) }"
+                      >
+                        <input
+                          type="checkbox"
+                          :checked="form.report_items[kind].includes(item)"
+                          @change="toggleReportItem(kind, item, $event)"
+                        />
+                        <span class="si-ir-text">
+                          <b>{{ reportItemMeta[item].name }}</b>
+                          <small>{{ reportKindMeta[kind].desc[item] }}</small>
+                        </span>
+                      </label>
+                    </template>
+                    <p
+                      v-if="form[kind] && !form.report_items[kind].length"
+                      role="alert"
+                      class="si-ir-err"
+                    >
+                      {{ reportKindMeta[kind].error }}
+                    </p>
+                    <p
+                      class="si-ir-foot"
+                      :class="{
+                        'is-off': !form[kind],
+                        'is-warn': form[kind] && !form.report_items[kind].length,
+                      }"
+                    >
+                      <template v-if="!form[kind]">报告已关闭，开启后将按所选项目发送。</template>
+                      <template v-else-if="!form.report_items[kind].length"
+                        >至少勾选 1 项后才能保存；也可关闭该报告。</template
+                      >
+                      <template v-else>未勾选的项目不会写入通知；「条数」三类报告共用。</template>
+                    </p>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div
+            class="si-rkind"
+            :class="{
+              'is-open': openBlocks.alert,
+              'is-off': !form.warn,
+              'is-invalid': form.warn && !form.alert_items.length,
+            }"
+          >
+            <div class="si-rkind-head">
+              <div class="si-rkind-id">
+                <span class="si-rkind-ico" aria-hidden="true">
+                  <svg viewBox="0 0 24 24">
+                    <path d="M12 3 2.8 19h18.4L12 3Z" />
+                    <path d="M12 9v5M12 17h.01" />
+                  </svg>
+                </span>
+                <div class="si-rkind-title">
+                  <div class="si-rkind-title-row">
+                    <b>异常提醒</b><span class="si-rkind-badge">独立通知</span>
+                  </div>
+                  <small>有异常站点时单独发送「站点异常」通知</small>
+                </div>
+              </div>
+              <input v-model="form.warn" name="warn" type="checkbox" aria-label="异常提醒" />
+            </div>
+            <button
+              type="button"
+              class="si-rkind-trigger"
+              :aria-expanded="openBlocks.alert"
+              @click="toggleBlock('alert')"
+            >
+              <span class="si-rkind-trigger-key">提醒项目</span>
+              <span class="si-rkind-trigger-sum">{{
+                itemSummary(form.alert_items, alertItemMeta)
+              }}</span>
+              <span class="si-rkind-trigger-count" :class="{ 'is-zero': !form.alert_items.length }"
+                >{{ form.alert_items.length }}/{{ alertItemIds.length }}</span
+              >
+              <svg class="si-rkind-chev" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+            </button>
+            <div class="si-rkind-panel">
+              <div class="si-rkind-panel-in">
+                <div class="si-ir-menu" role="group" aria-label="异常提醒项目">
+                  <div class="si-ir-head">
+                    <span class="si-ir-title">异常提醒项目</span>
+                    <span class="si-ir-tools">
+                      <button
+                        type="button"
+                        :disabled="form.alert_items.length === alertItemIds.length"
+                        @click="setItems('alert_items', alertItemIds, true)"
+                      >
+                        全选
+                      </button>
+                      <button
+                        type="button"
+                        :disabled="!form.alert_items.length"
+                        @click="setItems('alert_items', alertItemIds, false)"
+                      >
+                        清空
+                      </button>
+                    </span>
+                  </div>
+                  <label
+                    v-for="item in alertItemMeta"
+                    :key="item.id"
+                    class="si-ir-item"
+                    :class="{ 'is-picked': form.alert_items.includes(item.id) }"
+                  >
+                    <input
+                      type="checkbox"
+                      :checked="form.alert_items.includes(item.id)"
+                      @change="toggleItem('alert_items', alertItemIds, item.id, $event)"
+                    />
+                    <span class="si-ir-text">
+                      <b>{{ item.name }}</b>
+                      <small>{{ item.desc }}</small>
+                    </span>
+                  </label>
+                  <p v-if="form.warn && !form.alert_items.length" class="si-ir-err" role="alert">
+                    至少保留 1 项，否则异常提醒不会发送
+                  </p>
+                  <p
+                    class="si-ir-foot"
+                    :class="{
+                      'is-off': !form.warn,
+                      'is-warn': form.warn && !form.alert_items.length,
+                    }"
+                  >
+                    {{
+                      !form.warn
+                        ? '提醒已关闭；「未读消息」项仍控制页面是否展示未读告警。'
+                        : !form.alert_items.length
+                          ? '至少勾选 1 项后才能保存；也可关闭异常提醒。'
+                          : '未勾选的项目不会写入站点异常通知；「未读消息」沿用原「关注未读消息」的页面告警展示。'
+                    }}
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <label class="si-line"
             >报告发送时间（定时表达式）<input
               v-model="form.cron"
@@ -1019,112 +1932,339 @@ function removeMetric(k: Tile) {
             周报仅在周一触发，月报仅在每月首日触发。请让表达式覆盖对应日期。
           </p>
           <p v-if="cronError" role="alert" class="si-neg">{{ cronError }}</p>
-          <label class="si-line"
-            >排行数量<input v-model.number="form.top_n" required type="number" min="1" max="20"
-          /></label>
-          <p class="si-muted">通知渠道跟随 MoviePilot 的「插件」消息设置。</p>
+          <p class="si-muted">
+            通知渠道跟随 MoviePilot
+            的「插件」消息设置。「排行数量」已移入各报告二级菜单的「魔力排行」项内，三类报告共用。
+          </p>
         </section>
-        <section class="si-card si-bcard si-bento-side1 si-anniversary-config si-bcard--purple">
-          <div class="si-card-head">
-            <div class="si-icon-tile si-tile-purple">
-              <svg viewBox="0 0 24 24">
-                <path d="M4 8h16v11a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8Z" />
-                <path
-                  d="M2 8h20v-2a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v2ZM12 4v17M12 8c-1.5-3-5-3-5-1s3 2 5 1Zm0 0c1.5-3 5-3 5-1s-3 2-5 1Z"
+        <div class="si-report-side">
+          <section class="si-card si-bcard si-bento-side1 si-anniversary-config si-bcard--purple">
+            <div class="si-card-head">
+              <div class="si-icon-tile si-tile-purple">
+                <svg viewBox="0 0 24 24">
+                  <path d="M4 8h16v11a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8Z" />
+                  <path
+                    d="M2 8h20v-2a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v2ZM12 4v17M12 8c-1.5-3-5-3-5-1s3 2 5 1Zm0 0c1.5-3 5-3 5-1s-3 2-5 1Z"
+                  />
+                </svg>
+              </div>
+              <div>
+                <h2>站庆倒计时提醒</h2>
+                <p>
+                  独立于定时报告：按下方站庆提醒时间检查站点监护中的开站日期，站庆剩余天数不超过设定值时发送通知。
+                </p>
+              </div>
+            </div>
+            <div
+              class="si-rkind"
+              :class="{
+                'is-open': openBlocks.anniversary,
+                'is-off': !form.anniversary_notify,
+                'is-invalid': form.anniversary_notify && !form.anniversary_items.length,
+              }"
+            >
+              <div class="si-rkind-head">
+                <div class="si-rkind-id">
+                  <span class="si-rkind-ico" aria-hidden="true">
+                    <svg viewBox="0 0 24 24">
+                      <path d="M4 8h16v11a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8Z" />
+                      <path
+                        d="M2 8h20v-2a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v2ZM12 4v17M12 8c-1.5-3-5-3-5-1s3 2 5 1Zm0 0c1.5-3 5-3 5-1s-3 2-5 1Z"
+                      />
+                    </svg>
+                  </span>
+                  <div class="si-rkind-title">
+                    <div class="si-rkind-title-row">
+                      <b>发送站庆提醒</b><span class="si-rkind-badge">站庆</span>
+                    </div>
+                    <small>按下方提前天数检查并推送</small>
+                  </div>
+                </div>
+                <input
+                  v-model="form.anniversary_notify"
+                  name="anniversary_notify"
+                  type="checkbox"
+                  aria-label="发送站庆提醒"
                 />
-              </svg>
+              </div>
+              <button
+                type="button"
+                class="si-rkind-trigger"
+                :aria-expanded="openBlocks.anniversary"
+                @click="toggleBlock('anniversary')"
+              >
+                <span class="si-rkind-trigger-key">提醒内容</span>
+                <span class="si-rkind-trigger-sum">{{
+                  itemSummary(form.anniversary_items, anniversaryItemMeta)
+                }}</span>
+                <span
+                  class="si-rkind-trigger-count"
+                  :class="{ 'is-zero': !form.anniversary_items.length }"
+                  >{{ form.anniversary_items.length }}/{{ anniversaryItemIds.length }}</span
+                >
+                <svg class="si-rkind-chev" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </button>
+              <div class="si-rkind-panel">
+                <div class="si-rkind-panel-in">
+                  <div class="si-ir-menu" role="group" aria-label="站庆提醒内容">
+                    <div class="si-ir-head">
+                      <span class="si-ir-title">站庆提醒内容</span>
+                      <span class="si-ir-tools">
+                        <button
+                          type="button"
+                          :disabled="form.anniversary_items.length === anniversaryItemIds.length"
+                          @click="setItems('anniversary_items', anniversaryItemIds, true)"
+                        >
+                          全选
+                        </button>
+                        <button
+                          type="button"
+                          :disabled="!form.anniversary_items.length"
+                          @click="setItems('anniversary_items', anniversaryItemIds, false)"
+                        >
+                          清空
+                        </button>
+                      </span>
+                    </div>
+                    <label
+                      v-for="item in anniversaryItemMeta"
+                      :key="item.id"
+                      class="si-ir-item"
+                      :class="{ 'is-picked': form.anniversary_items.includes(item.id) }"
+                    >
+                      <input
+                        type="checkbox"
+                        :checked="form.anniversary_items.includes(item.id)"
+                        @change="
+                          toggleItem('anniversary_items', anniversaryItemIds, item.id, $event)
+                        "
+                      />
+                      <span class="si-ir-text">
+                        <b>{{ item.name }}</b>
+                        <small>{{ item.desc }}</small>
+                      </span>
+                    </label>
+                    <p
+                      v-if="form.anniversary_notify && !form.anniversary_items.length"
+                      class="si-ir-err"
+                      role="alert"
+                    >
+                      至少保留 1 项，否则站庆提醒不会发送
+                    </p>
+                    <p
+                      class="si-ir-foot"
+                      :class="{
+                        'is-off': !form.anniversary_notify,
+                        'is-warn': form.anniversary_notify && !form.anniversary_items.length,
+                      }"
+                    >
+                      {{
+                        !form.anniversary_notify
+                          ? '提醒已关闭，开启后将按所选内容发送。'
+                          : !form.anniversary_items.length
+                            ? '至少勾选 1 项后才能保存；也可关闭此提醒。'
+                            : '站点名称与版头始终显示；未勾选的内容不会写入通知。'
+                      }}
+                    </p>
+                  </div>
+                </div>
+              </div>
             </div>
-            <div>
-              <h2>站庆倒计时提醒</h2>
-              <p>
-                独立于定时报告：按下方站庆提醒时间检查站点监护中的开站日期，站庆剩余天数不超过设定值时发送通知。
-              </p>
+            <label class="si-line"
+              >提前天数<input
+                v-model.number="form.anniversary_days"
+                name="anniversary_days"
+                type="number"
+                min="1"
+                max="365"
+                step="1"
+                required
+                :disabled="!form.anniversary_notify"
+                @input="anniversaryError = ''"
+            /></label>
+            <label class="si-line"
+              >站庆提醒时间（定时表达式）<input
+                v-model.trim="form.anniversary_cron"
+                name="anniversary_cron"
+                type="text"
+                autocomplete="off"
+                maxlength="160"
+                placeholder="0 9 * * *"
+                :disabled="!form.anniversary_notify"
+                :required="form.anniversary_notify"
+                :aria-invalid="!!anniversaryCronError"
+                @input="anniversaryCronError = ''"
+            /></label>
+            <p class="si-muted">
+              分 时 日 月 星期 · 默认每天 09:00（0 9 * * *
+              ）；站庆剩余天数不超过设定值（含当天）时发送，默认提前 7 天，可手动填写 1 至 365
+              天；同一天只发送一次，需启用站点监护。
+            </p>
+            <p v-if="anniversaryError" role="alert" class="si-neg">{{ anniversaryError }}</p>
+            <p v-if="anniversaryCronError" role="alert" class="si-neg">
+              {{ anniversaryCronError }}
+            </p>
+          </section>
+          <section class="si-card si-bcard si-bento-side2 si-diagnose-config si-bcard--teal">
+            <div class="si-card-head">
+              <div class="si-icon-tile si-tile-teal">
+                <svg viewBox="0 0 24 24">
+                  <path d="M3 12h4l2.5-7 5 14 2.5-7H21" />
+                </svg>
+              </div>
+              <div>
+                <h2>系统健康检查</h2>
+                <p>定期检查宿主模块与常用网络服务连通性，仅在选中的检查项发现异常时发送通知。</p>
+              </div>
             </div>
-          </div>
-          <label class="si-line"
-            >发送站庆提醒<input
-              v-model="form.anniversary_notify"
-              name="anniversary_notify"
-              type="checkbox"
-          /></label>
-          <label class="si-line"
-            >提前天数<input
-              v-model.number="form.anniversary_days"
-              name="anniversary_days"
-              type="number"
-              min="1"
-              max="365"
-              step="1"
-              required
-              :disabled="!form.anniversary_notify"
-              @input="anniversaryError = ''"
-          /></label>
-          <label class="si-line"
-            >站庆提醒时间（定时表达式）<input
-              v-model.trim="form.anniversary_cron"
-              name="anniversary_cron"
-              type="text"
-              autocomplete="off"
-              maxlength="160"
-              placeholder="0 9 * * *"
-              :disabled="!form.anniversary_notify"
-              :required="form.anniversary_notify"
-              :aria-invalid="!!anniversaryCronError"
-              @input="anniversaryCronError = ''"
-          /></label>
-          <p class="si-muted">
-            分 时 日 月 星期 · 默认每天 09:00（0 9 * * *
-            ）；站庆剩余天数不超过设定值（含当天）时发送，默认提前 7 天，可手动填写 1 至 365
-            天；同一天只发送一次，需启用站点监护。
-          </p>
-          <p v-if="anniversaryError" role="alert" class="si-neg">{{ anniversaryError }}</p>
-          <p v-if="anniversaryCronError" role="alert" class="si-neg">
-            {{ anniversaryCronError }}
-          </p>
-        </section>
-        <section class="si-card si-bcard si-bento-side2 si-diagnose-config si-bcard--teal">
-          <div class="si-card-head">
-            <div class="si-icon-tile si-tile-teal">
-              <svg viewBox="0 0 24 24">
-                <path d="M3 12h4l2.5-7 5 14 2.5-7H21" />
-              </svg>
+            <label class="si-line"
+              >自动健康检查<input
+                v-model="form.diagnose_enabled"
+                name="diagnose_enabled"
+                type="checkbox"
+            /></label>
+            <label class="si-line"
+              >检查间隔（分钟）<input
+                v-model.number="form.diagnose_interval_minutes"
+                name="diagnose_interval_minutes"
+                type="number"
+                min="1"
+                max="1440"
+                step="1"
+                required
+                :disabled="!form.diagnose_enabled"
+                @input="diagnoseError = ''"
+            /></label>
+            <div
+              class="si-rkind"
+              :class="{
+                'is-open': openBlocks.diagnose,
+                'is-off': !form.diagnose_enabled || !form.diagnose_notify,
+                'is-invalid': form.diagnose_notify && !form.diagnose_items.length,
+              }"
+            >
+              <div class="si-rkind-head">
+                <div class="si-rkind-id">
+                  <span class="si-rkind-ico" aria-hidden="true">
+                    <svg viewBox="0 0 24 24">
+                      <path d="M3 12h4l2.5-7 5 14 2.5-7H21" />
+                    </svg>
+                  </span>
+                  <div class="si-rkind-title">
+                    <div class="si-rkind-title-row">
+                      <b>异常时发送通知</b><span class="si-rkind-badge">健康检查</span>
+                    </div>
+                    <small>
+                      {{
+                        form.diagnose_enabled
+                          ? '仅在选中的检查项发现异常时通知'
+                          : '开启自动健康检查后可配置'
+                      }}
+                    </small>
+                  </div>
+                </div>
+                <input
+                  v-model="form.diagnose_notify"
+                  name="diagnose_notify"
+                  type="checkbox"
+                  :disabled="!form.diagnose_enabled"
+                  aria-label="异常时发送通知"
+                />
+              </div>
+              <button
+                type="button"
+                class="si-rkind-trigger"
+                :aria-expanded="openBlocks.diagnose"
+                @click="toggleBlock('diagnose')"
+              >
+                <span class="si-rkind-trigger-key">检查项目</span>
+                <span class="si-rkind-trigger-sum">{{
+                  itemSummary(form.diagnose_items, diagnoseItemMeta)
+                }}</span>
+                <span
+                  class="si-rkind-trigger-count"
+                  :class="{ 'is-zero': !form.diagnose_items.length }"
+                  >{{ form.diagnose_items.length }}/{{ diagnoseItemIds.length }}</span
+                >
+                <svg class="si-rkind-chev" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </button>
+              <div class="si-rkind-panel">
+                <div class="si-rkind-panel-in">
+                  <div class="si-ir-menu" role="group" aria-label="检查项目">
+                    <div class="si-ir-head">
+                      <span class="si-ir-title">检查项目</span>
+                      <span class="si-ir-tools">
+                        <button
+                          type="button"
+                          :disabled="form.diagnose_items.length === diagnoseItemIds.length"
+                          @click="setItems('diagnose_items', diagnoseItemIds, true)"
+                        >
+                          全选
+                        </button>
+                        <button
+                          type="button"
+                          :disabled="!form.diagnose_items.length"
+                          @click="setItems('diagnose_items', diagnoseItemIds, false)"
+                        >
+                          清空
+                        </button>
+                      </span>
+                    </div>
+                    <label
+                      v-for="item in diagnoseItemMeta"
+                      :key="item.id"
+                      class="si-ir-item"
+                      :class="{ 'is-picked': form.diagnose_items.includes(item.id) }"
+                    >
+                      <input
+                        type="checkbox"
+                        :checked="form.diagnose_items.includes(item.id)"
+                        @change="toggleItem('diagnose_items', diagnoseItemIds, item.id, $event)"
+                      />
+                      <span class="si-ir-text">
+                        <b>{{ item.name }}</b>
+                        <small>{{ item.desc }}</small>
+                      </span>
+                    </label>
+                    <p
+                      v-if="form.diagnose_notify && !form.diagnose_items.length"
+                      class="si-ir-err"
+                      role="alert"
+                    >
+                      至少保留 1 项，否则健康检查不会发送异常通知
+                    </p>
+                    <p
+                      class="si-ir-foot"
+                      :class="{
+                        'is-off': !form.diagnose_enabled || !form.diagnose_notify,
+                        'is-warn': form.diagnose_notify && !form.diagnose_items.length,
+                      }"
+                    >
+                      {{
+                        !form.diagnose_enabled
+                          ? '自动健康检查已关闭，开启后才能发送异常通知。'
+                          : !form.diagnose_notify
+                            ? '通知已关闭；仍会后台检查并记录日志。'
+                            : !form.diagnose_items.length
+                              ? '至少勾选 1 项后才能保存；也可关闭通知。'
+                              : '未勾选的检查项不参与异常判定，也不写入诊断通知。'
+                      }}
+                    </p>
+                  </div>
+                </div>
+              </div>
             </div>
-            <div>
-              <h2>系统健康检查</h2>
-              <p>定期检查宿主模块与常用网络服务连通性，仅在发现异常时发送通知。</p>
-            </div>
-          </div>
-          <label class="si-line"
-            >自动健康检查<input
-              v-model="form.diagnose_enabled"
-              name="diagnose_enabled"
-              type="checkbox"
-          /></label>
-          <label class="si-line"
-            >检查间隔（分钟）<input
-              v-model.number="form.diagnose_interval_minutes"
-              name="diagnose_interval_minutes"
-              type="number"
-              min="1"
-              max="1440"
-              step="1"
-              required
-              :disabled="!form.diagnose_enabled"
-              @input="diagnoseError = ''"
-          /></label>
-          <label class="si-line"
-            >异常时发送通知<input
-              v-model="form.diagnose_notify"
-              name="diagnose_notify"
-              type="checkbox"
-              :disabled="!form.diagnose_enabled"
-          /></label>
-          <p class="si-muted">
-            启用后默认每 60 分钟自动检查宿主模块与常用网络服务连通性，可手动填写 1 至 1440
-            分钟；仅在发现异常时发送通知。
-          </p>
-          <p v-if="diagnoseError" role="alert" class="si-neg">{{ diagnoseError }}</p>
-        </section>
+            <p class="si-muted">
+              启用后默认每 60 分钟自动检查宿主模块与常用网络服务连通性，可手动填写 1 至 1440
+              分钟；仅在选中的检查项发现异常时发送通知。
+            </p>
+            <p v-if="diagnoseError" role="alert" class="si-neg">{{ diagnoseError }}</p>
+          </section>
+        </div>
       </div>
 
       <div v-show="tab === '异常阈值'" data-settings-tab="thresholds" class="si-bento">
@@ -1190,7 +2330,7 @@ function removeMetric(k: Tile) {
 }
 .si-settings-head {
   position: sticky;
-  top: var(--si-top);
+  top: 0;
   z-index: 6;
   display: flex;
   align-items: center;
@@ -1622,124 +2762,6 @@ html[data-theme='dark'] .si-period.active small {
 .si-row-rich input[type='checkbox'] {
   flex: none;
 }
-.si-metrics-card {
-  padding-bottom: 12px;
-}
-.si-metrics-toggle {
-  height: 28px;
-  padding: 0 11px;
-  font-size: 11.5px;
-}
-.si-metric-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.si-metric-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 30px;
-  padding: 0 5px 0 10px;
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--card) 72%, transparent);
-  border: 1px solid var(--glass-line, var(--sep));
-  box-shadow: inset 0 1px 0 var(--glass-glint, transparent);
-  font-size: 12px;
-  font-weight: 600;
-}
-.si-metric-chip i {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: linear-gradient(135deg, #23b69d, #8ee1c5);
-}
-.si-metric-chip i.d1 {
-  background: linear-gradient(135deg, #6f8ff0, #b0a4e8);
-}
-.si-metric-chip i.d2 {
-  background: linear-gradient(135deg, #008995, #46cedc);
-}
-.si-metric-chip i.d3 {
-  background: linear-gradient(135deg, #7850b3, #c1a5fc);
-}
-.si-chip-move,
-.si-chip-remove {
-  display: grid;
-  place-items: center;
-  width: 19px;
-  height: 19px;
-  border-radius: 50%;
-  background: color-mix(in srgb, var(--track) 70%, transparent);
-  color: var(--muted);
-  font-size: 11px;
-  line-height: 1;
-}
-.si-chip-remove:disabled {
-  opacity: 0.35;
-}
-.si-metric-add,
-.si-metric-option {
-  display: inline-flex;
-  align-items: center;
-  height: 30px;
-  padding: 0 11px;
-  border-radius: 10px;
-  border: 1px dashed color-mix(in srgb, var(--sep) 80%, var(--muted));
-  background: transparent;
-  color: var(--muted);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-}
-.si-metric-picker-panel {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding-top: 7px;
-  border-top: 1px dashed color-mix(in srgb, var(--sep) 78%, transparent);
-}
-.si-metric-option:hover {
-  color: var(--blue);
-  border-color: color-mix(in srgb, var(--blue) 42%, transparent);
-  background: color-mix(in srgb, var(--tint) 55%, transparent);
-}
-.si-link-btn {
-  color: var(--blue);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 600;
-}
-.si-scope-list {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
-  gap: 7px;
-  max-height: 360px;
-  overflow: auto;
-  padding-right: 2px;
-}
-.si-scope-list details {
-  border: 1px solid color-mix(in srgb, var(--sep) 72%, transparent);
-  border-radius: 12px;
-  padding: 8px 10px;
-  background: color-mix(in srgb, var(--card) 42%, transparent);
-}
-.si-scope-list summary {
-  color: var(--text);
-  font-size: 12px;
-  font-weight: 600;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.si-scope-list details[open] summary {
-  margin-bottom: 2px;
-}
-.si-scope-list .si-line {
-  padding: 5px 0;
-  font-size: 12px;
-}
 .si-monitor-status {
   display: grid;
   gap: 8px;
@@ -1792,92 +2814,40 @@ html[data-theme='dark'] .si-period.active small {
 .si-signin-config {
   margin-top: 0;
 }
+[data-settings-tab='signin'] {
+  align-items: start;
+}
+[data-settings-tab='signin'] .si-signin-config {
+  padding: 10px;
+  align-content: start;
+}
+[data-settings-tab='signin'] .si-signin-config > .si-rkind {
+  margin: 0;
+}
 .si-signin-config h3 {
   display: none;
 }
-.si-signin-all {
-  flex-wrap: wrap;
-  row-gap: 5px;
-  padding: 6px 0 !important;
-}
-.si-signin-all > input[type='checkbox'] {
-  flex: none;
-}
-.si-signin-bulk {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  margin-right: auto;
-}
-.si-signin-bulk button {
-  padding: 3px 9px;
-  border-radius: 999px;
-  border: 1px solid var(--sep);
-  background: var(--track);
-  color: var(--text);
-  font-size: 11px;
-  line-height: 1.4;
-  cursor: pointer;
-}
-.si-signin-bulk button:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-.si-signin-all-label {
-  margin-left: auto;
-  font-size: 11px;
-  color: var(--muted);
-}
-.si-signin-site-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(108px, 1fr));
-  grid-auto-rows: 24px;
-  align-content: start;
-  gap: 5px 8px;
-  max-height: 288px;
-  overflow: auto;
-  margin-top: 2px;
-  padding: 10px;
-  border: 1px solid var(--sep);
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--track) 62%, transparent);
-}
-.si-signin-site-grid label {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  height: 24px;
-  line-height: 24px;
-  font-size: 13px;
-  min-width: 0;
-  cursor: pointer;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.si-signin-site-grid input[type='checkbox'] {
-  flex: none;
-  appearance: auto;
-  width: 14px;
-  height: 14px;
-  margin: 0;
-  border-radius: 3px;
-  background: transparent;
-  accent-color: var(--blue);
-  cursor: pointer;
-}
-.si-signin-site-grid input[type='checkbox']::before {
-  display: none;
-}
-.si-signin-site-grid input[type='checkbox']:checked {
-  background: transparent;
-}
-.si-signin-site-disabled {
-  opacity: 0.55;
-}
 .si-report-sections {
   grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  align-items: start;
 }
+.si-report-sections .si-bento-main {
+  grid-column: 1;
+  grid-row: auto;
+}
+.si-report-side {
+  grid-column: 2;
+  min-width: 0;
+  display: grid;
+  gap: 12px;
+  align-content: start;
+}
+.si-report-sections .si-bento-side1,
+.si-report-sections .si-bento-side2 {
+  grid-column: auto;
+  grid-row: auto;
+}
+
 .si-save-dock {
   position: sticky;
   bottom: calc(10px + var(--mp-safe-bottom, 0px));
@@ -1935,16 +2905,6 @@ html[data-theme='dark'] .si-period.active small {
   font-size: 11.5px;
   box-shadow: 0 7px 18px #006d6026;
 }
-.si-bcard input:not([type='checkbox']),
-.si-bcard select {
-  width: min(50%, 220px);
-  height: 32px;
-  padding: 0 10px;
-  border-radius: 9px;
-  font-size: 12.5px;
-  background: color-mix(in srgb, var(--track) 82%, transparent);
-  border: 1px solid color-mix(in srgb, var(--sep) 70%, transparent);
-}
 .si-bcard .si-card-head + .si-line,
 .si-bcard .si-card-head + .si-muted,
 .si-bcard .si-card-head + p {
@@ -1994,7 +2954,8 @@ html[data-theme='dark'] .si-period.active small {
   .si-bento-side1,
   .si-bento-side2,
   .si-bento-wide,
-  .si-span-12 {
+  .si-span-12,
+  .si-report-side {
     grid-column: 1/-1;
     grid-row: auto;
   }
@@ -2015,20 +2976,6 @@ html[data-theme='dark'] .si-period.active small {
     display: none;
   }
 }
-@container insights (max-width: 770px) {
-  .si-signin-site-grid {
-    grid-template-columns: repeat(auto-fill, minmax(82px, 1fr));
-    grid-auto-rows: 22px;
-    gap: 4px 6px;
-    max-height: 240px;
-    padding: 8px;
-  }
-  .si-signin-site-grid label {
-    height: 22px;
-    line-height: 22px;
-    font-size: 12px;
-  }
-}
 @container insights (max-width: 500px) {
   .si-settings-head .si-settings-tabs {
     flex-wrap: nowrap;
@@ -2037,6 +2984,9 @@ html[data-theme='dark'] .si-period.active small {
   .si-settings-head .si-settings-tabs button {
     flex: none;
     padding: 0 10px;
+  }
+  .si-report-group-head em {
+    display: none;
   }
   .si-theme-options {
     gap: 5px;

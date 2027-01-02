@@ -467,6 +467,11 @@ describe('逐站保号', () => {
       },
     });
     try {
+      const rules = w
+        .findAll('.si-rkind')
+        .find((block) => block.get('.si-rkind-title b').text() === '逐站保号规则')!;
+      await rules.get('.si-rkind-trigger').trigger('click');
+      await rules.get('.si-rule-head').trigger('click');
       await w.get('.suggestion button').trigger('click');
       expect(w.vm.collect()?.retention_rules['1'].exempt).toEqual(['VIP']);
       await w.get('.suggestion button').trigger('click');

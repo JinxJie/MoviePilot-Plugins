@@ -161,3 +161,61 @@ def test_diagnosis_service_registration_and_notification(monkeypatch):
     )
     instance._run_diagnosis(instance._generation)
     deliver.assert_not_called()
+
+
+def test_diagnosis_items_gate_checks_and_notification(monkeypatch):
+    instance = SiteInsights()
+    instance.init_plugin(
+        {
+            "diagnose_enabled": True,
+            "diagnose_notify": True,
+            "diagnose_items": ["network"],
+        }
+    )
+    monkeypatch.setattr(plugin, "ModuleManager", lambda: object())
+    monkeypatch.setattr(
+        plugin, "settings", SimpleNamespace(PROXY=None, USER_AGENT="ua")
+    )
+    module_check = Mock(
+        return_value=[{"name": "下载器", "ok": False, "detail": "连接失败"}]
+    )
+    network_calls = []
+
+    def fake_network(**kwargs):
+        network_calls.append(kwargs)
+        return [{"name": "github.com", "ok": True, "detail": "10ms"}]
+
+    monkeypatch.setattr(plugin, "check_system_modules", module_check)
+    monkeypatch.setattr(plugin, "check_network_connectivity", fake_network)
+    deliver = Mock()
+    monkeypatch.setattr(instance, "_deliver_notice", deliver)
+    instance._run_diagnosis(instance._generation)
+    assert len(network_calls) == 1
+    module_check.assert_not_called()
+    deliver.assert_not_called()
+
+    instance.init_plugin(
+        {
+            "diagnose_enabled": True,
+            "diagnose_notify": True,
+            "diagnose_items": ["modules"],
+        }
+    )
+    network_calls.clear()
+    monkeypatch.setattr(instance, "_deliver_notice", deliver)
+    instance._run_diagnosis(instance._generation)
+    assert network_calls == []
+    assert deliver.call_count == 1
+    text = deliver.call_args.args[1]
+    assert "下载器" in text and "网络连通性" not in text
+
+    instance.init_plugin(
+        {
+            "diagnose_enabled": True,
+            "diagnose_notify": True,
+            "diagnose_items": [],
+        }
+    )
+    deliver.reset_mock()
+    instance._run_diagnosis(instance._generation)
+    assert deliver.call_count == 0

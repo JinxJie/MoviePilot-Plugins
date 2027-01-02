@@ -797,3 +797,58 @@ def test_host_refresh_cancel_on_stop_or_reload(monkeypatch, action):
         if cancelled:
             cancelled[0].set()
         worker.join(2)
+
+
+def test_retention_notice_items_filter_zero_and_overdue(monkeypatch):
+    from app.plugins.siteinsights.retention import Status
+
+    cfg = {
+        "retention": True,
+        "retention_notify": True,
+        "retention_notify_items": ["overdue"],
+    }
+    instance = plugin.SiteInsights()
+    instance.init_plugin(cfg)
+    monkeypatch.setattr(instance, "_apply_retention", lambda data, cfg: None)
+    zero_site = Site(id="1", name="零站")
+    zero_site._account = "zero"
+    zero_site.retention = Status(
+        state="ok", label="", zero_warning="新户流量 0", zero_due="2026-12-20"
+    )
+    overdue_site = Site(id="2", name="老站")
+    overdue_site._account = "old"
+    overdue_site.retention = Status(
+        state="overdue", label="未保号", elapsed=30, threshold=20, last="2026-11-01"
+    )
+    data = Snapshot(today="2026-12-14", sites=[zero_site, overdue_site])
+    storage = {}
+    monkeypatch.setattr(
+        instance, "get_data", lambda key, plugin_id=None: storage.get(key)
+    )
+    monkeypatch.setattr(
+        instance, "save_data", lambda key, value: storage.__setitem__(key, value)
+    )
+    delivered = []
+    monkeypatch.setattr(
+        instance,
+        "_deliver_notice",
+        lambda title, text, event_key, notice_type="": delivered.append(text),
+    )
+    instance._send_notices(data, instance._cfg, instance._generation)
+    assert len(delivered) == 1
+    assert "老站" in delivered[0] and "零站" not in delivered[0]
+
+    # 仅保留新户零流量提醒
+    instance.init_plugin({**cfg, "retention_notify_items": ["zero"]})
+    storage.clear()
+    delivered.clear()
+    instance._send_notices(data, instance._cfg, instance._generation)
+    assert len(delivered) == 1
+    assert "零站" in delivered[0] and "老站" not in delivered[0]
+
+    # 勾选项为空时跳过全部提醒
+    instance.init_plugin({**cfg, "retention_notify_items": []})
+    storage.clear()
+    delivered.clear()
+    instance._send_notices(data, instance._cfg, instance._generation)
+    assert delivered == []

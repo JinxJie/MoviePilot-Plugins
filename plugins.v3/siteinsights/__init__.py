@@ -75,6 +75,7 @@ from .official import Official, read_official, read_with_reason
 from .policy import RULE_REFRESH_WEEKDAY, RuleCache, assess, save_profile
 from .redaction import redact_sensitive_text
 from .reports import (
+    alert_kinds_for,
     alert_lines,
     previous,
     report_title,
@@ -221,7 +222,7 @@ class SiteInsights(_PluginBase):
         "等级保号、自动签到、定期报告与仪表盘。"
     )
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/siteinsights.png?h=6264376a"
-    plugin_version = "3.2.2"
+    plugin_version = "3.2.3"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "siteinsights_"
@@ -1442,6 +1443,7 @@ class SiteInsights(_PluginBase):
         if (
             not self.get_state()
             or not cfg.anniversary_notify
+            or not cfg.anniversary_items
             or not cfg.monitor_enabled
         ):
             return []
@@ -1467,6 +1469,7 @@ class SiteInsights(_PluginBase):
         if (
             not self.get_state()
             or not cfg.anniversary_notify
+            or not cfg.anniversary_items
             or not cfg.monitor_enabled
         ):
             return
@@ -1487,7 +1490,9 @@ class SiteInsights(_PluginBase):
         items = upcoming_anniversaries(data.sites, today, cfg.anniversary_days)
         if not items:
             return
-        body = "\n".join(anniversary_lines(items, cfg.anniversary_days))
+        body = "\n".join(
+            anniversary_lines(items, cfg.anniversary_days, cfg.anniversary_items)
+        )
         title = "🎂 站点数仓·站庆倒计时"
         event = f"siteinsights:anniversary:{today.isoformat()}"
         chunks = split_message(body)
@@ -1683,43 +1688,50 @@ class SiteInsights(_PluginBase):
         cfg = self._cfg
         if not cfg.diagnose_enabled:
             return
+        selected_checks = set(cfg.diagnose_items)
+        if not selected_checks:
+            return
         lock = self._diagnose_lock
         if not lock.acquire(blocking=False):
             return
         try:
             if self._stopped or generation != self._generation:
                 return
-            try:
-                module_results = check_system_modules(ModuleManager())
-            except (
-                RuntimeError,
-                AttributeError,
-                TypeError,
-                ValueError,
-                OSError,
-            ) as error:
-                module_results = [
-                    {
-                        "id": "module-manager",
-                        "name": "宿主模块",
-                        "ok": False,
-                        "detail": redact_sensitive_text(error),
-                    }
-                ]
+            module_results: list[dict[str, Any]] = []
+            if "modules" in selected_checks:
+                try:
+                    module_results = check_system_modules(ModuleManager())
+                except (
+                    RuntimeError,
+                    AttributeError,
+                    TypeError,
+                    ValueError,
+                    OSError,
+                ) as error:
+                    module_results = [
+                        {
+                            "id": "module-manager",
+                            "name": "宿主模块",
+                            "ok": False,
+                            "detail": redact_sensitive_text(error),
+                        }
+                    ]
             if self._stopped or generation != self._generation:
                 return
             # 需要代理的检测目标默认使用宿主系统代理，不依赖插件「使用系统代理」开关。
-            proxies = getattr(settings, "PROXY", None)
-            ua = str(
-                getattr(settings, "USER_AGENT", "")
-                or getattr(settings, "SITE_USER_AGENT", "")
-                or ""
-            )
-            network_results = check_network_connectivity(
-                proxies=proxies,
-                ua=ua,
-                timeout=8,
-            )
+            network_results: list[dict[str, Any]] = []
+            if "network" in selected_checks:
+                proxies = getattr(settings, "PROXY", None)
+                ua = str(
+                    getattr(settings, "USER_AGENT", "")
+                    or getattr(settings, "SITE_USER_AGENT", "")
+                    or ""
+                )
+                network_results = check_network_connectivity(
+                    proxies=proxies,
+                    ua=ua,
+                    timeout=8,
+                )
             if self._stopped or generation != self._generation:
                 return
             has_issue, message = build_diagnosis_message(
@@ -1798,16 +1810,20 @@ class SiteInsights(_PluginBase):
             today = now.date()
             yesterday = today - timedelta(days=1)
             periods = []
-            if cfg.daily:
-                periods.append(("日报", today, today))
-            if cfg.weekly and today.weekday() == 0:
-                periods.append(("周报", today - timedelta(days=7), yesterday))
-            if cfg.monthly and today.day == 1:
-                periods.append(("月报", yesterday.replace(day=1), yesterday))
-            if not periods and not cfg.warn:
+            if cfg.daily and cfg.report_items["daily"]:
+                periods.append(("daily", "日报", today, today))
+            if cfg.weekly and today.weekday() == 0 and cfg.report_items["weekly"]:
+                periods.append(("weekly", "周报", today - timedelta(days=7), yesterday))
+            if cfg.monthly and today.day == 1 and cfg.report_items["monthly"]:
+                periods.append(("monthly", "月报", yesterday.replace(day=1), yesterday))
+            alert_selected = set(cfg.alert_items)
+            report_enabled = bool(periods)
+            alert_enabled = cfg.warn and bool(alert_selected)
+            if not report_enabled and not alert_enabled:
                 return
             earliest = min(
-                (previous(start, end)[1] for _, start, end in periods), default=today
+                (previous(start, end)[1] for _, _, start, end in periods),
+                default=today,
             )
             data = collect(cfg, (today - earliest).days + 1, now)
             if not data.sites:
@@ -1818,18 +1834,29 @@ class SiteInsights(_PluginBase):
             messages = [
                 (
                     report_title(label, start, end),
-                    report(data, start, end, cfg.top_n),
+                    report(data, start, end, cfg.top_n, cfg.report_items[kind]),
                     "siteinsights_report",
                 )
-                for label, start, end in periods
+                for kind, label, start, end in periods
             ]
-            warn_sites = [s for s in data.sites if s.alerts]
-            if cfg.warn and warn_sites:
+            warn_sites = (
+                [
+                    s
+                    for s in data.sites
+                    if alert_selected.intersection(alert_kinds_for(s))
+                ]
+                if alert_enabled
+                else []
+            )
+            if alert_enabled and warn_sites:
                 messages.append(
                     (
                         "⚠️ 站点数仓·站点异常",
                         "\n".join(
-                            [f"共 {len(warn_sites)} 站异常", *alert_lines(warn_sites)]
+                            [
+                                f"共 {len(warn_sites)} 站异常",
+                                *alert_lines(warn_sites, alert_selected),
+                            ]
                         ),
                         "siteinsights_alert",
                     )
@@ -3491,6 +3518,7 @@ class SiteInsights(_PluginBase):
             self._apply_retention(data, cfg)
             saved = self.get_data(key="retention-notices") or {}
             sent = saved if isinstance(saved, dict) else {}
+            selected_items = set(cfg.retention_notify_items)
             changes: dict[str, str] = {}
             entries: list[tuple[int, list[str]]] = []
             for site in data.sites:
@@ -3499,10 +3527,14 @@ class SiteInsights(_PluginBase):
                     continue
                 account = site._account or f"unknown-{site.id}"
                 zero_key = f"zero:{account}"
-                if status.zero_warning and sent.get(zero_key) != status.zero_warning:
+                if (
+                    "zero" in selected_items
+                    and status.zero_warning
+                    and sent.get(zero_key) != status.zero_warning
+                ):
                     entries.append((0, zero_notice(site.name, status.zero_due)))
                     changes[zero_key] = status.zero_warning
-                if status.state != "overdue":
+                if status.state != "overdue" or "overdue" not in selected_items:
                     continue
                 marker = f"{status.last}:{status.threshold}"
                 if sent.get(account) == marker:

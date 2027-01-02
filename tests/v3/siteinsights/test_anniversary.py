@@ -266,3 +266,52 @@ def test_reminder_skips_when_no_site_in_window_or_stopped(monkeypatch):
         stopped._anniversary_remind(stopped._generation)
     finally:
         instance.del_data(key="anniversary-notice")
+
+
+def test_notice_lines_item_filtering():
+    items = anniversary.upcoming(
+        [site("2", "熊猫高清", "2018-12-30"), site("1", "猫站", "2019-01-01")],
+        date(2026, 12, 30),
+        7,
+    )
+    opened_only = anniversary.notice_lines(items, 7, ["opened"])
+    assert opened_only == [
+        "🎉 未来7天·2站站庆",
+        "🎂熊猫高清",
+        "开站 2018-12-30",
+        "────────────",
+        "🎂猫站",
+        "开站 2019-01-01",
+    ]
+    detail_only = anniversary.notice_lines(items, 7, ["countdown", "date_years"])
+    assert "开站" not in "\n".join(detail_only)
+    assert "🎂熊猫高清 · 今天站庆" in detail_only
+    assert "12-30 · 第8周年" in detail_only
+    countdown_only = anniversary.notice_lines(items, 7, ["countdown"])
+    assert "第8周年" not in "\n".join(countdown_only)
+    assert "🎂猫站 · 还有2天" in countdown_only
+    none_selected = anniversary.notice_lines(items, 7, [])
+    assert none_selected == [
+        "🎉 未来7天·2站站庆",
+        "🎂熊猫高清",
+        "────────────",
+        "🎂猫站",
+    ]
+    assert all(
+        notice_len(line) <= 14
+        for line in opened_only + detail_only + countdown_only + none_selected
+    )
+
+
+def test_anniversary_service_skips_empty_items(monkeypatch):
+    instance = SiteInsights()
+    instance.init_plugin(
+        {
+            "enabled": True,
+            "anniversary_notify": True,
+            "anniversary_items": [],
+        }
+    )
+    assert not any(
+        item["id"].endswith(".anniversary") for item in instance.get_service()
+    )

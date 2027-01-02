@@ -875,9 +875,16 @@
 .si-settings summary {
   color: var(--blue);
 }
-.si-settings input:not([type='checkbox']) {
-  width: 45%;
+.si-settings .si-line input:not([type='checkbox']),
+.si-settings .si-line select {
+  width: min(50%, 220px);
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 9px;
+  font-size: 13px;
   text-align: end;
+  background: color-mix(in srgb, var(--track) 82%, transparent);
+  border: 1px solid color-mix(in srgb, var(--sep) 70%, transparent);
 }
 .si-settings input[type='checkbox'] {
   appearance: none;
@@ -1579,6 +1586,42 @@
     calc(28px + var(--mp-safe-bottom, env(safe-area-inset-bottom, 0px)))
     calc(16px + var(--mp-safe-left, env(safe-area-inset-left, 0px)));
 }
+.si-form[data-host='app'] .si-settings-head,
+.si-root[data-host='app'] .si-settings-head {
+  top: 0;
+  padding-top: calc(12px + var(--mp-safe-top, env(safe-area-inset-top, 0px)));
+}
+.si-icon-tile {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 10px;
+  background: var(--tint);
+  color: var(--blue);
+  flex: none;
+}
+.si-icon-tile svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.si-tile-green {
+  background: color-mix(in srgb, var(--green) 14%, transparent);
+  color: var(--green);
+}
+.si-tile-purple {
+  background: color-mix(in srgb, var(--purple) 14%, transparent);
+  color: var(--purple);
+}
+.si-tile-teal {
+  background: color-mix(in srgb, var(--teal) 14%, transparent);
+  color: var(--teal);
+}
 @container insights (min-width:841px) and (max-width:1030px) {
   .si-layout:not(.si-wide) {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
@@ -1660,8 +1703,12 @@
     width: 38px;
     height: 38px;
   }
-  .si-settings input:not([type='checkbox']) {
+  .si-settings .si-line input:not([type='checkbox']),
+  .si-settings .si-line select {
     font-size: 16px;
+    height: 38px;
+    padding: 0 12px;
+    border-radius: 10px;
   }
 }
 @container insights (max-width:365px) {
@@ -2993,5 +3040,1206 @@
     height: 21px;
     padding: 0 6px 0 3px;
     font-size: 10px;
+  }
+}
+
+/* ===== 设置页二级菜单（报告/提醒/通知内容项与折叠面板） ===== */
+.si-report-group-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 4px;
+  padding-top: 10px;
+  border-top: 1px solid color-mix(in srgb, var(--sep) 66%, transparent);
+}
+.si-report-group-head span {
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  color: var(--text);
+}
+.si-report-group-head em {
+  font-style: normal;
+  font-size: 11px;
+  color: var(--muted);
+}
+.si-report-kinds {
+  display: grid;
+  gap: 8px;
+}
+.si-rkind {
+  border: 1px solid color-mix(in srgb, var(--sep) 78%, transparent);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--track) 26%, var(--card));
+  overflow: hidden;
+  transition:
+    border-color 0.2s,
+    background 0.2s,
+    box-shadow 0.2s;
+}
+.si-rkind.is-open {
+  border-color: color-mix(in srgb, var(--blue) 34%, var(--sep));
+  background: color-mix(in srgb, var(--tint) 30%, var(--card));
+  box-shadow: 0 6px 16px color-mix(in srgb, var(--blue) 8%, transparent);
+}
+.si-rkind.is-invalid {
+  border-color: color-mix(in srgb, var(--red) 48%, var(--sep));
+}
+.si-rkind-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px 8px;
+}
+.si-rkind-id {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.si-rkind-ico {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 10px;
+  background: var(--tint);
+  color: var(--blue);
+  flex: none;
+  transition:
+    opacity 0.2s,
+    filter 0.2s;
+}
+.si-rkind-ico svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.si-rkind.is-off .si-rkind-ico {
+  opacity: 0.55;
+  filter: grayscale(0.5);
+}
+.si-rkind-title {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.si-rkind-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.si-rkind-title b {
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+  transition: color 0.2s;
+}
+.si-rkind.is-off .si-rkind-title b {
+  color: var(--muted);
+}
+.si-rkind-badge {
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.2;
+  padding: 3px 6px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--blue) 10%, transparent);
+  color: var(--blue);
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+.si-rkind-title small {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+.si-rkind-head input[type='checkbox'] {
+  flex: none;
+}
+.si-rkind-trigger {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px 8px 12px;
+  border-top: 1px dashed color-mix(in srgb, var(--sep) 80%, transparent);
+  text-align: left;
+  color: var(--muted);
+  transition: background 0.18s;
+}
+.si-rkind-trigger:hover {
+  background: color-mix(in srgb, var(--blue) 5%, transparent);
+}
+.si-rkind-trigger-key {
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1.4;
+  color: var(--text);
+  flex: none;
+  white-space: nowrap;
+}
+.si-rkind.is-off .si-rkind-trigger-key {
+  color: var(--muted);
+}
+.si-rkind-trigger-sum {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.si-rkind-trigger-count {
+  flex: none;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.3;
+  color: var(--blue);
+  background: color-mix(in srgb, var(--blue) 10%, transparent);
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.si-rkind-trigger-count.is-zero {
+  color: var(--red);
+  background: color-mix(in srgb, var(--red) 10%, transparent);
+}
+.si-rkind-chev {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 0.24s ease;
+}
+.si-rkind.is-open > .si-rkind-trigger .si-rkind-chev {
+  transform: rotate(180deg);
+}
+.si-rkind-panel {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 0.26s ease;
+}
+.si-rkind.is-open .si-rkind-panel {
+  grid-template-rows: 1fr;
+}
+.si-rkind-panel-in {
+  overflow: hidden;
+  min-height: 0;
+}
+.si-ir-menu {
+  margin: 0 9px 9px 11px;
+  position: relative;
+  border-radius: 12px;
+  background: var(--card);
+  border: 1px solid color-mix(in srgb, var(--sep) 75%, transparent);
+  box-shadow: 0 4px 14px #0809190a;
+  padding: 9px 10px 10px 13px;
+  min-width: 0;
+}
+.si-ir-menu::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 2px;
+  border-radius: 2px;
+  background: linear-gradient(180deg, var(--blue), var(--teal));
+  opacity: 0.55;
+}
+.si-ir-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 24px;
+  margin-bottom: 4px;
+}
+.si-ir-title {
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.4;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+.si-ir-tools {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.si-ir-tools button {
+  min-height: 24px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--blue) !important;
+  padding: 3px 7px;
+  border-radius: 7px;
+  white-space: nowrap;
+}
+.si-ir-tools button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--blue) 9%, transparent);
+}
+.si-ir-tools button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.si-ir-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 7px 2px 7px 0;
+  cursor: pointer;
+}
+.si-ir-item + .si-ir-item {
+  border-top: 1px solid color-mix(in srgb, var(--sep) 55%, transparent);
+}
+.si-settings .si-ir-item input[type='checkbox'] {
+  appearance: none;
+  position: relative;
+  display: block;
+  width: 18px;
+  height: 18px;
+  min-width: 18px;
+  margin: 1px 0 0;
+  border-radius: 6px;
+  border: 1.5px solid color-mix(in srgb, var(--muted) 55%, var(--sep));
+  background: transparent;
+  cursor: pointer;
+  transition:
+    background 0.16s,
+    border-color 0.16s;
+  flex: none;
+}
+.si-settings .si-ir-item input[type='checkbox']::before {
+  content: none;
+  display: none;
+}
+.si-settings .si-ir-item input[type='checkbox']::after {
+  content: '';
+  position: absolute;
+  left: 4.5px;
+  top: 1.5px;
+  width: 4.5px;
+  height: 8.5px;
+  border: solid var(--card);
+  border-width: 0 1.8px 1.8px 0;
+  transform: rotate(45deg) scale(0);
+  transition: transform 0.14s ease;
+}
+.si-settings .si-ir-item input[type='checkbox']:checked {
+  background: linear-gradient(135deg, var(--blue), var(--teal));
+  border-color: transparent;
+}
+.si-settings .si-ir-item input[type='checkbox']:checked::after {
+  transform: rotate(45deg) scale(1);
+}
+.si-ir-text {
+  display: grid;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+.si-ir-text b {
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1.4;
+  color: var(--text);
+  word-break: break-word;
+  transition: color 0.16s;
+}
+.si-ir-text small {
+  display: block;
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.45;
+  word-break: break-word;
+}
+.si-ir-item:not(.is-picked) .si-ir-text b {
+  color: color-mix(in srgb, var(--text) 78%, var(--muted));
+}
+.si-ir-err {
+  margin: 5px 0 0;
+  padding: 6px 9px;
+  border-radius: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--red);
+  background: color-mix(in srgb, var(--red) 9%, transparent);
+}
+.si-ir-foot {
+  margin: 7px 1px 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.si-ir-foot.is-off {
+  color: var(--orange);
+}
+.si-ir-foot.is-warn {
+  color: var(--red);
+}
+.si-ir-menu p.si-muted {
+  margin: 4px 0 7px;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+/* 二级菜单内的输入控件：统一字号、高度与对齐，不受外层设置项规则影响 */
+.si-ir-menu input:not([type='checkbox']),
+.si-ir-menu select {
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 9px;
+  font-size: 12px;
+  line-height: 1.4;
+  text-align: start;
+  background: color-mix(in srgb, var(--track) 62%, transparent);
+  border: 1px solid color-mix(in srgb, var(--sep) 72%, transparent);
+  color: var(--text);
+}
+.si-ir-menu input:not([type='checkbox']):focus-visible,
+.si-ir-menu select:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 1px;
+}
+.si-ir-menu input::placeholder {
+  color: var(--muted);
+  opacity: 0.9;
+}
+
+.si-ir-item-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+}
+.si-ir-topn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  margin: 1px 0 0 auto;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.si-ir-menu .si-ir-topn input {
+  width: 46px;
+  height: 30px;
+  padding: 0 4px;
+  border-radius: 8px;
+  text-align: center;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+/* 站点折叠面板 */
+.si-picker-tools {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  margin: 4px 0 8px;
+}
+.si-ir-menu input.si-picker-search {
+  flex: 1 1 140px;
+  width: auto;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 9px;
+  font-size: 12px;
+  text-align: start;
+}
+.si-filter-chips {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.si-chip-btn {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.4;
+  color: var(--muted) !important;
+  background: color-mix(in srgb, var(--track) 60%, transparent);
+  white-space: nowrap;
+  transition:
+    background 0.16s,
+    color 0.16s;
+}
+.si-chip-btn:hover {
+  color: var(--blue) !important;
+}
+.si-chip-btn.is-on {
+  background: linear-gradient(135deg, var(--blue), var(--teal));
+  color: var(--card) !important;
+}
+.si-ir-all {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 0 8px;
+  border-bottom: 1px solid color-mix(in srgb, var(--sep) 55%, transparent);
+  cursor: pointer;
+  margin-bottom: 1px;
+}
+.si-ir-all > span {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+.si-ir-all b {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--text);
+  line-height: 1.35;
+}
+.si-ir-all small {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+.si-settings .si-ir-all input[type='checkbox'] {
+  width: 36px;
+  height: 22px;
+  flex: none;
+  margin: 0;
+}
+.si-settings .si-ir-all input[type='checkbox']::before {
+  top: 3px;
+  left: 3px;
+  width: 16px;
+  height: 16px;
+}
+.si-settings .si-ir-all input[type='checkbox']:checked::before {
+  transform: translateX(14px);
+}
+.si-site-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+  gap: 5px;
+  max-height: 216px;
+  overflow: auto;
+  padding: 6px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--card) 60%, transparent);
+  border: 1px solid color-mix(in srgb, var(--sep) 55%, transparent);
+  scrollbar-width: thin;
+}
+.si-site-grid.is-disabled {
+  opacity: 0.5;
+  pointer-events: none;
+}
+.si-site-opt {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 6px 7px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--muted);
+  cursor: pointer;
+  transition:
+    background 0.14s,
+    color 0.14s;
+}
+.si-site-opt:hover {
+  background: color-mix(in srgb, var(--blue) 6%, transparent);
+}
+.si-site-opt.is-picked {
+  color: var(--text);
+  font-weight: 600;
+  background: color-mix(in srgb, var(--blue) 8%, transparent);
+}
+.si-site-opt span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.si-settings .si-site-opt input[type='checkbox'],
+.si-settings .si-rule-check input[type='checkbox'] {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  display: block;
+  width: 16px;
+  height: 16px;
+  min-width: 16px;
+  margin: 0;
+  border-radius: 5px;
+  border: 1.5px solid color-mix(in srgb, var(--muted) 55%, var(--sep));
+  background: transparent;
+  cursor: pointer;
+  transition:
+    background 0.16s,
+    border-color 0.16s;
+  flex: none;
+}
+.si-settings .si-site-opt input[type='checkbox']::before,
+.si-settings .si-rule-check input[type='checkbox']::before {
+  content: none;
+  display: none;
+}
+.si-settings .si-site-opt input[type='checkbox']::after,
+.si-settings .si-rule-check input[type='checkbox']::after {
+  content: '';
+  position: absolute;
+  left: 4px;
+  top: 1px;
+  width: 4px;
+  height: 8px;
+  border: solid var(--card);
+  border-width: 0 1.7px 1.7px 0;
+  transform: rotate(45deg) scale(0);
+  transition: transform 0.14s ease;
+}
+.si-settings .si-site-opt input[type='checkbox']:checked,
+.si-settings .si-rule-check input[type='checkbox']:checked {
+  background: linear-gradient(135deg, var(--blue), var(--teal));
+  border-color: transparent;
+}
+.si-settings .si-site-opt input[type='checkbox']:checked::after,
+.si-settings .si-rule-check input[type='checkbox']:checked::after {
+  transform: rotate(45deg) scale(1);
+}
+
+/* 逐站设置 / 逐站规则 / 解析适配 列表 */
+.si-rule-list {
+  display: grid;
+}
+.si-rule-row + .si-rule-row,
+.si-rule-row + .si-empty,
+.si-rule-list > .si-rule-row:first-child {
+  border-top: 1px solid color-mix(in srgb, var(--sep) 55%, transparent);
+}
+.si-rule-row:first-child {
+  border-top: 0;
+}
+.si-rule-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 7px 3px 7px 0;
+  text-align: left;
+  color: var(--text) !important;
+  min-width: 0;
+}
+.si-rule-head:hover {
+  background: color-mix(in srgb, var(--blue) 5%, transparent);
+  border-radius: 7px;
+}
+.si-site-ico {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  flex: none;
+  line-height: 1;
+}
+.si-rule-name {
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1.4;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.si-rule-meta {
+  flex: 1;
+  min-width: 0;
+  text-align: right;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.si-rule-head .si-rkind-chev {
+  width: 13px;
+  height: 13px;
+  color: var(--muted);
+}
+.si-rule-row.is-open .si-rkind-chev {
+  transform: rotate(180deg);
+}
+.si-rule-body {
+  display: grid;
+  gap: 6px;
+  padding: 3px 3px 10px 27px;
+}
+.si-rule-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+.si-ir-menu .si-rule-field input[type='text'],
+.si-ir-menu .si-rule-field input[type='number'],
+.si-ir-menu .si-rule-field select {
+  width: 132px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 8px;
+  font-size: 12px;
+  text-align: start;
+}
+.si-ir-menu .si-rule-field input[type='number'] {
+  text-align: end;
+}
+.si-rule-check {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text);
+  cursor: pointer;
+}
+.si-ir-menu .si-rule-line {
+  font-size: 12px;
+  line-height: 1.4;
+  padding: 6px 0;
+  gap: 10px;
+  min-height: 0;
+  border-top-color: color-mix(in srgb, var(--sep) 55%, transparent);
+}
+.si-ir-menu .si-rule-line input:not([type='checkbox']),
+.si-ir-menu .si-rule-line select {
+  width: min(60%, 280px);
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 8px;
+  font-size: 12px;
+  text-align: start;
+}
+.si-ir-menu .si-rule-line input[type='checkbox'] {
+  flex: none;
+}
+.si-ir-menu .si-suggest {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--blue) 7%, transparent);
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+.si-ir-menu .si-suggest button {
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--blue) !important;
+  white-space: nowrap;
+}
+.si-suggest-ok {
+  color: var(--green);
+  font-weight: 650;
+}
+.si-link-review {
+  justify-self: start;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--blue) !important;
+  padding: 3px 0;
+}
+.si-empty {
+  margin: 0;
+  padding: 14px 4px;
+  text-align: center;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+.si-rule-foot {
+  margin: 6px 1px 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+/* 保号规则里的社区建议与 XPath 覆盖 */
+.si-settings .si-ir-menu .suggestion {
+  display: grid;
+  gap: 7px;
+  padding: 10px 11px;
+  border-radius: 10px;
+  background: var(--tint);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.si-settings .si-ir-menu .suggestion b {
+  display: block;
+  margin: 0;
+  font-size: 12px;
+  font-weight: 650;
+}
+.si-settings .si-ir-menu .suggestion p {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.si-settings .si-ir-menu .suggestion .si-line {
+  min-height: 0;
+  padding: 3px 0;
+  font-size: 12px;
+  border-top: 0;
+}
+.si-settings .si-ir-menu .suggestion .si-row {
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.si-settings .si-ir-menu .suggestion button {
+  min-height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--blue) !important;
+  background: var(--card);
+  border: 1px solid color-mix(in srgb, var(--blue) 24%, var(--sep));
+}
+.si-ir-menu .si-xpaths {
+  margin-top: 2px;
+  padding-top: 4px;
+  border-top: 1px solid color-mix(in srgb, var(--sep) 55%, transparent);
+}
+.si-ir-menu .si-xpaths summary {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.si-ir-menu .si-xpaths textarea {
+  width: 100%;
+  max-width: 100%;
+  min-height: 46px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--sep) 72%, transparent);
+  background: color-mix(in srgb, var(--track) 62%, transparent);
+  color: var(--text);
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  resize: vertical;
+  text-align: start;
+}
+
+/* 首页指标面板 */
+.si-metric-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 4px 0 9px;
+}
+.si-mchipp {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 30px;
+  padding: 3px 4px 3px 9px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--track) 72%, transparent);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text);
+}
+.si-mchipp button {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1;
+  color: var(--muted) !important;
+  display: grid;
+  place-items: center;
+}
+.si-mchipp button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--blue) 12%, transparent);
+  color: var(--blue) !important;
+}
+.si-mchipp button:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+.si-metric-add-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.si-madd {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 34px;
+  text-align: left;
+  padding: 6px 9px;
+  border-radius: 9px;
+  border: 1px dashed color-mix(in srgb, var(--sep) 90%, transparent);
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--text) !important;
+  transition:
+    border-color 0.16s,
+    color 0.16s,
+    background 0.16s;
+}
+.si-madd:hover {
+  border-color: var(--blue);
+  color: var(--blue) !important;
+  background: color-mix(in srgb, var(--blue) 5%, transparent);
+}
+
+/* 移动端与 App（容器宽度 ≤ 500px）：放大字号与触控目标，避免挤压错位 */
+@container insights (max-width: 500px) {
+  .si-report-group-head {
+    flex-wrap: wrap;
+    gap: 4px 10px;
+  }
+  .si-report-group-head em {
+    display: none;
+  }
+  .si-rkind {
+    border-radius: 15px;
+  }
+  .si-rkind-head {
+    padding: 10px 11px 9px 12px;
+    gap: 9px;
+  }
+  .si-rkind-ico {
+    width: 32px;
+    height: 32px;
+    border-radius: 10px;
+  }
+  .si-rkind-ico svg {
+    width: 17px;
+    height: 17px;
+  }
+  .si-rkind-title b {
+    font-size: 14px;
+  }
+  .si-rkind-badge {
+    font-size: 10.5px;
+    padding: 3px 6px;
+  }
+  .si-rkind-title small {
+    font-size: 12px;
+    line-height: 1.45;
+  }
+  .si-rkind-trigger {
+    padding: 9px 9px 9px 12px;
+    gap: 7px;
+  }
+  .si-rkind-trigger-key {
+    font-size: 12px;
+  }
+  .si-rkind-trigger-sum {
+    font-size: 11.5px;
+  }
+  .si-rkind-trigger-count {
+    font-size: 11px;
+    padding: 2px 7px;
+  }
+  .si-rkind-chev {
+    width: 15px;
+    height: 15px;
+  }
+  .si-ir-menu {
+    margin: 0 8px 9px 10px;
+    padding: 10px 10px 11px 13px;
+    border-radius: 13px;
+  }
+  .si-ir-head {
+    min-height: 28px;
+    margin-bottom: 5px;
+  }
+  .si-ir-title {
+    font-size: 12px;
+  }
+  .si-ir-tools button {
+    min-height: 28px;
+    padding: 4px 9px;
+    font-size: 12px;
+  }
+  .si-ir-item {
+    gap: 10px;
+    padding: 9px 0;
+  }
+  .si-settings .si-ir-item input[type='checkbox'] {
+    width: 19px;
+    height: 19px;
+    min-width: 19px;
+    border-radius: 6px;
+  }
+  .si-settings .si-ir-item input[type='checkbox']::after {
+    left: 5px;
+    top: 2px;
+    width: 5px;
+    height: 9px;
+  }
+  .si-ir-text b {
+    font-size: 13px;
+    line-height: 1.4;
+  }
+  .si-ir-text small {
+    font-size: 12px;
+    line-height: 1.5;
+  }
+  .si-ir-item-main {
+    gap: 10px;
+  }
+  .si-ir-err {
+    font-size: 12px;
+    padding: 7px 10px;
+    line-height: 1.5;
+  }
+  .si-ir-foot {
+    font-size: 11.5px;
+    line-height: 1.55;
+    margin-top: 8px;
+  }
+  .si-ir-menu p.si-muted {
+    font-size: 12px;
+    line-height: 1.55;
+  }
+  .si-ir-menu input:not([type='checkbox']),
+  .si-ir-menu select {
+    height: 36px;
+    padding: 0 11px;
+    border-radius: 10px;
+    font-size: 14px;
+  }
+  .si-ir-menu input.si-picker-search {
+    height: 36px;
+    padding: 0 11px;
+    font-size: 14px;
+  }
+  .si-ir-topn {
+    gap: 5px;
+    font-size: 11.5px;
+  }
+  .si-ir-menu .si-ir-topn input {
+    width: 48px;
+    height: 32px;
+    font-size: 14px;
+  }
+  .si-picker-tools {
+    margin: 5px 0 9px;
+    gap: 7px;
+  }
+  .si-filter-chips {
+    gap: 6px;
+  }
+  .si-chip-btn {
+    height: 30px;
+    padding: 0 12px;
+    font-size: 12px;
+  }
+  .si-ir-all {
+    gap: 10px;
+    padding: 7px 0 9px;
+  }
+  .si-ir-all b {
+    font-size: 13px;
+  }
+  .si-ir-all small {
+    font-size: 11.5px;
+  }
+  .si-settings .si-ir-all input[type='checkbox'] {
+    width: 38px;
+    height: 24px;
+  }
+  .si-settings .si-ir-all input[type='checkbox']::before {
+    top: 3px;
+    left: 3px;
+    width: 18px;
+    height: 18px;
+  }
+  .si-settings .si-ir-all input[type='checkbox']:checked::before {
+    transform: translateX(14px);
+  }
+  .si-site-grid {
+    grid-template-columns: repeat(auto-fill, minmax(122px, 1fr));
+    gap: 6px;
+    max-height: 246px;
+    padding: 7px;
+  }
+  .si-site-opt {
+    min-height: 36px;
+    padding: 7px 8px;
+    gap: 7px;
+    font-size: 12.5px;
+  }
+  .si-settings .si-site-opt input[type='checkbox'],
+  .si-settings .si-rule-check input[type='checkbox'] {
+    width: 18px;
+    height: 18px;
+    min-width: 18px;
+  }
+  .si-settings .si-site-opt input[type='checkbox']::after,
+  .si-settings .si-rule-check input[type='checkbox']::after {
+    left: 4.5px;
+    top: 1.5px;
+    width: 4.5px;
+    height: 8.5px;
+  }
+  .si-rule-head {
+    min-height: 42px;
+    padding: 8px 3px 8px 0;
+    gap: 9px;
+  }
+  .si-rule-name {
+    font-size: 13px;
+  }
+  .si-rule-meta {
+    font-size: 11.5px;
+  }
+  .si-rule-head .si-rkind-chev {
+    width: 14px;
+    height: 14px;
+  }
+  .si-rule-body {
+    gap: 7px;
+    padding: 4px 3px 10px 4px;
+  }
+  .si-rule-field {
+    font-size: 12px;
+  }
+  .si-ir-menu .si-rule-field input[type='text'],
+  .si-ir-menu .si-rule-field input[type='number'],
+  .si-ir-menu .si-rule-field select {
+    width: min(56%, 180px);
+    height: 36px;
+    padding: 0 10px;
+    font-size: 14px;
+  }
+  .si-rule-check {
+    gap: 8px;
+    font-size: 12.5px;
+  }
+  .si-ir-menu .si-rule-line {
+    padding: 7px 0;
+    gap: 6px 10px;
+    flex-wrap: wrap;
+    font-size: 12.5px;
+  }
+  .si-ir-menu .si-rule-line input:not([type='checkbox']),
+  .si-ir-menu .si-rule-line select {
+    width: 100%;
+    max-width: 100%;
+    height: 36px;
+    padding: 0 11px;
+    font-size: 14px;
+  }
+  .si-ir-menu .si-suggest {
+    font-size: 12px;
+    padding: 7px 9px;
+  }
+  .si-ir-menu .si-suggest button {
+    font-size: 12px;
+  }
+  .si-settings .si-ir-menu .suggestion {
+    padding: 10px 11px;
+    font-size: 12.5px;
+  }
+  .si-settings .si-ir-menu .suggestion b {
+    font-size: 12.5px;
+  }
+  .si-settings .si-ir-menu .suggestion p,
+  .si-settings .si-ir-menu .suggestion .si-line {
+    font-size: 12px;
+  }
+  .si-settings .si-ir-menu .suggestion button {
+    min-height: 34px;
+    padding: 0 12px;
+    font-size: 12px;
+  }
+  .si-ir-menu .si-xpaths summary {
+    font-size: 13px;
+  }
+  .si-ir-menu .si-xpaths textarea {
+    min-height: 56px;
+    font-size: 13px;
+    padding: 8px 10px;
+  }
+  .si-link-review {
+    font-size: 12px;
+    padding: 5px 0;
+  }
+  .si-empty {
+    font-size: 12.5px;
+    padding: 16px 4px;
+  }
+  .si-metric-chips {
+    gap: 7px;
+    margin: 5px 0 10px;
+  }
+  .si-mchipp {
+    min-height: 34px;
+    padding: 3px 4px 3px 10px;
+    font-size: 12.5px;
+  }
+  .si-mchipp button {
+    width: 28px;
+    height: 28px;
+    font-size: 13px;
+  }
+  .si-metric-add-grid {
+    gap: 7px;
+  }
+  .si-madd {
+    min-height: 38px;
+    padding: 7px 10px;
+    font-size: 12.5px;
   }
 }

@@ -554,6 +554,7 @@ def _notify(
     cfg = plugin._cfg
     if not cfg.signin_notify or not summaries:
         return
+    items = {str(item) for item in (cfg.signin_notify_items or [])}
     lines: list[str] = []
     failed: list[tuple[str, str]] = []
     unconfirmed = 0
@@ -562,28 +563,31 @@ def _notify(
         success = int(item.get("success", 0) or 0)
         failed_count = int(item.get("failed", 0) or 0)
         if mode == "签到":
-            lines.append(_clip(f"签到 成功{success} 失败{failed_count}"))
+            if "summary" in items:
+                lines.append(_clip(f"签到 成功{success} 失败{failed_count}"))
             login_only = int(item.get("login_only", 0) or 0)
             retry = int(item.get("retry", 0) or 0)
             unconfirmed += login_only
-            if login_only or retry:
+            if "login_retry" in items and (login_only or retry):
                 lines.append(_clip(f"仅登录{login_only} 待重试{retry}"))
-        else:
+        elif "summary" in items:
             lines.append(_clip(f"登录 成功{success} 失败{failed_count}"))
         for name, message in item.get("issues") or []:
             display = name
             if privacy_names is not None:
                 display = privacy_names.get(str(name), "站点")
             failed.append((str(display), str(message)))
-    if failed:
+    if "failures" in items and failed:
         for name, _message in failed[:8]:
             lines.append(_clip(f"失败：{name}"))
         if len(failed) > 8:
             lines.append(_clip(f"另有{len(failed) - 8}站失败"))
-    elif unconfirmed:
+    elif "unconfirmed" in items and unconfirmed:
         lines.append(_clip(f"签到未确认{unconfirmed}站，本轮结束"))
-    else:
+    elif not failed and "done" in items:
         lines.append("全部完成")
+    if not lines:
+        return
     try:
         plugin.post_message(
             mtype=MessageType.Plugin,

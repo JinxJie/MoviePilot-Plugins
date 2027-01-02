@@ -5,7 +5,7 @@ from collections.abc import Callable, Iterable
 from datetime import date, timedelta
 from typing import Any
 
-from .statistics import Point, Site, Snapshot
+from .statistics import REPORT_ITEM_IDS, Point, Site, Snapshot
 
 MESSAGE_WIDTH = 1800
 SEVERE_ALERTS = ("分享率", "上传无增长", "下降", "失败", "无有效快照")
@@ -162,10 +162,40 @@ def _alert_text(alert: str) -> str:
     return text
 
 
-def alert_lines(sites: Iterable[Site]) -> list[str]:
+def fallback_alert_kind(alert: str) -> str:
+    """为缺少类型码的旧数据/手工构造告警推断类型；采集类兜底。"""
+    text = str(alert or "")
+    if "分享率" in text:
+        return "ratio"
+    if "未读" in text:
+        return "unread"
+    if "数据过期" in text:
+        return "stale"
+    if "上传无增长" in text:
+        return "idle"
+    if "下降" in text:
+        return "seed_drop"
+    return "collect"
+
+
+def alert_kinds_for(site: Site) -> list[str]:
+    """返回与 site.alerts 对齐的告警类型码列表。"""
+    kinds = list(getattr(site, "alert_kinds", None) or [])
+    if len(kinds) != len(site.alerts):
+        kinds = [fallback_alert_kind(alert) for alert in site.alerts]
+    return kinds
+
+
+def alert_lines(sites: Iterable[Site], items: Iterable[str] | None = None) -> list[str]:
+    allowed = None if items is None else {str(item) for item in items}
     lines: list[str] = []
     for site in sites:
-        original = [alert.strip() for alert in site.alerts if alert.strip()]
+        kinds = alert_kinds_for(site)
+        original = [
+            alert.strip()
+            for index, alert in enumerate(site.alerts)
+            if alert.strip() and (allowed is None or kinds[index] in allowed)
+        ]
         if not original:
             continue
         alerts = [_alert_text(alert) for alert in original]
@@ -204,29 +234,38 @@ def zero_notice(name: str, due: str) -> list[str]:
     return lines
 
 
-def status_lines(data: Snapshot) -> list[str]:
+def signin_lines(data: Snapshot) -> list[str]:
     sites = data.sites
     signed_count = sum(s.signed_today is True for s in sites)
     missing = [s.name for s in sites if s.signed_today is False]
-    checked = [
-        s for s in sites if s.checked_at[:10] == data.today and s.reachable is not None
-    ]
-    failed = [s.name for s in checked if not s.reachable]
-    ok = len(checked) - len(failed)
-    rate = f"{ok / len(checked):.1%}" if checked else "—"
     unconfirmed = len(sites) - signed_count - len(missing)
     lines = [f"✅ 签到 {signed_count}/{len(sites)}"]
     if unconfirmed:
         lines.append(f"⏳ 未确认 {unconfirmed}")
     if missing:
         lines.extend(wrap_names("⚠️ 未签到 ", missing))
+    return lines
+
+
+def online_lines(data: Snapshot) -> list[str]:
+    sites = data.sites
+    checked = [
+        s for s in sites if s.checked_at[:10] == data.today and s.reachable is not None
+    ]
+    failed = [s.name for s in checked if not s.reachable]
+    ok = len(checked) - len(failed)
+    rate = f"{ok / len(checked):.1%}" if checked else "—"
+    lines = [f"🌐 在线 {rate}"]
     unknown = len(sites) - len(checked)
-    lines.append(f"🌐 在线 {rate}")
     if unknown:
         lines.append(f"❔ 未知 {unknown}")
     if failed:
         lines.extend(wrap_names("🚫 访问失败 ", failed))
     return lines
+
+
+def status_lines(data: Snapshot) -> list[str]:
+    return signin_lines(data) + online_lines(data)
 
 
 def split_message(text: str, limit: int = MESSAGE_WIDTH) -> list[str]:
@@ -266,7 +305,20 @@ def _rank_lines(ranked: list[tuple[str, str]]) -> list[str]:
     return lines
 
 
-def report(data: Snapshot, start: date, end: date, limit: int) -> str:
+def report(
+    data: Snapshot,
+    start: date,
+    end: date,
+    limit: int,
+    items: Iterable[str] | None = None,
+) -> str:
+    selected = (
+        set(REPORT_ITEM_IDS)
+        if items is None
+        else {item for item in items if item in REPORT_ITEM_IDS}
+    )
+    if not selected:
+        return ""
     latest: list[Point] = []
     traffic_sites: list[tuple[str, float | None, float | None]] = []
     bonuses: list[tuple[float, str]] = []
@@ -297,38 +349,48 @@ def report(data: Snapshot, start: date, end: date, limit: int) -> str:
         reverse=True,
     )
 
-    lines = [
-        f"📅 {_span_text(start, end)}",
-        f"📤上传 {notice_traffic(total(p.upload for p in latest))}",
-        f"📥下载 {notice_traffic(total(p.download for p in latest))}",
-        f"🌱做种 {notice_count(total(p.seeding for p in latest))}",
-        f"📦体积 {notice_traffic(total(p.size for p in latest))}",
-        "",
-    ]
+    sections: list[str] = []
+    overview = [f"📅 {_span_text(start, end)}"]
+    if "summary" in selected:
+        overview.extend(
+            [
+                f"📤上传 {notice_traffic(total(p.upload for p in latest))}",
+                f"📥下载 {notice_traffic(total(p.download for p in latest))}",
+                f"🌱做种 {notice_count(total(p.seeding for p in latest))}",
+                f"📦体积 {notice_traffic(total(p.size for p in latest))}",
+            ]
+        )
+    sections.append("\n".join(overview))
 
-    scope = "今日" if start == end else "本期"
-    lines.append(f"📋 {scope}流量 {len(traffic_sites)}/{len(data.sites)}站")
-    for index, (name, up, down) in enumerate(traffic_sites):
-        if index:
-            lines.append(TRAFFIC_SEPARATOR)
-        lines.append(f"• {clip(name, 12)}")
-        lines.append(f"上传：{notice_traffic(up)}")
-        lines.append(f"下载：{notice_traffic(down)}")
+    if "traffic" in selected:
+        scope = "今日" if start == end else "本期"
+        traffic_lines = [f"📋 {scope}流量 {len(traffic_sites)}/{len(data.sites)}站"]
+        for index, (name, up, down) in enumerate(traffic_sites):
+            if index:
+                traffic_lines.append(TRAFFIC_SEPARATOR)
+            traffic_lines.append(f"• {clip(name, 12)}")
+            traffic_lines.append(f"上传：{notice_traffic(up)}")
+            traffic_lines.append(f"下载：{notice_traffic(down)}")
+        sections.append("\n".join(traffic_lines))
 
-    lines.append("")
-    if start != end:
-        lines.append("📅 今日状态")
-    lines += status_lines(data)
+    status: list[str] = []
+    if "signin" in selected:
+        status += signin_lines(data)
+    if "online" in selected:
+        status += online_lines(data)
+    if status:
+        if start != end:
+            status.insert(0, "📅 今日状态")
+        sections.append("\n".join(status))
 
-    if bonuses:
-        lines.append("")
+    if "bonus" in selected and bonuses:
         bonuses.sort(key=lambda item: item[0], reverse=True)
         ranked = [(name, signed(value)) for value, name in bonuses[:limit]]
-        if len(ranked) == 1:
-            single = f"💎 魔力排行：{ranked[0][0]} {ranked[0][1]}"
-            if notice_len(single) <= NOTICE_WIDTH:
-                lines.append(single)
-                return "\n".join(lines)
-        lines.append("💎 魔力排行")
-        lines.extend(_rank_lines(ranked))
-    return "\n".join(lines)
+        single = (
+            f"💎 魔力排行：{ranked[0][0]} {ranked[0][1]}" if len(ranked) == 1 else ""
+        )
+        if single and notice_len(single) <= NOTICE_WIDTH:
+            sections.append(single)
+        else:
+            sections.append("\n".join(["💎 魔力排行", *_rank_lines(ranked)]))
+    return "\n\n".join(sections)
