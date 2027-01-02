@@ -27,7 +27,7 @@ class _LotteryRecovery:
 
     def _notify_safely(self, title, body):
         def send():
-            self._send_notification(self._format_notification(title, body))
+            self._send_notification(self._format_notification(title, body), title)
 
         return self._auxiliary("通知", send)
 

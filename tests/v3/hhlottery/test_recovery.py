@@ -405,16 +405,16 @@ def test_grand_prize_stop_is_preserved_and_notification_failure_is_harmless(plug
     "balance,expected_balance", [(1234567, "1,234,567"), (0, "0"), (None, "获取失败")]
 )
 @pytest.mark.parametrize(
-    "prize_text,expected_prize",
+    "prize_text,expected_line",
     [
-        ("邀请卡", "邀请卡"),
-        ("VIP × 7 天", "VIP × 7 天"),
-        ("憨豆 × 780,000", "憨豆 × 780,000"),
-        (" \n邀请卡\t ", "邀请卡"),
+        ("邀请卡", "🏆 邀请卡 ×1"),
+        ("VIP × 7 天", "🏆VIP×7天×1"),
+        ("憨豆 × 780,000", "🏆憨豆×780,000×1"),
+        (" \n邀请卡\t ", "🏆 邀请卡 ×1"),
     ],
 )
 def test_jackpot_first_five_logical_lines(
-    plugin, monkeypatch, balance, expected_balance, prize_text, expected_prize
+    plugin, monkeypatch, balance, expected_balance, prize_text, expected_line
 ):
     plugin._notify = True
     instant = module.datetime(2026, 12, 7, 14, 13, 31, tzinfo=module.timezone.utc)
@@ -426,15 +426,22 @@ def test_jackpot_first_five_logical_lines(
 
     message = plugin.post_message.call_args.kwargs
     lines = [message["title"], *message["text"].splitlines()]
+    if balance is None:
+        balance_line = "💰 余额：获取失败 憨豆"
+    elif balance == 0:
+        balance_line = "💰 余额：0 憨豆"
+    else:
+        balance_line = "💰 余额1234567憨豆"
     assert lines[:5] == [
-        "🎊 HHCLUB · 命中大奖！",
-        f"🕒 {instant.astimezone():%Y-%m-%d %H:%M:%S}",
-        f"🏆 恭喜抽中：{expected_prize} ×1",
-        "🎲 本轮已抽：3590 次",
-        f"💰 当前余额：{expected_balance} 憨豆",
+        "🎊 HHCLUB·命中大奖",
+        f"🕒 {instant.astimezone():%m-%d %H:%M}",
+        expected_line,
+        "🎲 已抽：3590 次",
+        balance_line,
     ]
     assert lines[5] == ""
-    assert "截图留念" in lines[6]
+    assert lines[6] == "🎲 未止损·继续"
+    assert all(module._notice_len(line) <= 14 for line in lines)
     assert message["mtype"] == module.MessageType.Plugin
     assert message["title"] not in message["text"]
     plugin._fetch_balance.assert_not_called()
@@ -464,17 +471,21 @@ def test_jackpot_footer_matches_actual_stop_or_continue(plugin, grand_stop, gamb
     ]
     assert len(jackpot) == 1
     lines = [jackpot[0]["title"], *jackpot[0]["text"].splitlines()]
-    module.datetime.strptime(lines[1], "🕒 %Y-%m-%d %H:%M:%S")
+    module.datetime.strptime("🕒 2026-" + lines[1][2:], "🕒 %Y-%m-%d %H:%M")
     assert lines[2:6] == [
-        "🏆 恭喜抽中：邀请卡 ×1",
-        "🎲 本轮已抽：2 次",
-        "💰 当前余额：99,980 憨豆",
+        "🏆 邀请卡 ×1",
+        "🎲 已抽：2 次",
+        "💰 余额：99980 憨豆",
         "",
     ]
+    expected_action = (
+        "🎲 赌徒模式·继续"
+        if gambler_mode
+        else ("🛑 已按设置停止" if grand_stop else "🎲 未止损·继续")
+    )
+    assert lines[-1] == expected_action
+    assert all(module._notice_len(line) <= 14 for line in lines)
     stops = grand_stop and not gambler_mode
-    assert ("已按大奖止损设置停止本轮" in lines[-1]) == stops
-    assert ("继续" in lines[-1]) == (not stops)
-    assert ("赌徒模式已开启" in lines[-1]) == gambler_mode
     expected_draws = 2 if stops else 3
     assert plugin._do_draw.call_count == expected_draws
     assert aggregate(plugin)["totals"]["count"] == expected_draws
@@ -491,8 +502,8 @@ def test_jackpot_uses_existing_vip_balance_calibration(plugin):
     plugin._lottery_run()
 
     jackpot = plugin.post_message.call_args_list[0].kwargs
-    assert jackpot["title"] == "🎊 HHCLUB · 命中大奖！"
-    assert jackpot["text"].splitlines()[3] == "💰 当前余额：1,099,990 憨豆"
+    assert jackpot["title"] == "🎊 HHCLUB·命中大奖"
+    assert jackpot["text"].splitlines()[3] == "💰 余额1099990憨豆"
     assert plugin._fetch_balance.call_count == 3  # 只保留原有的 VIP 校准请求。
     assert aggregate(plugin)["totals"]["earned"] == 1000000
     assert plugin._do_draw.call_count == 1

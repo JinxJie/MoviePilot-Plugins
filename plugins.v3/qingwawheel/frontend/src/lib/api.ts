@@ -228,6 +228,13 @@ export function snapshotFromResponse(value: unknown): WorkbenchSnapshot {
         time: typeof value.outcome_unknown.time === 'string' ? value.outcome_unknown.time : null,
       };
     })(),
+    unknown_history: Array.isArray(value.unknown_history)
+      ? value.unknown_history.filter(isRecord).map((item) => ({
+          count: numeric(item.count),
+          cost: numeric(item.cost),
+          time: typeof item.time === 'string' ? item.time : null,
+        }))
+      : [],
   };
 }
 

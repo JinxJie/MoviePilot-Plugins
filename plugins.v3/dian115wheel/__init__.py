@@ -36,11 +36,58 @@ class PaidStopped(SharedPaidFailure):
     """可中断恢复等待或消费冷却收到了停止请求。"""
 
 
+
+
+NOTICE_WIDTH = 14
+
+
+def _notice_len(text):
+    """通知行宽：BMP 字符计 1，补充平面 emoji 计 2（与浏览器字符串长度一致）。"""
+    return sum(2 if ord(ch) > 0xFFFF else 1 for ch in str(text))
+
+
+def _notice_fit(text, limit=NOTICE_WIDTH):
+    value = " ".join(str(text or "").split())
+    if _notice_len(value) <= limit:
+        return value
+    out = ""
+    for ch in value:
+        if _notice_len(out + ch) > max(0, limit - 1):
+            break
+        out += ch
+    return out + "…"
+
+
+def _notice_field(icon, label, value):
+    """单行放得下就一行，否则标签一行、数值一行；保证每行不超过 14 字宽。"""
+    value = " ".join(str(value).split())
+    for candidate in (f"{icon} {label}：{value}", f"{icon} {label} {value}"):
+        if _notice_len(candidate) <= NOTICE_WIDTH:
+            return [candidate]
+    compact = value.replace(",", "")
+    for candidate in (f"{icon} {label}：{compact}", f"{icon} {label} {compact}"):
+        if _notice_len(candidate) <= NOTICE_WIDTH:
+            return [candidate]
+    tail = value if _notice_len(value) <= NOTICE_WIDTH else _notice_fit(value)
+    return [f"{icon} {label}", tail]
+
+
+def _notice_item(name, count):
+    """奖品行：长名称先单独一行，数量缩进一行，保留完整名称与数量。"""
+    name = " ".join(str(name or "").split())
+    suffix = f" ×{count}"
+    if _notice_len("• " + name + suffix) <= NOTICE_WIDTH:
+        return f"• {name}{suffix}"
+    if _notice_len("• " + name) <= NOTICE_WIDTH:
+        return f"• {name}\n  ×{count}"
+    return f"• {_notice_fit(name, NOTICE_WIDTH - 2)}\n  ×{count}"
+
+
 class Dian115Wheel(_PluginBase):
     plugin_name = "癫影娱乐"
     plugin_desc = "癫影幸运转盘与幸运大富翁：独立开关，依次运行，支持次数、余额限制、记录及通知；游玩消耗积分。"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/dian115entertainment.png"
-    plugin_version = "3.1.3"
+    plugin_version = "3.1.4"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "dian115wheel_"
@@ -86,6 +133,7 @@ class Dian115Wheel(_PluginBase):
         self._visitor_id = str(uuid.uuid4())
         self._lock = threading.Lock()
         self._stop_paid = threading.Event()
+        self._service_stopping = False
         self._ui_config = {}
 
     def init_plugin(self, config: dict = None):
@@ -93,6 +141,7 @@ class Dian115Wheel(_PluginBase):
         # 旧任务的 Event 保持已停止；新配置使用新 Event，不能把旧等待重新唤活。
         self._stop_paid.set()
         self._stop_paid = threading.Event()
+        self._service_stopping = False
         self._ui_config = dict(config)
         self._enabled = bool(config.get("enabled", False))
         self._token = self._extract_token(config.get("token") or "")
@@ -250,7 +299,8 @@ class Dian115Wheel(_PluginBase):
     def _request(self, method, path, retry=True):
         self._ensure_browser_session()
         response = self._http().request(method, self.BASE + path,
-                                        headers=self._signed_headers(method, path), timeout=15)
+                                        headers=self._signed_headers(method, path),
+                                        timeout=60 if method == "POST" else 15)
         try:
             data = response.json()
         except (ValueError, TypeError):
@@ -290,23 +340,35 @@ class Dian115Wheel(_PluginBase):
         from collections import Counter
         names = Counter(str(row["label"]) for row in results)
         kind = "转盘" if game == "wheel" else "大富翁"
-        verb = "连抽" if game == "wheel" else "连玩"
+        icon = "🎡" if game == "wheel" else "🎲"
         planned = len(results) if planned is None else planned
-        quota = (f"{used_today}/{max_plays}" if used_today is not None and max_plays is not None
-                 else "获取失败")
+        headline = f"{icon} {kind} {len(results)}/{planned} 次"
+        if _notice_len(headline) > NOTICE_WIDTH:
+            headline = f"{icon} {kind} {len(results)}/{planned}"
+        headline = _notice_fit(headline)
+        lines = [headline, "🎁 中奖汇总"]
+        lines.extend(_notice_item(name, count) for name, count in names.items())
+        cost = sum(int(row["cost"]) for row in results)
         earned = sum(int(row["points"]) for row in results)
-        lines = [f"{'🎡' if game == 'wheel' else '🎲'} {kind} {planned}{verb}完成（实际 {len(results)} 次）",
-                 "🎁 中奖汇总：", *(f"• {name} ×{count}" for name, count in names.items()),
-                 f"本次消耗：{sum(int(row['cost']) for row in results)} 积分",
-                 f"积分奖励：{earned:+d}", f"今日已用：{quota}",
-                 f"💰 当前余额：{balance if balance is not None else '获取失败'}"]
+        quota = (
+            f"{used_today}/{max_plays}"
+            if used_today is not None and max_plays is not None
+            else "获取失败"
+        )
+        lines += _notice_field("💸", "消耗", f"{cost} 积分")
+        lines += _notice_field("🎁", "奖励", f"{earned:+d}")
+        lines.append(_notice_fit(f"今日已用：{quota}"))
+        lines += _notice_field("💰", "余额", balance if balance is not None else "获取失败")
         if error:
-            lines.append(f"⚠️ 提前结束：{error}")
+            lines += _notice_field("⚠️", "提前结束", error)
         return "\n".join(lines)
 
     def _run(self):
+        if self._service_stopping:
+            return {"code": 1, "msg": "插件服务正在停止"}
         if not self._lock.acquire(blocking=False):
             return {"code": 1, "msg": "抽奖任务正在运行"}
+        self._stop_paid.clear()
         self._active_paid_stop = self._stop_paid
         try:
             return self._run_locked()
@@ -462,8 +524,17 @@ class Dian115Wheel(_PluginBase):
                 rows = []
             if not isinstance(rows, list):
                 raise SharedPaidFailure("基础游玩流水异常")
-            if not any(isinstance(item, dict) and item.get("id") == marker["id"] for item in rows):
+            present = any(isinstance(item, dict) and item.get("id") == marker["id"] for item in rows)
+            existing_totals = self._paid_data("wheel_totals")
+            baseline = None
+            if existing_totals is None:
+                # 旧数据升级：在截断最近 500 条之前先迁移基线，避免丢掉被挤出的旧记录。
+                baseline = self._totals_from_records(rows)
+                if present:
+                    baseline["last_id"] = marker["id"]
+            if not present:
                 self._paid_store("wheel_records", (rows + [row])[-500:])
+            self._apply_paid_totals(marker["id"], row, baseline=baseline)
         progress = {**progress, "count": max(progress["baseline"] + progress["count"], used + 1) - progress["baseline"]}
         self._paid_store(f"{game}_progress", progress)
         reward = row["points"] if row is not None else 0
@@ -883,8 +954,18 @@ class Dian115Wheel(_PluginBase):
         return [{"id": "Dian115Wheel", "name": "癫影娱乐", "trigger": CronTrigger.from_crontab(self._cron),
                  "func": self._run, "kwargs": {}}]
 
+    def _api_stop(self):
+        """手动停止当前游玩：中断等待并保留已确认结果。"""
+        active = getattr(self, "_active_paid_stop", None)
+        if active is None or not self._lock.locked():
+            return {"code": 1, "msg": "当前没有运行中的游玩任务"}
+        self._stop_paid.set()
+        active.set()
+        return {"code": 0, "msg": "已请求停止当前游玩；已确认结果仍会保留"}
+
     def get_api(self) -> List[Dict[str, Any]]:
         return [{"path": "/spin", "endpoint": self._run, "methods": ["POST"], "auth": "bear"},
+                {"path": "/stop", "endpoint": self._api_stop, "methods": ["POST"], "auth": "bear"},
                 {"path": "/workbench", "endpoint": self.workbench, "methods": ["GET"], "auth": "bear"},
                 {"path": "/config", "endpoint": self._api_config, "methods": ["GET"], "auth": "bear"},
                 {"path": "/config", "endpoint": self.save_config, "methods": ["PUT"], "auth": "bear"}]
@@ -1019,6 +1100,73 @@ class Dian115Wheel(_PluginBase):
         except (ValueError, TypeError):
             return None
 
+    @classmethod
+    def _totals_from_records(cls, records):
+        totals = {"plays": 0, "cost": 0, "points": 0, "vip_days": 0, "unknown": 0}
+        for row in records if isinstance(records, list) else []:
+            if not isinstance(row, dict):
+                continue
+            cost = cls._record_integer(row.get("cost"))
+            points = cls._record_integer(row.get("points"))
+            vip = cls._record_integer(row.get("vip_days", 0))
+            totals["plays"] += 1
+            if cost is not None:
+                totals["cost"] += cost
+            if points is not None:
+                totals["points"] += points
+            if vip is not None:
+                totals["vip_days"] += vip
+            if cost is None or points is None:
+                totals["unknown"] += 1
+        return totals
+
+    def _apply_paid_totals(self, marker_id, row, baseline=None):
+        """独立累计统计按确认流水幂等累加；旧数据首次升级时使用迁移基线。"""
+        totals = baseline if baseline is not None else self._paid_data("wheel_totals")
+        if not isinstance(totals, dict):
+            raise SharedPaidFailure("累计统计记录异常")
+        if totals.get("last_id") == marker_id:
+            return
+        values = {}
+        for key in ("plays", "cost", "points", "vip_days", "unknown"):
+            value = self._record_integer(totals.get(key, 0))
+            if value is None or value < 0:
+                raise SharedPaidFailure("累计统计记录异常")
+            values[key] = value
+        cost = self._record_integer(row.get("cost"))
+        points = self._record_integer(row.get("points"))
+        vip = self._record_integer(row.get("vip_days", 0))
+        values["plays"] += 1
+        if cost is not None:
+            values["cost"] += cost
+        if points is not None:
+            values["points"] += points
+        if vip is not None:
+            values["vip_days"] += vip
+        if cost is None or points is None:
+            values["unknown"] += 1
+        values["last_id"] = marker_id
+        self._paid_store("wheel_totals", values)
+
+    def _cumulative_totals(self, records=None):
+        raw = None
+        try:
+            raw = self.get_data("wheel_totals")
+        except Exception:
+            raw = None
+        if isinstance(raw, dict):
+            values = {}
+            valid = True
+            for key in ("plays", "cost", "points", "vip_days", "unknown"):
+                value = self._record_integer(raw.get(key, 0))
+                if value is None or value < 0:
+                    valid = False
+                    break
+                values[key] = value
+            if valid:
+                return values
+        return self._totals_from_records(self._records() if records is None else records)
+
     def workbench(self):
         """只读快照，不执行游玩，也不尝试自动核对未知消费。"""
         today = datetime.now().date().isoformat()
@@ -1031,14 +1179,15 @@ class Dian115Wheel(_PluginBase):
             for key in ("cost", "points", "vip_days"):
                 record[key] = self._record_integer(row.get(key, 0 if key == "vip_days" else None))
             records.append(record)
-        unknown = sum(row["points"] is None or row["cost"] is None for row in records)
+        totals = self._cumulative_totals(records)
+        unknown = totals["unknown"]
         pending = 0
         for key in ("wheel_pending", "monopoly_pending"):
             value = self.get_data(key)
             if value == today or (isinstance(value, dict) and value.get("date") == today):
                 pending += 1
-        cost = sum(row["cost"] for row in records if row["cost"] is not None)
-        points = sum(row["points"] for row in records if row["points"] is not None)
+        cost = totals["cost"]
+        points = totals["points"]
         balance = None
         running = self._lock.locked()
         balance_error = "任务运行中，结束后刷新积分" if running else "尚未配置登录 Token"
@@ -1055,10 +1204,10 @@ class Dian115Wheel(_PluginBase):
             else:
                 running = True
                 balance_error = "任务运行中，结束后刷新积分"
-        summary = {"balance": balance, "balance_error": balance_error, "total_plays": len(records),
+        summary = {"balance": balance, "balance_error": balance_error, "total_plays": totals["plays"],
                    "total_cost": cost, "total_points": None if unknown or pending else points,
                    "net_points": None if unknown or pending else points - cost,
-                   "vip_days": sum(row["vip_days"] for row in records if row["vip_days"] is not None),
+                   "vip_days": totals["vip_days"],
                    "today_plays": sum(row["date"][:10] == today for row in records),
                    "unknown_records": unknown, "pending_count": pending}
         return {"plugin": {"id": "Dian115Wheel", "name": self.plugin_name, "version": self.plugin_version},
@@ -1069,6 +1218,7 @@ class Dian115Wheel(_PluginBase):
         return self._enabled and bool(self._token)
 
     def stop_service(self):
+        self._service_stopping = True
         self._stop_paid.set()
         active = getattr(self, "_active_paid_stop", None)
         if active is not None:
@@ -1121,9 +1271,10 @@ class Dian115Wheel(_PluginBase):
                     {"component": "VCardText", "props": {"class": "text-center"}, "content": [
                         {"component": "div", "props": {"style": "font-size:clamp(1rem,4vw,1.5rem);overflow-wrap:anywhere;"}, "text": str(value)},
                         {"component": "div", "props": {"class": "text-caption"}, "text": label}]}]}]}
-        total_cost = sum(int(r.get("cost") or 0) for r in all_records)
-        total_points = sum(int(r.get("points") or 0) for r in all_records)
-        cards = [item("已记录抽奖", len(all_records)), item("消耗积分", total_cost),
+        totals = self._cumulative_totals(all_records)
+        total_cost = totals["cost"]
+        total_points = totals["points"]
+        cards = [item("已记录抽奖", totals["plays"]), item("消耗积分", total_cost),
                  item("奖励积分", total_points), item("净积分", total_points - total_cost)]
         balance_card = item("当前积分（实时）", current_points if current_points is not None else "获取失败", balance=True)
         def record_cell(row, key):

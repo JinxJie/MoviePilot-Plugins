@@ -317,7 +317,7 @@ def test_final_notification_midnight_query_discards_other_day_quota():
         plugin._sign_job(manual=True)
     text = plugin.notices[0]['text']
     assert '今日已用：获取失败' in text
-    assert '💰 当前余额：获取失败' in text
+    assert '💰 余额：获取失败' in text
 
 
 def test_paid_request_preserves_preflight_date_and_pending_guard():
@@ -358,12 +358,14 @@ def test_native_lifecycle_and_existing_form():
         form, defaults = plugin.get_form()
     assert form and defaults["maximum_wheel"] is False
     assert defaults["retry"] == 2 and defaults["retry_interval"] == 10
-    assert plugin.plugin_version == "3.1.1"
+    assert plugin.plugin_version == "3.1.2"
     assert plugin.get_state() is False
     assert plugin.get_service() == []
     assert plugin.get_command()[0]["event"] == "plugin"
-    assert {api["path"] for api in plugin.get_api()} == {"/signin", "/account", "/workbench"}
+    assert {api["path"] for api in plugin.get_api()} == {"/signin", "/account", "/stop", "/workbench"}
     assert next(api for api in plugin.get_api() if api["path"] == "/signin")["methods"] == ["POST"]
+    stop = next(api for api in plugin.get_api() if api["path"] == "/stop")
+    assert stop["methods"] == ["POST"] and stop["auth"] == "bear"
     workbench = next(api for api in plugin.get_api() if api["path"] == "/workbench")
     assert workbench["methods"] == ["GET"] and workbench["auth"] == "bear"
     assert workbench["endpoint"].__name__ == "_api_workbench"
@@ -745,8 +747,8 @@ def test_unknown_round_failed_final_reads_never_reuse_old_balance():
         plugin._sign_job(manual=True)
     text = plugin.notices[0]['text']
     assert posts == ['POST', 'POST']
-    assert '今日已用：获取失败' in text and '💰 当前余额：获取失败' in text
-    assert '当前余额：999' not in text
+    assert '今日已用：获取失败' in text and '💰 余额：获取失败' in text
+    assert '余额：999' not in text
     assert plugin.get_data('dian115_wheel_last_check') is None
 
 
@@ -775,9 +777,9 @@ def test_unknown_round_final_notification_uses_fresh_site_reads():
         plugin._sign_job(manual=True)
     text = plugin.notices[0]['text']
     assert sum(method == 'POST' for method, _ in calls) == 3
-    assert '转盘计划 3 次，实际 3 次' in text
-    assert '已确认 2 次，结果待核对 1 次' in text
-    assert '今日已用：3/3' in text and '💰 当前余额：91' in text
+    assert '🎡 转盘 3/3 次' in text
+    assert '确认2次 待核1次' in text
+    assert '今日已用：3/3' in text and '💰 余额：91' in text
     assert plugin.get_data('dian115_wheel_last_check') == {'date': today, 'used_today': 3, 'max_plays': 3, 'points': 91}
     assert plugin.get_data('dian115_wheel_pending_history')[0]['uncertain'] is True
 
@@ -1017,10 +1019,65 @@ def test_recovered_old_pending_notification_keeps_history_warning():
         plugin._sign_job(manual=True)
     text = plugin.notices[0]['text']
     assert calls.count('POST') == 1
-    assert '转盘计划 1 次，实际 1 次' in text
+    assert '🎡 转盘 1/1 次' in text
     assert '今日已用：1/1' in text
-    assert '💰 当前余额：1499' in text
-    assert f'先前转盘结果仍待核对（{yesterday}），不影响今日抽奖' in text
+    assert '💰 余额：1499' in text
+    assert f'⚠️ 待核对 {yesterday[5:]}' in text
+    history = plugin.get_data('dian115_wheel_pending_history')
+    assert history[0]['handled'] is True and history[0]['handled_at']
+    plugin.notices.clear()
+    with patch.object(plugin, '_wheel_pace'):
+        plugin._sign_job(manual=True)
+    assert plugin.notices and '⚠️ 待核对' not in plugin.notices[0]['text']
+
+
+def test_stop_api_interrupts_wheel_wait_and_clears_for_next_sign_job():
+    plugin = load().Dian115Sign()
+    plugin._token = 'fake'
+    assert plugin._api_stop() == {'code': 1, 'msg': '当前没有运行中的签到或转盘'}
+    plugin._wheel_lock.acquire()
+    try:
+        assert plugin._api_stop()['code'] == 0
+        assert plugin._manual_stop.is_set() and plugin._wheel_stop.is_set()
+    finally:
+        plugin._wheel_lock.release()
+    result = plugin._wheel_run()
+    assert '用户手动停止' in result['error']
+    try:
+        plugin._wheel_wait(5)
+        assert False, 'manual stop must interrupt wait without sleeping'
+    except RuntimeError as exc:
+        assert '已停止抽奖' in str(exc)
+    plugin._max_spins = 1
+    plugin._wheel_run = lambda: {'results': [], 'planned': 1, 'used_today': 0, 'max_plays': 1,
+                                 'error': '', 'date': __import__('datetime').date.today().isoformat(), 'status': '完成'}
+    plugin._do_sign = lambda manual=False: {'ok': True, 'date': __import__('datetime').date.today().isoformat(),
+                                           'award': 1, 'balance': 100}
+    plugin._fetch_me = lambda: {'points': 100}
+    plugin._wheel_request = lambda *a, **k: {'items': {'daily_wheel': {'used_today': 0, 'max_plays': 1}}}
+    plugin._sign_job(manual=True)
+    assert not plugin._manual_stop.is_set() and not plugin._wheel_stop.is_set()
+
+
+def test_wheel_paid_post_uses_relaxed_timeout():
+    plugin = load().Dian115Sign()
+    plugin._wheel_bootstrap = lambda *a, **k: None
+    plugin._wheel_headers = lambda *a, **k: {}
+    seen = []
+
+    class Response:
+        status_code = 200
+        def json(self):
+            return {'code': 'ok'}
+
+    def request(method, url, headers=None, timeout=None):
+        seen.append(timeout)
+        return Response()
+
+    plugin._http = lambda: types.SimpleNamespace(request=request)
+    assert plugin._wheel_request('POST', '/api/portal/lottery/wheel', retry=False) == {'code': 'ok'}
+    plugin._wheel_request('GET', '/api/portal/games/status')
+    assert seen == [60, 15]
 
 
 def test_rate_limit_notification_format_and_no_balance_get():
@@ -1038,12 +1095,12 @@ def test_rate_limit_notification_format_and_no_balance_get():
                                  'error': '站点限流（rate_limited），本轮停止；不自动重试', 'status': '提前结束'}
     plugin._sign_job(manual=True)
     text = plugin.notices[0]['text']
-    assert plugin.notices[0]['title'] == '癫影签到成功（2026-11-26）'
-    assert '转盘计划 20 次，实际 3 次' in text
+    assert plugin.notices[0]['title'] == '✅ 癫影签到成功'
+    assert '🎡 转盘 3/20 次' in text
     assert '• +5 积分 ×2\n• +3 积分 ×1' in text
-    assert '本次消耗：15 积分\n积分奖励：+13' in text
-    assert '今日已用：获取失败\n💰 当前余额：获取失败' in text
-    assert text.endswith('⚠️ 提前结束：站点限流（rate_limited），本轮停止；不自动重试')
+    assert '💸 消耗：15 积分\n🎁 奖励：+13' in text
+    assert '今日已用：获取失败\n💰 余额：获取失败' in text
+    assert '⚠️ 提前结束' in text and '站点限流' in text
 
 
 def test_rejected_same_day_pending_can_continue_after_read_only_reconciliation():
@@ -1266,7 +1323,7 @@ def test_success_notification_final_quota_get_failure_is_not_stale():
     with patch.object(plugin, '_wheel_pace'):
         plugin._sign_job(manual=True)
     text = plugin.notices[0]['text']
-    assert '今日已用：获取失败' in text and '💰 当前余额：98' in text
+    assert '今日已用：获取失败' in text and '💰 余额：98' in text
 
 
 def test_workbench_defaults_and_config_are_local_without_credentials() -> None:
@@ -1513,8 +1570,8 @@ def test_failed_sign_schedules_interval_retries_and_notifies_once():
         assert len(_FakeTimer.created) == 2
         assert plugin._attempts() == 3
     assert len(plugin.notices) == 1
-    assert plugin.notices[0]['title'].startswith('癫影签到失败')
-    assert '已自动重试 2 次（间隔 10 分钟）' in plugin.notices[0]['text']
+    assert plugin.notices[0]['title'].startswith('❌ 癫影签到失败')
+    assert '🔁 已重试：2 次' in plugin.notices[0]['text']
     assert plugin.get_data(plugin.RETRY_DATA_KEY) == {
         'date': __import__('datetime').date.today().isoformat(), 'count': 3}
 
@@ -1528,7 +1585,7 @@ def test_zero_retry_fails_immediately_without_timer():
         plugin._sign_job()
         assert _FakeTimer.created == []
     assert len(plugin.notices) == 1
-    assert '未自动重试：已设为不重试' in plugin.notices[0]['text']
+    assert '🔁 未自动重试' in plugin.notices[0]['text'] and '已设为不重试' in plugin.notices[0]['text']
 
 
 def test_auth_failure_without_password_never_schedules_retry():
@@ -1613,7 +1670,7 @@ def test_successful_manual_sign_cancels_pending_retry_and_resets_attempts():
         plugin._sign_job(manual=True)
         assert pending.cancelled and len(_FakeTimer.created) == 1
     assert plugin.get_data(plugin.RETRY_DATA_KEY) is None
-    assert '今日已完成签到，无需重复操作' in plugin.notices[0]['text']
+    assert '✅ 今日已签到' in plugin.notices[0]['text']
 
 
 def test_api_signin_refuses_concurrent_run_and_never_retries():

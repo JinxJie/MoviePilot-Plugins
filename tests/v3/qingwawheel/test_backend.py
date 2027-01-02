@@ -81,7 +81,7 @@ def run(plugin, deferred):
 
 def test_metadata_and_local_contract(plugin):
     assert isinstance(plugin, _PluginBase)
-    assert plugin.plugin_version == "3.0.4"
+    assert plugin.plugin_version == "3.0.5"
     assert plugin.plugin_config_prefix == "qingwawheel_"
     assert plugin.get_render_mode() == ("vue", "dist/assets")
     form, defaults = plugin.get_form()
@@ -157,13 +157,20 @@ def test_api_registration_and_dispatch(plugin, deferred):
 
 
 def test_single_exact_request_and_ledger(plugin, deferred):
-    snapshot = run(plugin, deferred)
     client = module.RequestUtils.return_value
+    client.get_res.side_effect = [
+        response(text="当前用户拥有蝌蚪：153892.3<br>每次抽奖需要蝌蚪：2500"),
+        response(text="当前用户拥有蝌蚪：152192.3<br>每次抽奖需要蝌蚪：2500"),
+    ]
+    snapshot = run(plugin, deferred)
     client.post_res.assert_called_once_with(
         "https://www.qingwapt.com/plugin/lucky-draw", data={}, allow_redirects=False, timeout=90
     )
     assert snapshot["total"] == {"rounds": 1, "count": 1, "cost": 2500, "earned": 800, "pnl": -1700, "wins": 1}
     assert snapshot["balance"]["value"] == pytest.approx(152192.3)
+    assert snapshot["records"][0]["balance"] == pytest.approx(152192.3)
+    assert snapshot["records"][0]["balance_final"] is True
+    assert client.get_res.call_count == 2
     assert snapshot["cost_per_draw"] == 2500
     assert snapshot["records"][0]["prizes"]["蝌蚪 800"]["count"] == 1
     assert snapshot["outcome_unknown"] is None
@@ -210,7 +217,8 @@ def test_bulk_accounts_only_current_response_not_unrelated_records(plugin, defer
         "pnl": 52500 - size * 2500,
     }
     assert snapshot["outcome_unknown"] is None
-    site.get_res.assert_called_once_with("https://www.qingwapt.com/plugin/lucky-draw", allow_redirects=False)
+    assert site.get_res.call_count == 2
+    site.get_res.assert_called_with("https://www.qingwapt.com/plugin/lucky-draw", allow_redirects=False)
 
 
 def test_resolve_does_not_attach_unrelated_recent_prizes(plugin, deferred):
@@ -297,6 +305,23 @@ def test_manual_resolution_can_drop_unconsumed_placeholder(plugin, deferred):
     assert after["outcome_unknown"] is None
     assert after["total"] == {"rounds": 0, "count": 0, "cost": 0, "earned": 0, "pnl": 0, "wins": 0}
     assert after["records"] == []
+    assert not plugin._api_workbench_resolve(module.ResolveRequest(consumed=False))["success"]
+
+
+def test_resolve_clears_archived_unknown_history_without_touching_ledger(plugin):
+    data = plugin._load_data()
+    data["unknown_history"] = [
+        {"time": "2026-12-05 20:00:00", "count": 1, "cost": 2500, "reason": "unknown"}
+    ]
+    data["balance"] = {"value": 100, "time": "2026-12-05T20:00:00+08:00"}
+    plugin.save_data(plugin.DATA_KEY, data)
+    before = plugin._api_workbench()
+    result = plugin._api_workbench_resolve(module.ResolveRequest(consumed=False))
+    assert result["success"] and "清除" in result["message"]
+    after = plugin._api_workbench()
+    assert after["unknown_history"] == []
+    assert after["total"] == before["total"]
+    assert after["balance"] == before["balance"]
     assert not plugin._api_workbench_resolve(module.ResolveRequest(consumed=False))["success"]
 
 
@@ -668,52 +693,89 @@ def test_real_thread_shutdown_waits_for_paid_result(plugin):
 
 
 @pytest.mark.parametrize(
-    ("earned", "phrase", "color"),
+    ("earned", "color"),
     [
-        (4000, "荷塘开席", "🟢"),
-        (2001, "今天的蛙有点灵", "🟢"),
-        (2000, "蝌蚪不多不少", "🟢"),
-        (1999, "水花比收获多一点", "🔴"),
-        (1000, "给你留片荷叶", "🔴"),
-        (0, "给你留片荷叶", "🔴"),
+        (4000, "🟢"),
+        (2001, "🟢"),
+        (2000, "🟢"),
+        (1999, "🔴"),
+        (1000, "🔴"),
+        (0, "🔴"),
     ],
 )
-def test_summary_matches_result_and_keeps_non_currency_prizes_separate(plugin, earned, phrase, color):
+def test_summary_matches_result_and_keeps_non_currency_prizes_separate(
+    plugin, earned, color
+):
     record = {
-        "count": 1, "cost": 2000, "earned": earned, "pnl": earned - 2000,
-        "balance": 15000, "prizes": {"VIP 7天": {"count": 1}},
+        "count": 1,
+        "cost": 2000,
+        "earned": earned,
+        "pnl": earned - 2000,
+        "balance": 15000,
+        "prizes": {"VIP 7天": {"count": 1}},
     }
     text = plugin._build_summary(record, "达到最大抽奖次数")
-    assert phrase in text
-    assert f"{color} 本轮盈亏：{earned - 2000:+,.2f} 蝌蚪" in text
-    assert f"蝌蚪收益：{earned:,.2f} 蝌蚪" in text
-    assert "VIP 7天 × 1" in text
-    assert "15,000.00 蝌蚪（最近入账估计，非实时）" in text
-    assert "停止原因：达到最大抽奖次数" in text
-    assert "包子" not in text and "竹篮" not in text and "翻盘" not in text
+    assert all(module._notice_len(line) <= 14 for line in text.splitlines())
+    assert f"{color} 盈亏" in text
+    assert "VIP 7天" in text and "×1" in text
+    assert "余额估" in text and "15,000 蝌蚪" in text
+    assert "⏹️ 达到上限" in text
+    assert "非实时" not in text and "荷叶" not in text and "翻盘" not in text
+    final_text = plugin._build_summary({**record, "balance_final": True}, "达到最大抽奖次数")
+    assert "余额估" not in final_text and "余额：" in final_text and "15000 蝌蚪" in final_text
 
 
-@pytest.mark.parametrize("field", ["pending", "unknown_history", "confirmed", "statistics_dirty"])
+def test_unknown_history_notification_warns_once_then_hides_from_workbench(plugin):
+    data = plugin._load_data()
+    data["unknown_history"] = [
+        {"time": "2026-12-05 20:00:00", "count": 1, "cost": 2500, "reason": "unknown"}
+    ]
+    plugin.save_data(plugin.DATA_KEY, data)
+    plugin._notify({"notify": True}, "🐸 荷塘收报·本轮结束", "🎲 已确认：1 抽\n🟢 盈亏：+0 蝌蚪")
+    first = plugin.post_message.call_args.kwargs["text"]
+    assert "⚠️ 历史待核对1笔" in first
+    assert all(module._notice_len(line) <= 14 for line in first.splitlines())
+    saved = plugin._load_data()["unknown_history"]
+    assert saved[0]["handled"] is True and saved[0]["handled_at"]
+    assert plugin._api_workbench()["unknown_history"] == []
+    plugin.post_message.reset_mock()
+    plugin._notify({"notify": True}, "🐸 荷塘收报·本轮结束", "🎲 已确认：1 抽\n🟢 盈亏：+0 蝌蚪")
+    second = plugin.post_message.call_args.kwargs["text"]
+    assert "历史待核对" not in second
+
+
+@pytest.mark.parametrize(
+    "field", ["pending", "unknown_history", "confirmed", "statistics_dirty"]
+)
 def test_notification_marks_incomplete_results_without_celebrating(plugin, field):
     data = plugin._load_data()
     data[field] = True if field == "statistics_dirty" else [{"id": "unresolved"}]
     plugin.save_data(plugin.DATA_KEY, data)
-    plugin._notify({"notify": True}, "荷塘收报 · 本轮结束", "🐸 荷塘开席！\n盈亏：+2,000.00 蝌蚪")
+    plugin._notify(
+        {"notify": True}, "🐸 荷塘收报·本轮结束", "🎲 已确认：1 抽\n🟢 盈亏：+2000 蝌蚪"
+    )
     text = plugin.post_message.call_args.kwargs["text"]
     assert text.startswith("🕒 ")
-    assert "荷塘战报还没齐" in text
-    assert "荷塘开席" not in text
-    assert "盈亏：+2,000.00 蝌蚪" in text
-    assert ("核对" in text) if field in ("pending", "unknown_history") else ("统计待更新" in text)
+    assert all(module._notice_len(line) <= 14 for line in text.splitlines())
+    assert "🎲 已确认：1 抽" in text
+    if field == "pending":
+        assert "⚠️ 有1笔待核对" in text and "以下仅计已确认" in text
+    elif field == "unknown_history":
+        assert "⚠️ 历史待核对1笔" in text
+    else:
+        assert "ℹ️ 统计待补算" in text
 
 
-def test_zero_draw_notification_explains_reserve_without_claiming_a_win(plugin, deferred):
+def test_zero_draw_notification_explains_reserve_without_claiming_a_win(
+    plugin, deferred
+):
     plugin.init_plugin({"notify": True, "reserve_beans": 9999999})
     assert run(plugin, deferred)["total"]["count"] == 0
     module.RequestUtils.return_value.post_res.assert_not_called()
     text = plugin.post_message.call_args.kwargs["text"]
-    assert "暂无可汇总的抽奖记录" in text
-    assert "达到保留蝌蚪或余额不足" in text
+    assert all(module._notice_len(line) <= 14 for line in text.splitlines())
+    assert "⏹️ 余额不足" in text
+    assert "ℹ️ 暂无可汇总记录" in text
     assert "荷塘开席" not in text
 
 
@@ -723,8 +785,10 @@ def test_failed_run_notification_explains_failure_without_celebrating(plugin, de
     assert run(plugin, deferred)["total"]["count"] == 0
     module.RequestUtils.return_value.post_res.assert_not_called()
     assert "任务停止" in plugin.post_message.call_args.kwargs["title"]
-    assert "停止原因：" in plugin.post_message.call_args.kwargs["text"]
-    assert "荷塘开席" not in plugin.post_message.call_args.kwargs["text"]
+    text = plugin.post_message.call_args.kwargs["text"]
+    assert "⏹️ 读取失败" in text
+    assert "ℹ️ 暂无可汇总记录" in text
+    assert "荷塘开席" not in text
 
 
 def test_progress_notifications_and_adaptive_wait(plugin, deferred, monkeypatch):
@@ -736,7 +800,99 @@ def test_progress_notifications_and_adaptive_wait(plugin, deferred, monkeypatch)
     titles = [call.kwargs["title"] for call in plugin.post_message.call_args_list]
     assert sum("运行播报" in title for title in titles) == 2
     assert "本轮结束" in titles[-1]
-    assert "-3,400.00" in plugin.post_message.call_args.kwargs["text"]
+    text = plugin.post_message.call_args.kwargs["text"]
+    assert "-3400 蝌蚪" in text
+    assert all(module._notice_len(line) <= 14 for line in text.splitlines())
+
+
+@pytest.mark.parametrize("grand_stop", [True, False])
+@pytest.mark.parametrize("extra_prizes", [[], ["徽章 冬(动态)"]])
+@pytest.mark.parametrize("live_balance", [0, 1234567.25])
+def test_jackpot_keeps_prizes_count_and_balance_in_ios_preview(
+    plugin, deferred, monkeypatch, grand_stop, extra_prizes, live_balance
+):
+    plugin.init_plugin({"batch_size": 10, "max_count": 10, "grand_stop": grand_stop, "notify": True})
+    monkeypatch.setattr(module, "_now", lambda: "2026-12-07 14:13:31")
+    prizes = ["VIP 7天", *extra_prizes, *(["蝌蚪 800"] * (9 - len(extra_prizes)))]
+    balance = 153892.3 - 25000 + 800 * (9 - len(extra_prizes))
+    module.RequestUtils.return_value.get_res.side_effect = [
+        response(text="当前用户拥有蝌蚪：153892.3<br>每次抽奖需要蝌蚪：2500"),
+        response(text=f"当前用户拥有蝌蚪：{live_balance}<br>每次抽奖需要蝌蚪：2500"),
+        response(text=f"当前用户拥有蝌蚪：{balance}<br>每次抽奖需要蝌蚪：2500"),
+    ]
+    module.RequestUtils.return_value.post_res.return_value = response(
+        {"ret": 0, "data": {"prize_text": "<br>".join(prizes)}}
+    )
+    snapshot = run(plugin, deferred)
+    jackpot = next(call.kwargs for call in plugin.post_message.call_args_list if "命中大奖" in call.kwargs["title"])
+    preview = [jackpot["title"], *jackpot["text"].splitlines()]
+    prize_line = "🏆 VIP 7天等2项" if extra_prizes else "🏆 VIP 7天×1"
+    balance_line = "💰 余额：0 蝌蚪" if live_balance == 0 else "💰1234567.25蝌蚪"
+    assert preview[1:6] == [
+        "🕒 12-07 14:13",
+        prize_line,
+        "🎲 已抽：10 次",
+        balance_line,
+        "",
+    ]
+    assert preview[6] == ("🛑 已按设置停止" if grand_stop else "🎲 继续抽奖")
+    assert all(module._notice_len(line) <= 14 for line in preview)
+    if extra_prizes:
+        assert "🎁 完整奖品" in jackpot["text"] and "徽章 冬(动态)" in jackpot["text"]
+    assert "蝌蚪 800" not in jackpot["text"]
+    assert snapshot["total"]["count"] == 10
+    assert snapshot["total"]["cost"] == 25000
+    assert snapshot["total"]["earned"] == 800 * (9 - len(extra_prizes))
+    assert snapshot["records"][0]["balance"] == pytest.approx(balance)
+    assert snapshot["records"][0]["balance_final"] is True
+    assert module.RequestUtils.return_value.get_res.call_count == 3
+    module.RequestUtils.return_value.post_res.assert_called_once()
+
+
+@pytest.mark.parametrize("notify", [True, False])
+@pytest.mark.parametrize("grand_stop", [True, False])
+@pytest.mark.parametrize("failure", ["network", "http", "parse"])
+def test_jackpot_balance_failure_does_not_stop_or_repeat_draws(
+    plugin, deferred, monkeypatch, notify, grand_stop, failure
+):
+    logs = Mock()
+    monkeypatch.setattr(module, "logger", logs)
+    plugin.init_plugin({"max_count": 2, "notify": notify, "grand_stop": grand_stop})
+    client = module.RequestUtils.return_value
+    page = response(text="当前用户拥有蝌蚪：153892.3<br>每次抽奖需要蝌蚪：2500")
+    unavailable = {
+        "network": OSError("offline"),
+        "http": response(status=503),
+        "parse": response(text="请登录"),
+    }[failure]
+    client.get_res.side_effect = [page] + ([unavailable] if notify else []) + [page, page]
+    client.post_res.side_effect = [
+        response({"ret": 0, "data": {"prize_text": "VIP 7天"}}),
+        response({"ret": 0, "data": {"prize_text": "谢谢参与"}}),
+    ]
+    snapshot = run(plugin, deferred)
+    draws = 1 if grand_stop else 2
+    assert client.post_res.call_count == draws
+    assert client.get_res.call_count == draws + 1 + int(notify)
+    assert snapshot["total"]["count"] == draws
+    assert snapshot["total"]["cost"] == draws * 2500
+    assert snapshot["total"]["earned"] == 0
+    assert snapshot["outcome_unknown"] is None
+    assert not plugin._storage_failed
+    if notify:
+        jackpot = next(call.kwargs for call in plugin.post_message.call_args_list if "命中大奖" in call.kwargs["title"])
+        assert jackpot["text"].splitlines()[3] == "💰 余额：获取失败 蝌蚪"
+        assert any("大奖通知余额读取失败" in call.args[0] for call in logs.warning.call_args_list)
+    else:
+        plugin.post_message.assert_not_called()
+        assert not any("大奖通知余额读取失败" in call.args[0] for call in logs.warning.call_args_list)
+
+
+def test_notification_balance_read_does_not_write_storage(plugin, monkeypatch):
+    store = Mock(side_effect=AssertionError("notification must be read-only"))
+    monkeypatch.setattr(plugin, "_store", store)
+    assert plugin._read_balance(module.RequestUtils.return_value) == (153892.3, 2500)
+    store.assert_not_called()
 
 
 def test_grand_stop_waits_until_entire_batch_accounted(plugin, deferred):
@@ -763,14 +919,14 @@ def test_continuous_mode_bypasses_grand_stop_and_count_but_honors_reserve(
     site = module.RequestUtils.return_value
     site.get_res.side_effect = [
         response(text=f"当前用户拥有蝌蚪：{balance}<br>每次抽奖需要蝌蚪：2500")
-        for balance in ((10000, 7500, 7500, 5000, 5000, 2500, 2500) if continuous else (10000, 7500))
+        for balance in ((10000, 7500, 7500, 5000, 5000, 2500, 2500, 2500) if continuous else (10000, 7500, 7500))
     ]
     site.post_res.return_value = response({"ret": 0, "data": {"prize_text": prize}})
     monkeypatch.setattr(plugin._stop, "wait", Mock(return_value=False))
     snapshot = run(plugin, deferred)
     count = 3 if continuous else 1
     assert site.post_res.call_count == count
-    assert site.get_res.call_count == (7 if continuous else 2)
+    assert site.get_res.call_count == (8 if continuous else 3)
     assert snapshot["total"]["count"] == count
     assert snapshot["total"]["cost"] == count * 2500
     assert snapshot["total"]["earned"] == 0
@@ -960,6 +1116,11 @@ def test_rules_and_incomplete_conversions_are_not_actual_income(plugin, deferred
     [("VIP 7 Day(s)", 0), ("徽章 冬(动态)", 0), ("VIP已转换250000蝌蚪", 250000), ("徽章已转换100000蝌蚪", 100000)],
 )
 def test_paid_ledger_uses_actual_conversion_only(plugin, deferred, raw, earned):
+    existing = module.RequestUtils.return_value.get_res.return_value
+    module.RequestUtils.return_value.get_res.side_effect = [
+        existing,
+        response(text=f"当前用户拥有蝌蚪：{153892.3 - 2500 + earned}<br>每次抽奖需要蝌蚪：2500"),
+    ]
     module.RequestUtils.return_value.post_res.return_value = response({"ret": 0, "data": {"prize_text": raw}})
     snapshot = run(plugin, deferred)
     assert snapshot["outcome_unknown"] is None
@@ -1029,90 +1190,6 @@ def test_form_exposes_only_verified_batches_and_tadpole_currency(plugin):
     batches = next(item for item in fields if item["model"] == "batch_size")
     assert [item["value"] for item in batches["items"]] == [1, 5, 10]
     assert next(item for item in fields if item["model"] == "reserve_beans")["label"] == "保留蝌蚪"
-
-
-@pytest.mark.parametrize("grand_stop", [True, False])
-@pytest.mark.parametrize("extra_prizes", [[], ["徽章 冬(动态)"]])
-@pytest.mark.parametrize("live_balance", [0, 1234567.25])
-def test_jackpot_keeps_prizes_count_and_balance_in_ios_preview(
-    plugin, deferred, monkeypatch, grand_stop, extra_prizes, live_balance
-):
-    plugin.init_plugin({"batch_size": 10, "max_count": 10, "grand_stop": grand_stop, "notify": True})
-    monkeypatch.setattr(module, "_now", lambda: "2026-12-07 14:13:31")
-    prizes = ["VIP 7天", *extra_prizes, *(["蝌蚪 800"] * (9 - len(extra_prizes)))]
-    module.RequestUtils.return_value.get_res.side_effect = [
-        response(text="当前用户拥有蝌蚪：153892.3<br>每次抽奖需要蝌蚪：2500"),
-        response(text=f"当前用户拥有蝌蚪：{live_balance}<br>每次抽奖需要蝌蚪：2500"),
-    ]
-    module.RequestUtils.return_value.post_res.return_value = response(
-        {"ret": 0, "data": {"prize_text": "<br>".join(prizes)}}
-    )
-    snapshot = run(plugin, deferred)
-    jackpot = next(call.kwargs for call in plugin.post_message.call_args_list if "命中大奖" in call.kwargs["title"])
-    preview = [jackpot["title"], *jackpot["text"].splitlines()]
-    displayed = "VIP 7天 ×1" + ("、徽章 冬(动态) ×1" if extra_prizes else "")
-    balance = 153892.3 - 25000 + 800 * (9 - len(extra_prizes))
-    assert preview[1:6] == [
-        "🕒 2026-12-07 14:13:31",
-        f"🏆 恭喜抽中：{displayed}",
-        "🎲 本轮已抽：10 次",
-        f"💰 当前余额：{live_balance:,.2f} 蝌蚪",
-        "",
-    ]
-    assert "蝌蚪 800" not in jackpot["text"]
-    assert ("已按设置收好本轮惊喜" if grand_stop else "后续仍按你的设置执行") in preview[6]
-    assert snapshot["total"]["count"] == 10
-    assert snapshot["total"]["cost"] == 25000
-    assert snapshot["total"]["earned"] == 800 * (9 - len(extra_prizes))
-    assert snapshot["records"][0]["balance"] == balance
-    assert module.RequestUtils.return_value.get_res.call_count == 2
-    module.RequestUtils.return_value.post_res.assert_called_once()
-
-
-@pytest.mark.parametrize("notify", [True, False])
-@pytest.mark.parametrize("grand_stop", [True, False])
-@pytest.mark.parametrize("failure", ["network", "http", "parse"])
-def test_jackpot_balance_failure_does_not_stop_or_repeat_draws(
-    plugin, deferred, monkeypatch, notify, grand_stop, failure
-):
-    logs = Mock()
-    monkeypatch.setattr(module, "logger", logs)
-    plugin.init_plugin({"max_count": 2, "notify": notify, "grand_stop": grand_stop})
-    client = module.RequestUtils.return_value
-    page = response(text="当前用户拥有蝌蚪：153892.3<br>每次抽奖需要蝌蚪：2500")
-    unavailable = {
-        "network": OSError("offline"),
-        "http": response(status=503),
-        "parse": response(text="请登录"),
-    }[failure]
-    client.get_res.side_effect = [page] + ([unavailable] if notify else []) + [page]
-    client.post_res.side_effect = [
-        response({"ret": 0, "data": {"prize_text": "VIP 7天"}}),
-        response({"ret": 0, "data": {"prize_text": "谢谢参与"}}),
-    ]
-    snapshot = run(plugin, deferred)
-    draws = 1 if grand_stop else 2
-    assert client.post_res.call_count == draws
-    assert client.get_res.call_count == draws + int(notify)
-    assert snapshot["total"]["count"] == draws
-    assert snapshot["total"]["cost"] == draws * 2500
-    assert snapshot["total"]["earned"] == 0
-    assert snapshot["outcome_unknown"] is None
-    assert not plugin._storage_failed
-    if notify:
-        jackpot = next(call.kwargs for call in plugin.post_message.call_args_list if "命中大奖" in call.kwargs["title"])
-        assert jackpot["text"].splitlines()[3] == "💰 当前余额：获取失败 蝌蚪"
-        assert any("大奖通知余额读取失败" in call.args[0] for call in logs.warning.call_args_list)
-    else:
-        plugin.post_message.assert_not_called()
-        assert not any("大奖通知余额读取失败" in call.args[0] for call in logs.warning.call_args_list)
-
-
-def test_notification_balance_read_does_not_write_storage(plugin, monkeypatch):
-    store = Mock(side_effect=AssertionError("notification must be read-only"))
-    monkeypatch.setattr(plugin, "_store", store)
-    assert plugin._read_balance(module.RequestUtils.return_value) == (153892.3, 2500)
-    store.assert_not_called()
 
 
 @pytest.mark.parametrize(

@@ -32,6 +32,7 @@ const emptySnapshot: WorkbenchSnapshot = {
     error: null,
   },
   outcome_unknown: null,
+  unknown_history: [],
 };
 
 /** 轮询当前插件实例的只读工作台，并提供显式启动/停止动作。 */

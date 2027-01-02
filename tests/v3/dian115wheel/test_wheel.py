@@ -32,12 +32,14 @@ class _Base:
 def _install_stubs():
     modules = {key: types.ModuleType(key) for key in (
         "apscheduler", "apscheduler.triggers", "apscheduler.triggers.cron",
-        "app", "app.sdk.plugin", "app.sdk", "app.sdk.config", "app.sdk.logging",
+        "app", "app.plugins", "app.sdk", "app.sdk.plugin", "app.sdk.config", "app.sdk.logging",
         "app.schemas", "app.schemas.types")}
     setattr(modules["apscheduler.triggers.cron"], "CronTrigger", types.SimpleNamespace(from_crontab=lambda x: x))
+    setattr(modules["app.plugins"], "_PluginBase", _Base)
     setattr(modules["app.sdk.plugin"], "_PluginBase", _Base)
     setattr(modules["app.sdk.config"], "settings", types.SimpleNamespace(PROXY=types.SimpleNamespace(host="")))
     setattr(modules["app.sdk.logging"], "logger", types.SimpleNamespace(info=lambda *a, **kw: None, warning=lambda *a, **kw: None))
+    setattr(modules["app.schemas.types"], "NotificationType", types.SimpleNamespace(Plugin="Plugin"))
     setattr(modules["app.schemas.types"], "MessageType", types.SimpleNamespace(Plugin="Plugin"))
     return patch.dict(sys.modules, modules)
 
@@ -49,6 +51,7 @@ with _install_stubs():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
 Dian115Wheel = module.Dian115Wheel
+_WAIT_PAID = Dian115Wheel._wait_paid
 
 
 def _finite_recovery_wait():
@@ -270,7 +273,7 @@ class WheelTests(unittest.TestCase):
             self.assertEqual(len(p._run()["data"]), 1)
         jitter.assert_called_once_with(15.0, 25.0)
         self.assertEqual([t for m, path, t in calls if path == p.ME], [100.0, 118.0])
-        self.assertIn("当前余额：100", p.notices[0]["text"])
+        self.assertIn("余额：100", p.notices[0]["text"])
 
     def test_rate_limited_play_cools_down_and_round_continues(self):
         for game in ("wheel", "monopoly"):
@@ -301,7 +304,7 @@ class WheelTests(unittest.TestCase):
                 # 一次明确限流只影响节奏：冷却后继续，本轮仍完成剩余次数。
                 self.assertEqual(len(result["data"]), 2)
                 self.assertGreaterEqual(calls.count(("GET", p.ME)), 3)
-                self.assertIn("当前余额：100", p.notices[0]["text"])
+                self.assertIn("余额：100", p.notices[0]["text"])
                 self.assertNotIn("rate_limited", p.notices[0]["text"])
 
     def test_system_proxy_dict_is_used_by_http_session(self):
@@ -476,6 +479,80 @@ class WheelTests(unittest.TestCase):
         p.stop_service()
         self.assertIsNone(p._session)
 
+    def test_stop_api_interrupts_wait_and_next_run_resumes(self):
+        p = self.plugin
+        self.assertEqual(p._api_stop()["code"], 1)
+        p._lock.acquire()
+        p._active_paid_stop = p._stop_paid
+        try:
+            result = p._api_stop()
+        finally:
+            p._active_paid_stop = None
+            p._lock.release()
+        self.assertEqual(result["code"], 0)
+        self.assertTrue(p._stop_paid.is_set())
+        with self.assertRaises(module.PaidStopped):
+            _WAIT_PAID(p, 0)
+        p._max_spins = 1
+        def fake(method, path, **kw):
+            if path == p.STATUS:
+                return {"items": {"daily_wheel": {"used_today": 0, "max_plays": 2, "cost": 5}}}
+            if path == p.ME:
+                return {"user": {"points": 100}}
+            return {"cost": 5, "prize": {"label": "+3 积分", "points": 3}}
+        p._request = fake
+        self.assertEqual(p._run()["code"], 0)
+        self.assertEqual(len(p.get_data("wheel_records")), 1)
+        self.assertFalse(p._stop_paid.is_set())
+
+    def test_cumulative_totals_are_independent_of_record_window_and_idempotent(self):
+        p = self.plugin
+        p._max_spins = 1
+        old = [{"id": f"old{i}", "date": "2026-01-01T00:00:00", "label": "old",
+                "game": "wheel", "cost": 5, "points": 2, "vip_days": 0} for i in range(500)]
+        p.save_data("wheel_records", old)
+        def fake(method, path, **kw):
+            if path == p.STATUS:
+                return {"items": {"daily_wheel": {"used_today": 0, "max_plays": 2, "cost": 5}}}
+            if path == p.ME:
+                return {"user": {"points": 100}}
+            return {"cost": 5, "prize": {"label": "+3 积分", "points": 3}}
+        p._request = fake
+        self.assertEqual(p._run()["code"], 0)
+        self.assertEqual(len(p.get_data("wheel_records")), 500)
+        totals = p.get_data("wheel_totals")
+        self.assertEqual((totals["plays"], totals["cost"], totals["points"], totals["vip_days"],
+                          totals["unknown"]), (501, 2505, 1003, 0, 0))
+        summary = p.workbench()["summary"]
+        self.assertEqual(summary["total_plays"], 501)
+        self.assertEqual(summary["total_cost"], 2505)
+        self.assertEqual(summary["total_points"], 1003)
+        self.assertEqual(summary["net_points"], 1003 - 2505)
+        last_id = p.get_data("wheel_records")[-1]["id"]
+        p._apply_paid_totals(last_id, p.get_data("wheel_records")[-1])
+        self.assertEqual(p.get_data("wheel_totals")["plays"], 501)
+        row = {"cost": 5, "points": 1, "vip_days": 0}
+        p._apply_paid_totals("crash-retry", row)
+        p._apply_paid_totals("crash-retry", row)
+        self.assertEqual(p.get_data("wheel_totals")["plays"], 502)
+
+    def test_paid_post_timeout_is_relaxed(self):
+        p = Dian115Wheel()
+        seen = []
+        class Response:
+            status_code = 200
+            def json(self):
+                return {"code": "ok"}
+        p._ensure_browser_session = lambda *a, **k: None
+        p._signed_headers = lambda *a, **k: {}
+        def request(method, url, headers=None, timeout=None):
+            seen.append(timeout)
+            return Response()
+        p._http = lambda: types.SimpleNamespace(request=request)
+        self.assertEqual(p._request("POST", p.WHEEL, retry=False), {"code": "ok"})
+        p._request("GET", p.STATUS)
+        self.assertEqual(seen, [60, 15])
+
     def test_bad_cookie_does_not_become_token(self):
         self.assertEqual(Dian115Wheel._extract_token("other=abc; browser=xyz"), "")
         self.assertEqual(Dian115Wheel._extract_token("__Host-portal_token=expected; other=xyz"), "expected")
@@ -617,20 +694,20 @@ class WheelTests(unittest.TestCase):
                 + [{"label": "+10 积分", "points": 10, "cost": 5}] * 4
                 + [{"label": "+3 积分", "points": 3, "cost": 5}] * 3
                 + [{"label": "谢谢参与", "points": 0, "cost": 5}] * 3)
-        expected = ("🎡 转盘 20连抽完成（实际 20 次）\n🎁 中奖汇总：\n"
+        expected = ("🎡 转盘 20/20 次\n🎁 中奖汇总\n"
                     "• +5 积分 ×10\n• +10 积分 ×4\n• +3 积分 ×3\n• 谢谢参与 ×3\n"
-                    "本次消耗：100 积分\n积分奖励：+99\n今日已用：20/20\n💰 当前余额：1046")
+                    "💸 消耗：100 积分\n🎁 奖励：+99\n今日已用：20/20\n💰 余额：1046")
         self.assertEqual(p._notification_text(rows, 1046, "", game="wheel", planned=20, used_today=20, max_plays=20), expected)
 
     def test_monopoly_template_signed_reward_and_unknown_quota(self):
         rows = [{"label": "大富翁奖励 -3 积分", "points": -3, "cost": 7},
                 {"label": "大富翁奖励 -3 积分", "points": -3, "cost": 7}]
         text = self.plugin._notification_text(rows, None, "站点暂停", game="monopoly", planned=3)
-        self.assertIn("🎲 大富翁 3连玩完成（实际 2 次）", text)
-        self.assertIn("• 大富翁奖励 -3 积分 ×2", text)
-        self.assertIn("积分奖励：-6", text)
+        self.assertIn("🎲 大富翁 2/3 次", text)
+        self.assertIn("• 大富翁奖励 -3 积分\n  ×2", text)
+        self.assertIn("🎁 奖励：-6", text)
         self.assertIn("今日已用：获取失败", text)
-        self.assertIn("💰 当前余额：获取失败", text)
+        self.assertIn("💰 余额：获取失败", text)
         self.assertIn("⚠️ 提前结束：站点暂停", text)
 
     def test_notification_pairs_prizes_and_shows_balance(self):
@@ -652,9 +729,9 @@ class WheelTests(unittest.TestCase):
         self.assertEqual(len(p.notices), 1)
         self.assertEqual(p.notices[0]["title"], "癫影娱乐 · 转盘完成")
         self.assertEqual(p.notices[0]["text"],
-                         "🎡 转盘 3连抽完成（实际 3 次）\n🎁 中奖汇总：\n"
+                         "🎡 转盘 3/3 次\n🎁 中奖汇总\n"
                          "• 3 积分 ×1\n• 5 积分 ×1\n• 谢谢参与 ×1\n"
-                         "本次消耗：15 积分\n积分奖励：+0\n今日已用：3/20\n💰 当前余额：91")
+                         "💸 消耗：15 积分\n🎁 奖励：+0\n今日已用：3/20\n💰 余额：91")
 
     def test_notification_balance_failure_is_explicit_and_stop_reason_retained(self):
         p = self.plugin
@@ -675,9 +752,10 @@ class WheelTests(unittest.TestCase):
         p._request = fake
         p._run()
         self.assertEqual(calls.count(("POST", p.WHEEL)), 1)
-        self.assertIn("💰 当前余额：获取失败", p.notices[0]["text"])
+        self.assertIn("💰 余额：获取失败", p.notices[0]["text"])
         # 只读持续失败改为有界恢复后停止，通知保留可诊断的结束原因。
-        self.assertIn("⚠️ 提前结束：只读请求持续不可用", p.notices[0]["text"])
+        self.assertIn("⚠️ 提前结束", p.notices[0]["text"])
+        self.assertIn("只读请求持续不可用", p.notices[0]["text"])
 
     def test_invalid_points_are_not_presented_as_balance(self):
         p = self.plugin
@@ -1348,7 +1426,7 @@ class MonopolyTests(unittest.TestCase):
             return self.fake(method, path, **kw)
         self.p._request = fake
         self.p._run()
-        self.assertIn("当前余额：16", self.p.notices[0]["text"])
+        self.assertIn("余额：16", self.p.notices[0]["text"])
         self.assertIn("大富翁奖励 3 积分", self.p.notices[0]["text"])
 
 

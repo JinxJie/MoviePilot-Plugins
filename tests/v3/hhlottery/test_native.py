@@ -78,10 +78,10 @@ def test_version_index_dependency_manifest_and_vue_federation_sdk():
     manifest = tomllib.loads(
         (ROOT / "plugins.v3/hhlottery/pyproject.toml").read_text(encoding="utf-8")
     )
-    assert entry["version"] == HHLottery.plugin_version == "3.0.3"
+    assert entry["version"] == HHLottery.plugin_version == "3.0.4"
     assert entry["system_version"] == ">=3.0.0"
     assert entry["release"] is True
-    assert next(iter(entry["history"])) == "v3.0.3"
+    assert next(iter(entry["history"])) == "v3.0.4"
     assert legacy["version"] == "1.0.9"
     assert HHLottery.plugin_config_prefix == "hhlottery_"
     assert issubclass(HHLottery, _PluginBase)
@@ -151,8 +151,8 @@ def test_declarative_form_and_page_are_local_and_cover_legacy_config(plugin):
     json.dumps((form, defaults, page))
 
 
-def test_notification_templates_keep_metrics_and_warm_wording(plugin):
-    """焕新版文案需保留关键数字，并带上情绪价值收尾。"""
+def test_notification_templates_keep_metrics_and_compact_lines(plugin):
+    """新版文案保留关键数字，每行不超过 14 字宽且去除长情绪文案。"""
     plugin.init_plugin({"cookie": "test=value", "cookie_source": "manual", "notify": True})
 
     summary = plugin._build_summary(
@@ -166,16 +166,19 @@ def test_notification_templates_keep_metrics_and_warm_wording(plugin):
         361162,
         "达到最大抽奖次数（5）",
     )
-    assert "5 次" in summary
-    assert "10,000" in summary and "361,162" in summary
-    assert "-5,900" in summary
-    assert "达到最大抽奖次数（5）" in summary
-    assert "魔力 2,000 × 2" in summary
-    assert "下一次" in summary or "风向" in summary
+    assert all(module._notice_len(line) <= 14 for line in summary.splitlines())
+    assert "抽完：5 次" in summary
+    assert "消耗：10000 憨豆" in summary
+    assert "361,162 憨豆" in summary
+    assert "盈亏：-5900 憨豆" in summary
+    assert "达到上限" in summary
+    assert "魔力 2,000 ×2" in summary
+    assert "下一次" not in summary and "风向" not in summary
 
-    formatted = plugin._format_notification("🎡 本轮转盘落幕，战报奉上", summary)
-    assert formatted.count("🕒") >= 1
-    assert formatted.rstrip().endswith("💛")
+    formatted = plugin._format_notification("🎡 HHCLUB·本轮结束", summary)
+    assert formatted.startswith("🕒 ")
+    assert all(module._notice_len(line) <= 14 for line in formatted.splitlines())
+    assert "💛" not in formatted
 
     html = plugin.get_page()
     json.dumps(html)

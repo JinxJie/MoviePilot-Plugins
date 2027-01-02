@@ -628,6 +628,155 @@ def format_magic(value):
     return format(Decimal(str(value)).normalize(), ",f")
 
 
+NOTICE_WIDTH = 14
+
+
+def _notice_len(text):
+    """通知行宽：BMP 字符计 1，补充平面 emoji 计 2（与浏览器字符串长度一致）。"""
+    return sum(2 if ord(ch) > 0xFFFF else 1 for ch in str(text))
+
+
+def _notice_fit(text, limit=NOTICE_WIDTH):
+    value = " ".join(str(text or "").split())
+    if _notice_len(value) <= limit:
+        return value
+    out = ""
+    for ch in value:
+        if _notice_len(out + ch) > max(0, limit - 1):
+            break
+        out += ch
+    return out + "…"
+
+
+def _notice_time():
+    return datetime.now().astimezone().strftime("🕒 %m-%d %H:%M")
+
+
+def _notice_field(icon, label, value):
+    """单行放得下就一行，否则标签一行、数值一行；保证每行不超过 14 字宽。"""
+    value = " ".join(str(value).split())
+    for candidate in (f"{icon} {label}：{value}", f"{icon} {label} {value}"):
+        if _notice_len(candidate) <= NOTICE_WIDTH:
+            return [candidate]
+    compact = value.replace(",", "")
+    for candidate in (f"{icon} {label}：{compact}", f"{icon} {label} {compact}"):
+        if _notice_len(candidate) <= NOTICE_WIDTH:
+            return [candidate]
+    tail = value if _notice_len(value) <= NOTICE_WIDTH else _notice_fit(value)
+    return [f"{icon} {label}", tail]
+
+
+def _notice_item(name, count):
+    """奖品行：长名称先单独一行，数量缩进一行，保留完整名称与数量。"""
+    name = " ".join(str(name or "").split())
+    suffix = f" ×{count}"
+    if _notice_len("• " + name + suffix) <= NOTICE_WIDTH:
+        return f"• {name}{suffix}"
+    if _notice_len("• " + name) <= NOTICE_WIDTH:
+        return f"• {name}\n  ×{count}"
+    return f"• {_notice_fit(name, NOTICE_WIDTH - 2)}\n  ×{count}"
+
+
+def _notice_reason(reason):
+    """停止原因压缩到 11 字，保留可核对的关键事实。"""
+    text = " ".join(str(reason or "已完成").split())
+    replacements = (
+        ("命中大奖，已按设置停止", "大奖后停止"),
+        ("命中大奖后停止", "大奖后停止"),
+        ("达到本轮安全上限", "达到上限"),
+        ("达到最大抽奖次数", "达到上限"),
+        ("用户手动停止", "手动停止"),
+        ("配置重载", "配置变更"),
+        ("配置已变更", "配置变更"),
+        ("插件服务停止", "服务停止"),
+        ("保留魔力或余额不足", "余额不足"),
+        ("余额不足", "余额不足"),
+        ("已完成", "完成"),
+    )
+    for old, new in replacements:
+        if old in text:
+            return _notice_fit(new, NOTICE_WIDTH - 3)
+    return _notice_fit(text, NOTICE_WIDTH - 3)
+
+
+def _notice_reclaim(status):
+    text = " ".join(str(status or "").split())
+    match = re.search(r"已确认回收\s*(\d+)\s*个", text)
+    if "暂停" in text:
+        return _notice_fit(f"暂停·回收{match.group(1)}个" if match else "已暂停", 8)
+    if "库存读取失败" in text:
+        return _notice_fit(f"回收{match.group(1)}个·重试" if match else "读取失败", 8)
+    if match:
+        return _notice_fit(f"已回收 {match.group(1)} 个", 8)
+    if "库存检查" in text:
+        return "检查中"
+    if "未启用" in text:
+        return "未启用"
+    return _notice_fit(text, 8)
+
+
+def _notice_mail(status):
+    text = " ".join(str(status or "").split())
+    match = re.search(r"已确认清理\s*(\d+)\s*封", text)
+    if match:
+        return f"已清理 {match.group(1)} 封"
+    if "未启用" in text:
+        return "未启用"
+    if "已跳过" in text:
+        return "已跳过"
+    if "未执行" in text:
+        return "未执行"
+    if "未能确认" in text or "异常" in text:
+        return "异常"
+    return _notice_fit(text, 8)
+
+
+def _notice_hits(hits):
+    """大奖奖品行：优先完整展示，过长时压缩名称并保留数量；返回(行, 是否截断)。"""
+    items = [(" ".join(str(name).split()), f"×{number}") for name, number in hits]
+    full = "、".join(name + suffix for name, suffix in items)
+    if _notice_len("🏆 " + full) <= NOTICE_WIDTH:
+        return "🏆 " + full, False
+    compact = "、".join(name.replace(" ", "") + suffix for name, suffix in items)
+    if _notice_len("🏆" + compact) <= NOTICE_WIDTH:
+        return "🏆" + compact, False
+    if len(items) == 1:
+        name, suffix = items[0]
+        room = max(1, NOTICE_WIDTH - _notice_len("🏆 ") - _notice_len(suffix))
+        return f"🏆 {_notice_fit(name, room)}{suffix}", True
+    suffix = f"等{len(items)}项"
+    room = max(1, NOTICE_WIDTH - _notice_len("🏆 ") - _notice_len(suffix))
+    return f"🏆 {_notice_fit(items[0][0], room)}{suffix}", True
+
+
+def _notice_amount(value, unit):
+    text = format_magic(value)
+    return f"{text} {unit}"
+
+
+def _notice_single(icon, label, value, unit=""):
+    """大奖前五行用：尽量压成一行，依次去掉单位空格、千分位和标签。"""
+    value = " ".join(str(value).split())
+    compact = value.replace(",", "")
+    suffix = f" {unit}" if unit else ""
+    candidates = [
+        f"{icon} {label}：{value}{suffix}",
+        f"{icon} {label}：{compact}{suffix}",
+        f"{icon} {label}：{compact}{unit}",
+        f"{icon} {label}{compact}{unit}",
+    ] if label else []
+    candidates += [
+        f"{icon} {compact}{unit}",
+        f"{icon}{compact}{unit}",
+        f"{icon} {compact}",
+        f"{icon}{compact}",
+    ]
+    for candidate in candidates:
+        if candidate and _notice_len(candidate) <= NOTICE_WIDTH:
+            return candidate
+    return _notice_fit(candidates[0], NOTICE_WIDTH)
+
+
 def network_error_kind(error):
     name = type(error).__name__
     code = getattr(error, "code", None)
@@ -788,7 +937,7 @@ class BaoziLottery(_PluginBase):
     plugin_name = "包子幸运大转盘·焕新版"
     plugin_desc = "包子幸运大转盘焕新版：Vue 四页工作台，奶油暖橙配色与毛玻璃质感；单抽/官方十连、稳定发送间隔、余额超时只读恢复、魔力护栏、奖品统计、通知与中奖站内信清理；可选自动回收临时邀请（测试功能，默认关闭）。抽奖消耗站点魔力。"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/baozilottery.png"
-    plugin_version = "3.1.4"
+    plugin_version = "3.1.5"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "baozilottery_"
@@ -906,6 +1055,16 @@ class BaoziLottery(_PluginBase):
                             self._settle_reclaim({**reclaim_pending, "reclaim_count": 0,
                                                   "reclaim_magic": 0, "reclaim_unconfirmed": 1,
                                                   "outcome": "用户已核对，历史收入不补算"})
+                        history = self._stored("unknown_history", [])
+                        stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+                        updated = [
+                            {**item, "handled": True, "handled_at": item.get("handled_at") or stamp}
+                            if isinstance(item, dict) and not item.get("handled")
+                            else item
+                            for item in history
+                        ]
+                        if updated != history:
+                            self._write("unknown_history", updated)
                         self._write("unknown_mail_guard", False)
                         logger.info("包子未知结果已由用户确认核对；后续中奖邮件清理仍按自动清理设置执行，历史记录仍保留")
                 if config.get("onlyonce") and not config.get("stop_current"):
@@ -1263,15 +1422,41 @@ class BaoziLottery(_PluginBase):
             statistics["last_sequence"] = max(statistics["last_sequence"], sequence)
         return statistics
 
+    @staticmethod
+    def _unknown_identity(entry):
+        if not isinstance(entry, dict):
+            return entry
+        return {key: value for key, value in entry.items() if key not in ("handled", "handled_at")}
+
     def _archive_pending(self):
         pending = self.get_data("pending")
         if pending:
             self._write("unknown_mail_guard", True)
             unknown = self._stored("unknown_history", [])
-            if pending not in unknown:
+            if self._unknown_identity(pending) not in [self._unknown_identity(item) for item in unknown]:
                 self._write("unknown_history", [*unknown, pending][-200:])
             self._write("pending", None)
         return pending
+
+    def _mark_unknown_handled(self):
+        """历史未知结果已在通知中提示一次，自动标记已处理，后续不再重复提示。"""
+        try:
+            history = self._stored("unknown_history", [])
+            stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+            changed = False
+            updated = []
+            for item in history:
+                if isinstance(item, dict) and not item.get("handled"):
+                    updated.append({**item, "handled": True, "handled_at": stamp})
+                    changed = True
+                else:
+                    updated.append(item)
+            if changed:
+                self._write("unknown_history", updated)
+            if self.get_data("unknown_mail_guard") is not False:
+                self._write("unknown_mail_guard", False)
+        except Exception as exc:
+            logger.warning("包子历史未知结果标记已处理失败：%s", type(exc).__name__)
 
     def _archive_unknown_continue(self):
         """
@@ -1289,9 +1474,10 @@ class BaoziLottery(_PluginBase):
 
     def _unknown_mail_guard(self):
         guard = self.get_data("unknown_mail_guard")
-        return (
-            bool(self._stored("unknown_history", [])) if guard is None else bool(guard)
-        )
+        if guard is True:
+            return True
+        history = self._stored("unknown_history", [])
+        return any(not (isinstance(item, dict) and item.get("handled")) for item in history)
 
     @staticmethod
     def _retry_after_seconds(response):
@@ -1548,9 +1734,11 @@ class BaoziLottery(_PluginBase):
         if enabled and not self._skip_optional_network():
             try:
                 self.post_message(mtype=NotificationType.Plugin, title=title,
-                                  text="\n".join([f"🕒 {datetime.now().astimezone():%Y-%m-%d %H:%M:%S}", *lines]))
+                                  text="\n".join([_notice_time(), *lines]))
+                return True
             except Exception as exc:
                 logger.warning("包子抽奖通知发送失败", exc_info=_safe_exception_info(exc))
+        return False
 
     def _skip_optional_network(self):
         """服务停止或普通配置替换时停止辅助联网；手动停止仍保留清信。"""
@@ -2032,24 +2220,34 @@ class BaoziLottery(_PluginBase):
                     except (RuntimeError, *_REQUEST_ERRORS) as exc:
                         logger.warning("包子抽奖通知余额读取失败：%s", type(exc).__name__)
                 if report_due:
-                    trophy = [f"• {name} ×{n}" for name, n in summary.items()]
-                    self._notify_result("🥟 手气正好 · 运行状态",
-                                        [f"🔥 已抽：{completed} 次，手感正热",
-                                         f"💰 当前余额：{notification_balance} 魔力",
-                                         f"📨 临时邀请回收：{reclaim_status}",
-                                         "🎁 本轮战利品：",
-                                         *(trophy or ["• 还在攒运气…下一把见"])])
+                    trophy = [_notice_item(name, n) for name, n in summary.items()]
+                    balance_value = (f"{notification_balance} 魔力"
+                                     if notification_balance != "获取失败" else "获取失败")
+                    self._notify_result(
+                        "🥟 包子抽奖·运行播报",
+                        [*_notice_field("🔥", "已抽", f"{completed} 次"),
+                         *_notice_field("💰", "余额", balance_value),
+                         *_notice_field("♻️", "回收", _notice_reclaim(reclaim_status)),
+                         "🎁 战利品",
+                         *(trophy or ["• 暂无奖品"])],
+                    )
                 logger.info("包子抽奖确认：%s/%s 次，本笔奖品=%s，本笔消耗=%s，本笔获魔力=%s，累计消耗=%s，累计获魔力=%s，邀请回收=%s",
                             completed, progress_target,
                             "、".join(f"{name}×{n}" for name, n in prizes),
                             count * cost, format_magic(magic), format_magic(spent), format_magic(won), reclaim_status)
                 if hits:
-                    self._notify_result("🎉 欧气爆棚 · 命中大奖！",
-                                        ["🏆 恭喜抽中：" + "、".join(f"{name} ×{number}" for name, number in hits),
-                                         f"🎲 本轮已抽：{completed} 次",
-                                         f"💰 当前余额：{notification_balance} 魔力", "",
-                                         "🛑 见好就收，已替你停下本轮。" if self._grand_stop else
-                                         "✨ 别急着走，好运还在路上。"])
+                    hits_line, clipped = _notice_hits(hits)
+                    jackpot_lines = [
+                        hits_line,
+                        _notice_single("🎲", "已抽", f"{completed} 次"),
+                        _notice_single("💰", "余额", notification_balance, "魔力"),
+                        "",
+                        "🛑 已按设置停止" if self._grand_stop else "🎲 继续抽奖",
+                    ]
+                    if clipped:
+                        jackpot_lines += ["", "🎁 完整奖品",
+                                          *[_notice_item(name, number) for name, number in hits]]
+                    self._notify_result("🎉 欧气爆棚·命中大奖！", jackpot_lines)
                     if self._grand_stop:
                         success = True
                         reason = "命中大奖，已按设置停止"
@@ -2129,43 +2327,62 @@ class BaoziLottery(_PluginBase):
                     final_balance,
                     bool(pending),
                 )
-                verdict = ("🎉 这一轮，包子挺争气！" if round_earned >= spent
-                           else "🌙 这一轮先攒欧气，下一把翻盘")
+                round_pnl = round_earned - spent
+                balance_value = (f"{final_balance} 魔力"
+                                 if final_balance != "获取失败" else "获取失败")
                 lines = [
-                    verdict,
-                    "",
-                    f"🎲 完成次数：{completed}",
-                    f"💸 本轮消耗：{format_magic(spent)} 魔力",
-                    f"💰 当前余额：{final_balance} 魔力",
-                    f"💰 抽奖获得：{format_magic(won)} 魔力；确认回收：{format_magic(reclaim_magic)} 魔力",
-                    f"{'🟢' if round_earned >= spent else '🔴'} 本轮盈亏：{'+' if round_earned >= spent else ''}{format_magic(round_earned - spent)} 魔力",
-                    f"⏹️ {reason}",
-                    f"📨 临时邀请回收：{reclaim_status}",
-                    f"✉️ 中奖站内信清理：{mail_status}",
+                    *_notice_field("🎲", "完成", f"{completed} 次"),
+                    *_notice_field("💸", "消耗", f"{format_magic(spent)} 魔力"),
+                    *_notice_field("💰", "余额", balance_value),
+                    *_notice_field("🎁", "获得", f"{format_magic(won)} 魔力"),
                 ]
+                if reclaim_status == "未启用":
+                    lines += _notice_field("♻️", "回收", "未启用")
+                else:
+                    if reclaim_magic:
+                        lines += _notice_field("♻️", "回收额", f"{format_magic(reclaim_magic)} 魔力")
+                    lines += _notice_field("♻️", "回收", _notice_reclaim(reclaim_status))
+                lines += _notice_field(
+                    "🟢" if round_pnl >= 0 else "🔴",
+                    "盈亏",
+                    f"{'+' if round_pnl >= 0 else ''}{format_magic(round_pnl)} 魔力",
+                )
+                lines.append(f"⏹️ {_notice_reason(reason)}")
+                lines += _notice_field("✉️", "清信", _notice_mail(mail_status))
                 if checked_balance is None and last_balance is not None:
-                    lines.append(f"ℹ️ 余额非实时：{format_magic(last_balance)} 魔力（最近成功读取）")
+                    lines.append("ℹ️ 余额非实时")
+                    lines.append(_notice_fit(f"{format_magic(last_balance)} 魔力"))
                 if unknown_mail_guard:
-                    lines.append("⚠️ 历史未知结果待核对；中奖邮件仍按设置清理，核对后到设置页确认一次。")
+                    lines.append("⚠️ 历史未知结果待核对")
                 if pending:
-                    lines.append("⚠️ 有 1 笔待核对：以下统计只含已确认结果。")
+                    lines.append("⚠️ 有1笔待核对")
+                    lines.append("以下仅计已确认")
                     if isinstance(pending, dict):
                         pending_count, pending_cost = pending.get("count"), pending.get("cost")
                         if (type(pending_count) is int and type(pending_cost) is int and
                                 pending_count > 0 and pending_cost > 0):
-                            lines.append(f"• 待核对 {pending_count} 次，标称 {format_magic(pending_count * pending_cost)} 魔力")
+                            lines.append(_notice_fit(f"• 待核对 {pending_count} 次"))
+                            lines.append(_notice_fit(
+                                f"• 标称 {format_magic(pending_count * pending_cost)} 魔力"
+                            ))
                         before_balance = pending.get("balance")
                         if (isinstance(before_balance, (int, float)) and
                                 Decimal(str(before_balance)).is_finite()):
-                            lines.append(f"• 请求前余额 {format_magic(before_balance)} 魔力")
+                            lines.append(_notice_fit(
+                                f"• 请求前 {format_magic(before_balance)} 魔力"
+                            ))
                             if checked_balance is not None:
                                 change = "无变化" if checked_balance == before_balance else "有变化"
-                                lines.append(f"• 余额复核：{change}（余额不能单独证明成败，请核对站点）")
-                lines += ["", "🎁 战利品："]
-                lines += [f"• {name} ×{n}" for name, n in summary.items()] or ["• 这次空手，下一轮再战"]
+                                lines.append(f"• 余额{change}")
+                                lines.append("余额仅作线索")
+                lines.append("🎁 战利品")
+                lines += [_notice_item(name, n) for name, n in summary.items()] or ["• 暂无奖品"]
                 self._phase = "notification"
+                notified = False
                 if not self._skip_optional_network():
-                    self._notify_result("✨ 包子抽奖 · 本轮抽奖结束", lines, enabled=notify)
+                    notified = self._notify_result("🥟 包子抽奖·本轮结束", lines, enabled=notify)
+                if unknown_mail_guard and notified:
+                    self._mark_unknown_handled()
             finally:
                 self._phase = "close"
                 if session:

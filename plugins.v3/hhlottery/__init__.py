@@ -27,6 +27,107 @@ from .helpers import _load_site_oper, _number, _short_domain
 from .recovery import _JournalWriteError, _LotteryRecovery
 
 
+NOTICE_WIDTH = 14
+
+
+def _notice_len(text):
+    """通知行宽：BMP 字符计 1，补充平面 emoji 计 2（与浏览器字符串长度一致）。"""
+    return sum(2 if ord(ch) > 0xFFFF else 1 for ch in str(text))
+
+
+def _notice_fit(text, limit=NOTICE_WIDTH):
+    value = " ".join(str(text or "").split())
+    if _notice_len(value) <= limit:
+        return value
+    out = ""
+    for ch in value:
+        if _notice_len(out + ch) > max(0, limit - 1):
+            break
+        out += ch
+    return out + "…"
+
+
+def _notice_time():
+    return datetime.now(timezone.utc).astimezone().strftime("🕒 %m-%d %H:%M")
+
+
+def _notice_field(icon, label, value):
+    """单行放得下就一行，否则标签一行、数值一行；保证每行不超过 14 字宽。"""
+    value = " ".join(str(value).split())
+    for candidate in (f"{icon} {label}：{value}", f"{icon} {label} {value}"):
+        if _notice_len(candidate) <= NOTICE_WIDTH:
+            return [candidate]
+    compact = value.replace(",", "")
+    for candidate in (f"{icon} {label}：{compact}", f"{icon} {label} {compact}"):
+        if _notice_len(candidate) <= NOTICE_WIDTH:
+            return [candidate]
+    tail = value if _notice_len(value) <= NOTICE_WIDTH else _notice_fit(value)
+    return [f"{icon} {label}", tail]
+
+
+def _notice_single(icon, label, value, unit=""):
+    """大奖前五行用：尽量压成一行，依次去掉单位空格、千分位和标签。"""
+    value = " ".join(str(value).split())
+    compact = value.replace(",", "")
+    suffix = f" {unit}" if unit else ""
+    candidates = [
+        f"{icon} {label}：{value}{suffix}",
+        f"{icon} {label}：{compact}{suffix}",
+        f"{icon} {label}：{compact}{unit}",
+        f"{icon} {label}{compact}{unit}",
+    ] if label else []
+    candidates += [
+        f"{icon} {compact}{unit}",
+        f"{icon}{compact}{unit}",
+        f"{icon} {compact}",
+        f"{icon}{compact}",
+    ]
+    for candidate in candidates:
+        if candidate and _notice_len(candidate) <= NOTICE_WIDTH:
+            return candidate
+    return _notice_fit(candidates[0], NOTICE_WIDTH)
+
+
+def _notice_item(name, count):
+    """奖品行：长名称先单独一行，数量缩进一行，保留完整名称与数量。"""
+    name = " ".join(str(name or "").split())
+    suffix = f" ×{count}"
+    if _notice_len("• " + name + suffix) <= NOTICE_WIDTH:
+        return f"• {name}{suffix}"
+    if _notice_len("• " + name) <= NOTICE_WIDTH:
+        return f"• {name}\n  ×{count}"
+    return f"• {_notice_fit(name, NOTICE_WIDTH - 2)}\n  ×{count}"
+
+
+def _notice_group(icon, label, count):
+    name = f"{icon} {label}"
+    suffix = f" ×{count}"
+    if _notice_len(name + suffix) <= NOTICE_WIDTH:
+        return name + suffix
+    return f"{_notice_fit(name, NOTICE_WIDTH - _notice_len(suffix))}{suffix}"
+
+
+def _notice_reason(reason):
+    """停止原因压缩到 11 字，保留可核对的关键事实。"""
+    text = " ".join(str(reason or "已完成").split())
+    replacements = (
+        ("命中大奖后停止", "大奖后停止"),
+        ("命中大奖：", "大奖："),
+        ("达到最大抽奖次数", "达到上限"),
+        ("达到本轮安全上限", "达到上限"),
+        ("用户手动停止", "手动停止"),
+        ("配置重载", "配置变更"),
+        ("配置已变更", "配置变更"),
+        ("插件服务停止", "服务停止"),
+        ("保留憨豆或余额不足", "余额不足"),
+        ("已完成", "完成"),
+    )
+    for old, new in replacements:
+        if old in text:
+            return _notice_fit(new, NOTICE_WIDTH - 3)
+    return _notice_fit(text, NOTICE_WIDTH - 3)
+
+
 class HHLottery(_LotteryRecovery, _PluginBase):
     """
     HHCLUB幸运大转盘·焕新版
@@ -36,7 +137,7 @@ class HHLottery(_LotteryRecovery, _PluginBase):
     plugin_name = "HHCLUB幸运大转盘·焕新版"
     plugin_desc = "HHCLUB 幸运大转盘焕新版 · 抽奖、通知、统计一站打理 · 大奖即时播报、站内信自动清理、Cron 定时运行 · 盈亏统计、奖品总览与命中明细（含占比饼图） · 或者使用我的油猴脚本：HHCLUB 自动抽奖 · 庆典版 https://greasyfork.org/zh-CN/scripts/591722"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/hhlotteryv3.png"
-    plugin_version = "3.0.3"
+    plugin_version = "3.0.4"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "hhlottery_"
@@ -1425,10 +1526,8 @@ class HHLottery(_LotteryRecovery, _PluginBase):
             stop_reason = f"❌ 取不到 Cookie：{cookie_note}"
             logger.error(stop_reason)
             self._notify_safely(
-                "🔑 门还没开，我进不去",
-                f"{stop_reason}\n\n"
-                "先别急，这不是你的错，只是凭据没拿到。\n"
-                "去「任务设置 → 站点设置」补一下 Cookie，我马上就能上场。",
+                "🔑 HHCLUB·缺少凭据",
+                "❌ 取不到 Cookie\n去设置补充 Cookie",
             )
             self._set_state_error(stop_reason)
             return
@@ -1476,10 +1575,8 @@ class HHLottery(_LotteryRecovery, _PluginBase):
                 stop_reason = f"无法安全解析余额或单次消耗（余额={balance!r}，单次消耗={cost_per_draw!r}），为避免误抽已停止"
                 logger.error(stop_reason)
                 self._notify_safely(
-                    "🧮 账没算明白，我选择先收手",
-                    f"{stop_reason}\n\n"
-                    "看不懂余额的时候硬抽，才是真的亏。\n"
-                    "这一轮我没有花掉任何憨豆，你安心。",
+                    "🧮 HHCLUB·余额异常",
+                    "❌ 余额或消耗异常\n已停止，未消耗憨豆",
                 )
                 self._set_state_error(stop_reason)
                 return
@@ -1892,11 +1989,11 @@ class HHLottery(_LotteryRecovery, _PluginBase):
                     balance,
                     stop_reason,
                 )
-                self._notify_safely("🎡 本轮转盘落幕，战报奉上", summary)
+                self._notify_safely("🎡 HHCLUB·本轮结束", summary)
                 overview = self._auxiliary(
                     "总览汇总计算", self._build_overview_summary, round_stats, balance
                 )
-                self._notify_safely("📊 你的抽奖小金库 · 账本已更新", overview)
+                self._notify_safely("📊 HHCLUB·账本汇总", overview)
 
         except _JournalWriteError as e:
             stop_reason = str(e)
@@ -1906,10 +2003,12 @@ class HHLottery(_LotteryRecovery, _PluginBase):
             logger.exception("HHCLUB 抽奖任务异常")
             self._set_state_error("抽奖任务异常停止")
             self._notify_safely(
-                "🛟 转盘打了个嗝，我先帮你踩住刹车",
-                f"这次没能跑完，原因如下：\n{e}\n\n"
-                "别担心，已经安全停下，没有多花一颗憨豆。\n"
-                "稍后我会自动再试，你也可以点一下「立即执行」叫我回来。",
+                "⚠️ HHCLUB·任务异常",
+                "\n".join([
+                    "⚠️ 已安全停止",
+                    "未多花憨豆",
+                    f"原因：{_notice_fit(str(e), 11)}",
+                ]),
             )
         finally:
             if getattr(self, "_journal_round_id", None):
@@ -2486,15 +2585,12 @@ class HHLottery(_LotteryRecovery, _PluginBase):
     # ======================== 通知 ========================
 
     def _format_notification(self, title: str, body: str) -> str:
-        """
-        统一通知格式：时间戳 + 标题 + 正文
-        """
-        ts = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        """统一通知格式：紧凑时间行 + 正文；标题由 post_message title 承载。"""
+        lines = [_notice_time()]
         body = (body or "").strip()
-        header = f"🕒 {ts}\n{title}"
         if body:
-            return f"{header}\n\n{body}\n\n—— 来自一直替你守着转盘的我 💛"
-        return f"{header}\n\n—— 来自一直替你守着转盘的我 💛"
+            lines.extend(body.splitlines())
+        return "\n".join(lines)
 
     def _send_jackpot_notification(
         self, prize_text: str, draw_count: int, balance: int | None
@@ -2503,29 +2599,39 @@ class HHLottery(_LotteryRecovery, _PluginBase):
         if not self._notify:
             return
 
-        ts = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
         prize = " ".join(prize_text.split())
-        balance_text = f"{balance:,}" if balance is not None else "获取失败"
+        base = f"{prize} ×1"
+        prize_line = f"🏆 {base}"
+        if _notice_len(prize_line) > NOTICE_WIDTH:
+            compact = f"🏆{base.replace(' ', '')}"
+            if _notice_len(compact) <= NOTICE_WIDTH:
+                prize_line = compact
+            else:
+                room = max(1, NOTICE_WIDTH - _notice_len("🏆 ") - _notice_len("×1"))
+                prize_line = f"🏆 {_notice_fit(prize, room)}×1"
         if self._gambler_mode:
-            action = "🎲 赌徒模式已开启，命中大奖后继续抽奖。"
+            action = "🎲 赌徒模式·继续"
         elif self._grand_stop:
-            action = "🛑 已按大奖止损设置停止本轮，带上这份好运收工。"
+            action = "🛑 已按设置停止"
         else:
-            action = "🎲 大奖止损未开启，继续本轮抽奖。"
+            action = "🎲 未止损·继续"
+        balance_text = f"{balance:,}" if balance is not None else "获取失败"
         self.post_message(
             mtype=MessageType.Plugin,
-            title="🎊 HHCLUB · 命中大奖！",
-            text=(
-                f"🕒 {ts}\n"
-                f"🏆 恭喜抽中：{prize} ×1\n"
-                f"🎲 本轮已抽：{draw_count} 次\n"
-                f"💰 当前余额：{balance_text} 憨豆\n\n"
-                "🌟 这一刻值得截图留念，答应我一定要炫一下好吗！\n"
-                f"{action}"
+            title="🎊 HHCLUB·命中大奖",
+            text="\n".join(
+                [
+                    _notice_time(),
+                    prize_line,
+                    _notice_single("🎲", "已抽", f"{draw_count} 次"),
+                    _notice_single("💰", "余额", balance_text, "憨豆"),
+                    "",
+                    action,
+                ]
             ),
         )
 
-    def _send_notification(self, message: str):
+    def _send_notification(self, message: str, title: str = "🎡 HHCLUB·通知"):
         """
         通过 MoviePilot 通知系统发送消息（Telegram/微信/飞书等）
         """
@@ -2535,7 +2641,7 @@ class HHLottery(_LotteryRecovery, _PluginBase):
         try:
             self.post_message(
                 mtype=MessageType.Plugin,
-                title="🎡 HHCLUB幸运大转盘·焕新版",
+                title=title,
                 text=message,
             )
         except Exception:
@@ -2550,7 +2656,6 @@ class HHLottery(_LotteryRecovery, _PluginBase):
         if not self._notify:
             return
 
-        # 按分组汇总（与统计页一致）
         group_defs = [
             ("beans", "🫘", "憨豆"),
             ("upload", "📤", "上传量"),
@@ -2569,12 +2674,10 @@ class HHLottery(_LotteryRecovery, _PluginBase):
             key = ptype if ptype in group_counts else "beans"
             group_counts[key] += int(e.get("count", 0) or 0)
 
-        now = time.strftime("%Y-%m-%d %H:%M:%S")
         lines = [
-            f"🕒 {now}",
-            f"📡 转盘进行中 · 第 {total_draw:,} 抽 📡",
-            "🟢 一切正常，我在盯着，你安心去忙自己的事",
-            f"🏆 最近 {interval} 抽的战利品：",
+            _notice_time(),
+            *_notice_field("🎲", "已抽", f"{total_draw:,} 次"),
+            f"🎁 最近 {interval} 抽",
         ]
         total_wins = 0
         for key, icon, label in group_defs:
@@ -2582,15 +2685,10 @@ class HHLottery(_LotteryRecovery, _PluginBase):
             if cnt <= 0:
                 continue
             total_wins += cnt
-            lines.append(f"{icon} {label} × {cnt} 次")
+            lines.append(_notice_group(icon, label, cnt))
         if total_wins == 0:
-            lines.append("• 这一段还没开张，但手感正在路上")
-        lines.append("")
-        lines.append(
-            f"🎯 这 {interval} 抽里收获 {total_wins} 次小确幸，"
-            "下一页转盘说不定就翻到 VIP，我第一时间喊你 🔔"
-        )
-        self._send_notification("\n".join(lines))
+            lines.append("• 暂无奖品")
+        self._send_notification("\n".join(lines), "🎡 HHCLUB·运行播报")
 
     def _build_summary(
         self,
@@ -2603,34 +2701,20 @@ class HHLottery(_LotteryRecovery, _PluginBase):
         """
         pnl = round_stats.get("earned", 0) - round_stats.get("cost", 0)
         count = round_stats["count"]
-
-        if pnl > 0:
-            verdict = "🟢 本轮盈亏：+" + f"{pnl:,} 憨豆"
-            cheer = "这一轮是赚的。运气来了挡都挡不住，收手也是一种智慧 ✨"
-        elif pnl == 0:
-            verdict = "⚪ 本轮盈亏：±0 憨豆"
-            cheer = "不赚不亏，和转盘打了个平手。稳，就是赢 🛡️"
-        else:
-            verdict = "🔴 本轮盈亏：" + f"{pnl:,} 憨豆"
-            cheer = (
-                "这一轮是亏的。别往心里放，抽奖本来就是概率游戏，"
-                "账我替你记着，下一次风向会转 🌱"
-            )
-
+        icon = "🟢" if pnl > 0 else ("⚪" if pnl == 0 else "🔴")
+        signed = f"{pnl:+,}" if pnl else "0"
         lines = [
-            f"🎲 本轮抽完 {count:,} 次，我都替你盯着呢",
-            f"💸 这一轮花掉：{round_stats['cost']:,} 憨豆",
-            f"🫘 现在余额：{final_balance:,} 憨豆",
-            verdict,
+            *_notice_field("🎲", "抽完", f"{count:,} 次"),
+            *_notice_field("💸", "消耗", f"{round_stats['cost']:,} 憨豆"),
+            *_notice_field("🫘", "余额", f"{final_balance:,} 憨豆"),
+            *_notice_field(icon, "盈亏", f"{signed} 憨豆"),
         ]
-
         if stop_reason:
-            lines.append(f"⏹️ 结束原因：{stop_reason}")
+            lines.append(f"⏹️ {_notice_reason(stop_reason)}")
 
         prize_detail = round_stats.get("prize_detail", {})
+        lines.append("🎁 收获")
         if prize_detail:
-            lines.append("")
-            lines.append("🎁 这一轮的收获：")
 
             def _count_of(v) -> int:
                 return (
@@ -2640,20 +2724,14 @@ class HHLottery(_LotteryRecovery, _PluginBase):
             for name, val in sorted(
                 prize_detail.items(), key=lambda x: -_count_of(x[1])
             ):
-                lines.append(f"• {name} × {_count_of(val):,}")
-            lines.append("")
-            lines.append("奖品不论大小，能被抽到就是缘分 🍀")
+                lines.append(_notice_item(name, _count_of(val)))
         else:
-            lines.append("")
-            lines.append("🎁 这一轮没抱回奖品，但转盘已经记下你的耐心了")
-
-        lines.append("")
-        lines.append(cheer)
+            lines.append("• 暂无奖品")
         return "\n".join(lines).strip()
 
     def _build_overview_summary(self, round_stats: dict, final_balance: int) -> str:
         """
-        构建历史+今日汇总消息（A 版：今日在前，历史在后）
+        构建今日与累计汇总消息
         """
         data = self._load_data()
         stats = data.get("stats", {})
@@ -2663,8 +2741,6 @@ class HHLottery(_LotteryRecovery, _PluginBase):
         today_records = [
             r for r in round_records if str(r.get("time") or "")[:10] == today
         ]
-
-        today_prizes: Counter[str] = Counter()
         today_pnl = 0
         today_cost = 0
         today_count = 0
@@ -2672,23 +2748,6 @@ class HHLottery(_LotteryRecovery, _PluginBase):
             today_pnl += r.get("pnl", 0)
             today_cost += r.get("cost", 0)
             today_count += r.get("count", 0)
-            for name, val in (r.get("prizes") or {}).items():
-                cnt = (
-                    int(val.get("count", 0) or 0)
-                    if isinstance(val, dict)
-                    else int(val or 0)
-                )
-                today_prizes[name] += cnt
-
-        overall_prizes: Counter[str] = Counter()
-        for r in round_records:
-            for name, val in (r.get("prizes") or {}).items():
-                cnt = (
-                    int(val.get("count", 0) or 0)
-                    if isinstance(val, dict)
-                    else int(val or 0)
-                )
-                overall_prizes[name] += cnt
 
         total_count = stats.get("total_count", 0)
         total_cost = stats.get("total_cost", 0)
@@ -2696,49 +2755,24 @@ class HHLottery(_LotteryRecovery, _PluginBase):
         total_earned = stats.get("total_earned", 0)
         total_pnl = total_earned - total_cost
 
-        lines = []
-        lines.append("📅 今日战绩")
-        lines.append(f"🗓️ 今天陪转盘聊了 {len(today_records):,} 轮")
-        lines.append(f"🎲 一共转了 {today_count:,} 次")
-        lines.append(f"💸 今日投入：{today_cost:,} 憨豆")
-        today_pnl_icon = "🟢" if today_pnl >= 0 else "🔴"
-        lines.append(f"{today_pnl_icon} 今日盈亏：{today_pnl:+,} 憨豆")
-
-        if today_prizes:
-            lines.append("")
-            lines.append("📅 今天抱回家的：")
-            for name, cnt in sorted(today_prizes.items(), key=lambda x: -x[1]):
-                lines.append(f"• {name} × {cnt}")
-
-        lines.append("")
-        lines.append("━━━━━━━━━━━━━━")
-        lines.append("")
-        lines.append("📚 一路走来的总账")
-        lines.append(f"🧾 累计轮次：{len(round_records):,}")
-        lines.append(f"🎲 累计抽奖：{total_count:,}")
-        lines.append(f"💰 累计投入：{total_cost:,} 憨豆")
-        history_pnl_icon = "🟢" if total_pnl >= 0 else "🔴"
-        lines.append(f"{history_pnl_icon} 累计盈亏：{total_pnl:+,} 憨豆")
-        lines.append(f"🏆 累计中奖：{total_wins:,}")
-        lines.append(f"🫘 当前余额：{final_balance:,} 憨豆")
-
-        if overall_prizes:
-            lines.append("")
-            lines.append("📚 累计奖品收藏：")
-            for name, cnt in sorted(overall_prizes.items(), key=lambda x: -x[1]):
-                lines.append(f"• {name} × {cnt}")
-
-        lines.append("")
-        if total_pnl > 0:
-            lines.append("📈 总账是正的。你不是运气好，你是真的稳。继续保持 👏")
-        elif total_pnl == 0:
-            lines.append("⚖️ 到目前为止刚好不亏不赚。稳住这个节奏，惊喜会来的。")
-        else:
-            lines.append(
-                "🌱 总账暂时是负的，但每一笔我都替你记清了——"
-                "看得清的账，才有翻盘的机会。"
-            )
-
+        lines = [
+            "📅 今日",
+            *_notice_field("🗓️", "轮次", f"{len(today_records):,}"),
+            *_notice_field("🎲", "抽数", f"{today_count:,}"),
+            *_notice_field("💸", "投入", f"{today_cost:,} 憨豆"),
+            *_notice_field(
+                "🟢" if today_pnl >= 0 else "🔴", "盈亏", f"{today_pnl:+,} 憨豆"
+            ),
+            "📚 累计",
+            *_notice_field("🗓️", "轮次", f"{len(round_records):,}"),
+            *_notice_field("🎲", "抽数", f"{total_count:,}"),
+            *_notice_field("💸", "投入", f"{total_cost:,} 憨豆"),
+            *_notice_field(
+                "🟢" if total_pnl >= 0 else "🔴", "盈亏", f"{total_pnl:+,} 憨豆"
+            ),
+            *_notice_field("🏆", "中奖", f"{total_wins:,}"),
+            *_notice_field("🫘", "余额", f"{final_balance:,} 憨豆"),
+        ]
         return "\n".join(lines).strip()
 
     def _safe_int(self, value: Any, default: int = 0) -> int:

@@ -45,6 +45,55 @@ except Exception:
     HAS_CRYPTO = False
 
 
+NOTICE_WIDTH = 14
+
+
+def _notice_len(text):
+    """通知行宽：BMP 字符计 1，补充平面 emoji 计 2（与浏览器字符串长度一致）。"""
+    return sum(2 if ord(ch) > 0xFFFF else 1 for ch in str(text))
+
+
+def _notice_fit(text, limit=NOTICE_WIDTH):
+    value = " ".join(str(text or "").split())
+    if _notice_len(value) <= limit:
+        return value
+    out = ""
+    for ch in value:
+        if _notice_len(out + ch) > max(0, limit - 1):
+            break
+        out += ch
+    return out + "…"
+
+
+def _notice_time():
+    return datetime.now().strftime("🕒 %m-%d %H:%M")
+
+
+def _notice_field(icon, label, value):
+    """单行放得下就一行，否则标签一行、数值一行；保证每行不超过 14 字宽。"""
+    value = " ".join(str(value).split())
+    for candidate in (f"{icon} {label}：{value}", f"{icon} {label} {value}"):
+        if _notice_len(candidate) <= NOTICE_WIDTH:
+            return [candidate]
+    compact = value.replace(",", "")
+    for candidate in (f"{icon} {label}：{compact}", f"{icon} {label} {compact}"):
+        if _notice_len(candidate) <= NOTICE_WIDTH:
+            return [candidate]
+    tail = value if _notice_len(value) <= NOTICE_WIDTH else _notice_fit(value)
+    return [f"{icon} {label}", tail]
+
+
+def _notice_item(name, count):
+    """奖品行：长名称先单独一行，数量缩进一行，保留完整名称与数量。"""
+    name = " ".join(str(name or "").split())
+    suffix = f" ×{count}"
+    if _notice_len("• " + name + suffix) <= NOTICE_WIDTH:
+        return f"• {name}{suffix}"
+    if _notice_len("• " + name) <= NOTICE_WIDTH:
+        return f"• {name}\n  ×{count}"
+    return f"• {_notice_fit(name, NOTICE_WIDTH - 2)}\n  ×{count}"
+
+
 class Dian115Sign(_PluginBase):
     """
     癫影自动签到插件
@@ -54,7 +103,7 @@ class Dian115Sign(_PluginBase):
     plugin_name = "癫影签到·焕新版"
     plugin_desc = "癫影每日自动签到 · 普通签/运气签 · 失败按间隔自动重试 · 签到后可选最大抽奖 · 两页工作台"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/dian115sign.png?v=3.1.0"
-    plugin_version = "3.1.1"
+    plugin_version = "3.1.2"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "dian115sign_"
@@ -125,6 +174,7 @@ class Dian115Sign(_PluginBase):
         self._last_error = ""
         self._wheel_lock = threading.Lock()
         self._wheel_stop = threading.Event()
+        self._manual_stop = threading.Event()
         # 失败重试：同一时刻只跑一个签到任务；延迟重试用独立定时器，不占用调度线程。
         self._sign_lock = threading.Lock()
         self._retry_timer: Optional[threading.Timer] = None
@@ -147,7 +197,9 @@ class Dian115Sign(_PluginBase):
         # 保存配置时宿主会在同一实例上重新初始化：解除停止标记，并记住此前安排的延迟重试。
         resume_at = self._cancel_retry()
         self._wheel_stop.set()
+        self._manual_stop.set()
         self._wheel_stop = threading.Event()
+        self._manual_stop = threading.Event()
         self._stopped = False
         self._account_cache = None
         if config:
@@ -312,6 +364,12 @@ class Dian115Sign(_PluginBase):
                 "auth": "bear",
             },
             {
+                "path": "/stop",
+                "endpoint": self._api_stop,
+                "methods": ["POST"],
+                "auth": "bear",
+            },
+            {
                 "path": "/workbench",
                 "endpoint": self._api_workbench,
                 "methods": ["GET"],
@@ -337,7 +395,20 @@ class Dian115Sign(_PluginBase):
         """停用或重载插件：取消待执行的延迟重试，并拦截之后触发的签到。"""
         self._stopped = True
         self._wheel_stop.set()
+        self._manual_stop.set()
         self._cancel_retry()
+
+    def _api_stop(self) -> Dict[str, Any]:
+        """手动停止当前签到或转盘：中断等待并保留已确认结果。"""
+        if not (self._wheel_lock.locked() or self._sign_lock.locked()):
+            return {"code": 1, "msg": "当前没有运行中的签到或转盘"}
+        self._manual_stop.set()
+        self._wheel_stop.set()
+        active_event = getattr(self, "_active_wheel_stop", None)
+        if active_event is not None:
+            active_event.set()
+        self._cancel_retry()
+        return {"code": 0, "msg": "已请求停止当前抽奖；已确认结果仍会保留"}
 
     def _api_signin(self) -> Dict[str, Any]:
         """API：立即签到（单次尝试，不安排重试）"""
@@ -421,6 +492,13 @@ class Dian115Sign(_PluginBase):
         marker_fields = ("date", "status", "error", "uncertain", "blocked", "rejected", "used_before",
                          "points_before", "reserved_used", "budget_before", "cost")
         last = read("dian115_wheel_last")
+        pending_history = read("dian115_wheel_pending_history")
+        if isinstance(pending_history, list):
+            # 已提示并自动标记的历史记录不再作为待核对提示展示。
+            pending_history = [
+                item for item in pending_history
+                if not (isinstance(item, dict) and item.get("handled") is True)
+            ]
         snapshot = {
             "records": records,
             "account": account,
@@ -436,7 +514,7 @@ class Dian115Sign(_PluginBase):
             "wheel": {
                 "records": rows(read("dian115_wheel_records"), ("date", "cost", "label", "points", "vip_days")),
                 "last": fields(last, marker_fields) if last is not None else None,
-                "pending_history": rows(read("dian115_wheel_pending_history"), marker_fields),
+                "pending_history": rows(pending_history, marker_fields),
             },
         }
         if errors:
@@ -1002,7 +1080,8 @@ class Dian115Sign(_PluginBase):
         if method == "POST" and datetime.now().strftime("%Y-%m-%d") != request_date:
             raise RuntimeError("日期已切换，付费请求未发送；待核对标记保留")
         try:
-            response = client.request(method, self.BASE_URL + path, headers=headers, timeout=15)
+            response = client.request(method, self.BASE_URL + path, headers=headers,
+                                      timeout=60 if method == "POST" else 15)
         except Exception as exc:
             raise RuntimeError(f"{method} 请求结果不明：{type(exc).__name__}" if method == "POST"
                                else f"GET 请求失败：{type(exc).__name__}") from None
@@ -1031,7 +1110,8 @@ class Dian115Sign(_PluginBase):
 
     def _wheel_wait(self, seconds):
         event = getattr(self, "_active_wheel_stop", None) or self._wheel_stop
-        if self._stopped or event.wait(max(0, seconds)):
+        manual_stop = getattr(self, "_manual_stop", None)
+        if self._stopped or (manual_stop is not None and manual_stop.is_set()) or event.wait(max(0, seconds)):
             raise RuntimeError("已停止抽奖，取消恢复等待")
 
     def _wheel_read(self, path, fallback=None):
@@ -1109,6 +1189,38 @@ class Dian115Sign(_PluginBase):
                 check.get("status") != "限流已核对" or check.get("uncertain") is not False):
             raise RuntimeError("限流核对记录保存失败，停止自动抽奖")
 
+    @staticmethod
+    def _pending_entry_identity(entry: dict) -> dict:
+        """忽略已处理标记后的记录身份，用于重启幂等比较。"""
+        return {key: value for key, value in entry.items() if key not in ("handled", "handled_at")}
+
+    def _mark_wheel_pending_handled(self, entries: list) -> None:
+        """历史待核对已在通知中提示一次，自动标记已处理，后续不再重复提示。"""
+        if not entries:
+            return
+        try:
+            history = self.get_data("dian115_wheel_pending_history")
+            if not isinstance(history, list):
+                return
+            targets = [self._pending_entry_identity(item) for item in entries if isinstance(item, dict)]
+            stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            changed = False
+            updated = []
+            for item in history:
+                if (isinstance(item, dict) and not item.get("handled")
+                        and self._pending_entry_identity(item) in targets):
+                    updated.append({**item, "handled": True, "handled_at": stamp})
+                    changed = True
+                else:
+                    updated.append(item)
+            if not changed:
+                return
+            self.save_data("dian115_wheel_pending_history", updated)
+            if self.get_data("dian115_wheel_pending_history") != updated:
+                logger.warning("癫影历史待核对标记已处理回读不一致")
+        except Exception as exc:
+            logger.warning(f"癫影历史待核对标记已处理失败：{type(exc).__name__}")
+
     def _wheel_defer_pending(self, marker: dict):
         """保留未知结果，并为它预留一次额度；不将未知请求当成成功或重新发送。"""
         today = datetime.now().strftime("%Y-%m-%d")
@@ -1152,8 +1264,9 @@ class Dian115Sign(_PluginBase):
             history = []
         if not isinstance(history, list):
             raise RuntimeError("旧转盘待核对记录异常，停止抽奖")
-        # 重启恢复幂等，不能反复增加未知请求或丢弃未解决记录。
-        updated = history if marker in history else history + [marker]
+        # 重启恢复幂等，不能反复增加未知请求或丢弃未解决记录；已处理的标记不重复归档。
+        identity = self._pending_entry_identity
+        updated = history if marker in [identity(item) for item in history if isinstance(item, dict)] else history + [marker]
         self.save_data("dian115_wheel_pending_history", updated)
         if self.get_data("dian115_wheel_pending_history") != updated:
             raise RuntimeError("旧转盘待核对记录保存失败，停止抽奖")
@@ -1166,12 +1279,17 @@ class Dian115Sign(_PluginBase):
         """每次消费前预检；未知请求占一个计划名额，保留核对后继续剩余名额。"""
         if not self._wheel_lock.acquire(blocking=False):
             return {"status": "执行中", "results": [], "error": "转盘任务正在运行"}
+        today = datetime.now().strftime("%Y-%m-%d")
+        if getattr(self, "_manual_stop", None) is not None and self._manual_stop.is_set():
+            self._wheel_lock.release()
+            return {"status": "已停止", "results": [], "error": "用户手动停止抽奖", "planned": None,
+                    "attempted": 0, "pending_count": None, "used_today": None, "max_plays": None,
+                    "date": today, "confirmed_used": None}
         self._active_wheel_stop = self._wheel_stop
         results, error, initial_remaining, uncertain = [], "", None, False
         attempted, paid_result_received = 0, False
         throttles = 0
         last_used, last_maximum, baseline_used = None, None, None
-        today = datetime.now().strftime("%Y-%m-%d")
         progress = None
         try:
             last = self.get_data("dian115_wheel_last") or {}
@@ -1386,20 +1504,28 @@ class Dian115Sign(_PluginBase):
         used, maximum = wheel.get("used_today"), wheel.get("max_plays")
         quota = f"{used}/{maximum}" if used is not None and maximum is not None else "获取失败"
         attempted = wheel.get("attempted", len(rows))
-        headline = (f"🎡 转盘计划 {planned} 次，实际 {attempted} 次" if planned is not None
-                    else f"🎡 转盘本轮结束（实际 {attempted} 次）")
+        if planned is not None:
+            headline = f"🎡 转盘 {attempted}/{planned} 次"
+            if _notice_len(headline) > NOTICE_WIDTH:
+                headline = f"🎡 转盘 {attempted}/{planned}"
+        else:
+            headline = f"🎡 转盘 {attempted} 次"
+        headline = _notice_fit(headline)
         lines = [headline]
         if attempted > len(rows):
-            lines.append(f"已确认 {len(rows)} 次，结果待核对 {attempted - len(rows)} 次")
+            lines.append(_notice_fit(f"确认{len(rows)}次 待核{attempted - len(rows)}次"))
         if rows:
-            lines.extend(["🎁 中奖汇总：", *(f"• {name} ×{count}" for name, count in names.items()),
-                          f"{'已确认消耗' if attempted > len(rows) else '本次消耗'}：{sum(int(row['cost']) for row in rows)} 积分",
-                          f"积分奖励：{sum(int(row.get('points') or 0) for row in rows):+d}"])
-        lines.append(f"今日已用：{quota}")
+            lines.append("🎁 中奖汇总")
+            lines.extend(_notice_item(name, count) for name, count in names.items())
+            cost = sum(int(row["cost"]) for row in rows)
+            points = sum(int(row.get("points") or 0) for row in rows)
+            lines += _notice_field("💸", "消耗", f"{cost} 积分")
+            lines += _notice_field("🎁", "奖励", f"{points:+d}")
+        lines.append(_notice_fit(f"今日已用：{quota}"))
         if wheel.get("checked") and wheel.get("pending_count"):
-            lines.append("次数和余额已核对，未返回的奖项仍待核对")
+            lines.append("ℹ️ 次数余额已核对")
         if wheel.get("error"):
-            lines.append(f"⚠️ {wheel['error']}" if not rows else f"⚠️ 提前结束：{wheel['error']}")
+            lines += _notice_field("⚠️", "提前结束", wheel["error"])
         return lines
 
     # ======================== 定时任务 ========================
@@ -1500,6 +1626,9 @@ class Dian115Sign(_PluginBase):
             logger.info("癫影签到：已有签到任务在执行，跳过本次触发")
             return
         try:
+            if not self._stopped:
+                self._manual_stop.clear()
+                self._wheel_stop.clear()
             self._sign_attempt(manual=manual, retrying=retrying)
         finally:
             self._sign_lock.release()
@@ -1568,6 +1697,7 @@ class Dian115Sign(_PluginBase):
             result["wheel_points"] = None
             wheel_date = result["wheel"].get("date") or datetime.now().strftime("%Y-%m-%d")
             if ("rate_limited" not in result["wheel"].get("error", "") and
+                    "用户手动停止" not in result["wheel"].get("error", "") and
                     wheel_date == datetime.now().strftime("%Y-%m-%d")):
                 try:
                     self._wheel_pace()
@@ -1619,77 +1749,94 @@ class Dian115Sign(_PluginBase):
         """发送签到结果通知"""
         if not result:
             return
-        today = result.get("date") or datetime.now().strftime("%Y-%m-%d")
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
+        award = int(result.get("award") or 0)
         if result.get("ok") and not result.get("already"):
             mode_label = "运气签" if result.get("mode") == self.SIGN_MODE_LUCKY else "普通签"
             tier_label = self.LUCKY_TIERS.get(result.get("tier") or "", "")
-            award = int(result.get("award") or 0)
-            if result.get("mode") == self.SIGN_MODE_LUCKY and tier_label:
-                title_emoji = "🎉" if tier_label == "大奖" else ("😰" if award < 0 else "🎲")
-            else:
-                title_emoji = "✅"
-            lines = [
-                f"📅 癫影签到成功",
-                "",
-                f"{title_emoji} 签到模式：{mode_label}" + (f" · {tier_label}" if tier_label and result.get("mode") == self.SIGN_MODE_LUCKY else ""),
-                f"🧧 获得积分：{'+' if award >= 0 else ''}{award}",
-                f"💰 当前余额：{result.get('balance', '—')}",
-                f"🔥 连续签到：{result.get('streak', '—')} 天",
-                "",
-                f"🕒 {now}",
-            ]
-            title = f"癫影签到成功（{today}）"
-            text = "\n".join(lines)
-        elif result.get("ok") and result.get("already"):
-            title = f"癫影已签到（{today}）"
+            mode_line = f"🎲 {mode_label}" + (
+                f"·{tier_label}"
+                if tier_label and result.get("mode") == self.SIGN_MODE_LUCKY
+                else ""
+            )
+            title = "✅ 癫影签到成功"
             text = "\n".join([
-                f"📅 今日已完成签到，无需重复操作",
-                "",
-                f"💰 当前余额：{result.get('balance', '—')}",
-                f"🔥 连续签到：{result.get('streak', '—')} 天",
-                "",
-                f"🕒 {now}",
+                _notice_time(),
+                mode_line,
+                *_notice_field("🧧", "获得", f"{'+' if award >= 0 else ''}{award}"),
+                *_notice_field("💰", "余额", result.get("balance", "—")),
+                *_notice_field("🔥", "连续", f"{result.get('streak', '—')} 天"),
+            ])
+        elif result.get("ok") and result.get("already"):
+            title = "✅ 癫影今日已签到"
+            text = "\n".join([
+                _notice_time(),
+                "✅ 今日已签到",
+                *_notice_field("💰", "余额", result.get("balance", "—")),
+                *_notice_field("🔥", "连续", f"{result.get('streak', '—')} 天"),
             ])
         else:
             attempts = max(int(result.get("attempts") or 1), 1)
-            if attempts > 1:
-                retry_line = f"🔁 已自动重试 {attempts - 1} 次（间隔 {self._retry_interval} 分钟），今日不再重试"
-            else:
-                retry_line = f"🔁 未自动重试：{result.get('stop_reason') or '未安排重试'}"
-            title = f"癫影签到失败（{today}）"
+            retry_lines = (
+                _notice_field("🔁", "已重试", f"{attempts - 1} 次")
+                if attempts > 1
+                else _notice_field("🔁", "未自动重试", result.get("stop_reason") or "未安排")
+            )
+            title = "❌ 癫影签到失败"
             text = "\n".join([
-                f"❌ 失败原因：{result.get('msg') or '未知'}",
-                retry_line,
-                "",
-                f"⚠️ 请检查 Token 是否有效或网络是否可达",
-                "",
-                f"🕒 {now}",
+                _notice_time(),
+                "❌ 签到失败",
+                f"原因：{_notice_fit(result.get('msg') or '未知', 11)}",
+                *retry_lines,
+                "⚠️ 检查Token或网络",
             ])
 
+        pending_entries: list = []
         if result.get("wheel") is not None:
             wheel = result["wheel"]
-            sign_line = (f"✅ 签到：{'今日已签到' if result.get('already') else '成功，获得 ' + str(result.get('award', 0)) + ' 积分'}")
-            wheel_lines = self._wheel_summary(wheel)
-            # 运行失败原因仍放在余额之后，历史提示与本轮结果分开。
-            error_line = wheel_lines.pop() if wheel.get("error") and wheel_lines else None
+            sign_line = (
+                "✅ 今日已签到"
+                if result.get("already")
+                else _notice_fit(f"✅ 签到：{'+' if award >= 0 else ''}{award}")
+            )
+            wheel_lines = self._wheel_summary({**wheel, "error": ""})
+            pending_warning: list = []
             try:
                 archived = self.get_data("dian115_wheel_pending_history") or []
                 if isinstance(archived, list):
-                    dates = [str(item.get("date")) for item in archived if isinstance(item, dict) and item.get("date")]
+                    pending_entries = [
+                        item for item in archived
+                        if isinstance(item, dict) and not item.get("handled") and item.get("date")
+                    ]
+                    dates = [str(item.get("date")) for item in pending_entries]
                     if dates:
-                        wheel_lines.append(f"⚠️ 先前转盘结果仍待核对（{dates[-1]}），不影响今日抽奖")
+                        latest = dates[-1]
+                        pending_warning.append(
+                            f"⚠️ 待核对 {latest[5:] if len(latest) >= 10 else latest}"
+                        )
             except Exception:
-                wheel_lines.append("⚠️ 历史待核对记录获取失败")
-            # 和独立癫影娱乐插件一致：余额在停止原因之前。
-            text = "\n".join([sign_line, *wheel_lines,
-                              f"💰 当前余额：{result.get('wheel_points') if result.get('wheel_points') is not None else '获取失败'}",
-                              *([error_line] if error_line else [])])
+                pending_warning.append("⚠️ 历史记录读取失败")
+            points = result.get("wheel_points")
+            balance_value = str(points) if points is not None else "获取失败"
+            error_lines = (
+                _notice_field("⚠️", "提前结束", wheel["error"])
+                if wheel.get("error") else []
+            )
+            text = "\n".join([
+                _notice_time(),
+                sign_line,
+                *wheel_lines,
+                *pending_warning,
+                *_notice_field("💰", "余额", balance_value),
+                *error_lines,
+            ])
+        sent = False
         try:
             self.post_message(mtype=NotificationType.Plugin, title=title, text=text)
+            sent = True
         except Exception as e:
             logger.error(f"癫影通知发送失败：{e}")
+        if sent and pending_entries:
+            self._mark_wheel_pending_handled(pending_entries)
 
     # ======================== 数据存储 ========================
 
@@ -1872,7 +2019,10 @@ class Dian115Sign(_PluginBase):
             archived = self.get_data("dian115_wheel_pending_history") or []
             if not isinstance(archived, list):
                 raise ValueError("历史待核对记录无效")
-            archived_dates = [str(item.get("date")) for item in archived if isinstance(item, dict) and item.get("date")]
+            archived_dates = [
+                str(item.get("date")) for item in archived
+                if isinstance(item, dict) and not item.get("handled") and item.get("date")
+            ]
             if archived_dates:
                 wheel_lines.append("历史待核对（" + "、".join(archived_dates[-3:]) + "），不影响今日额度")
         except Exception:

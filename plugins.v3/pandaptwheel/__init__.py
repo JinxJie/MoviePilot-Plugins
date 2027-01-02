@@ -56,6 +56,138 @@ def _now():
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
+NOTICE_WIDTH = 14
+
+
+def _notice_len(text):
+    """通知行宽：BMP 字符计 1，补充平面 emoji 计 2（与浏览器字符串长度一致）。"""
+    return sum(2 if ord(ch) > 0xFFFF else 1 for ch in str(text))
+
+
+def _notice_fit(text, limit=NOTICE_WIDTH):
+    value = " ".join(str(text or "").split())
+    if _notice_len(value) <= limit:
+        return value
+    out = ""
+    for ch in value:
+        if _notice_len(out + ch) > max(0, limit - 1):
+            break
+        out += ch
+    return out + "…"
+
+
+def _notice_time():
+    value = _now()
+    try:
+        return datetime.fromisoformat(str(value)).strftime("🕒 %m-%d %H:%M")
+    except ValueError:
+        return f"🕒 {str(value)[5:16]}"
+
+
+def _notice_field(icon, label, value):
+    """单行放得下就一行，否则标签一行、数值一行；保证每行不超过 14 字宽。"""
+    value = " ".join(str(value).split())
+    for candidate in (f"{icon} {label}：{value}", f"{icon} {label} {value}"):
+        if _notice_len(candidate) <= NOTICE_WIDTH:
+            return [candidate]
+    compact = value.replace(",", "")
+    for candidate in (f"{icon} {label}：{compact}", f"{icon} {label} {compact}"):
+        if _notice_len(candidate) <= NOTICE_WIDTH:
+            return [candidate]
+    tail = value if _notice_len(value) <= NOTICE_WIDTH else _notice_fit(value)
+    return [f"{icon} {label}", tail]
+
+
+def _notice_single(icon, label, value, unit=""):
+    """大奖前五行用：尽量压成一行，依次去掉单位空格、千分位和标签。"""
+    value = " ".join(str(value).split())
+    compact = value.replace(",", "")
+    suffix = f" {unit}" if unit else ""
+    candidates = [
+        f"{icon} {label}：{value}{suffix}",
+        f"{icon} {label}：{compact}{suffix}",
+        f"{icon} {label}：{compact}{unit}",
+        f"{icon} {label}{compact}{unit}",
+    ] if label else []
+    candidates += [
+        f"{icon} {compact}{unit}",
+        f"{icon}{compact}{unit}",
+        f"{icon} {compact}",
+        f"{icon}{compact}",
+    ]
+    for candidate in candidates:
+        if candidate and _notice_len(candidate) <= NOTICE_WIDTH:
+            return candidate
+    return _notice_fit(candidates[0], NOTICE_WIDTH)
+
+
+def _notice_item(name, count):
+    """奖品行：长名称先单独一行，数量缩进一行，保留完整名称与数量。"""
+    name = " ".join(str(name or "").split())
+    suffix = f" ×{count}"
+    if _notice_len("• " + name + suffix) <= NOTICE_WIDTH:
+        return f"• {name}{suffix}"
+    if _notice_len("• " + name) <= NOTICE_WIDTH:
+        return f"• {name}\n  ×{count}"
+    return f"• {_notice_fit(name, NOTICE_WIDTH - 2)}\n  ×{count}"
+
+
+def _notice_num(value):
+    text = f"{float(value):,.2f}"
+    return text[:-3] if text.endswith(".00") else text
+
+
+def _notice_reason(reason):
+    """停止原因压缩到 11 字，保留可核对的关键事实。"""
+    text = " ".join(str(reason or "已完成").split())
+    replacements = (
+        ("命中大奖，已按设置停止", "大奖后停止"),
+        ("命中大奖后停止", "大奖后停止"),
+        ("达到最大抽奖次数", "达到上限"),
+        ("达到本轮安全上限", "达到上限"),
+        ("保留魔力或余额不足", "余额不足"),
+        ("保留蝌蚪或余额不足", "余额不足"),
+        ("读取站点或账本失败", "读取失败"),
+        ("用户手动停止", "手动停止"),
+        ("配置重载", "配置变更"),
+        ("配置已变更", "配置变更"),
+        ("插件服务停止", "服务停止"),
+        ("已完成", "完成"),
+    )
+    for old, new in replacements:
+        if old in text:
+            return _notice_fit(new, NOTICE_WIDTH - 3)
+    return _notice_fit(text, NOTICE_WIDTH - 3)
+
+
+def _notice_hit_items(hits):
+    items = []
+    for hit in hits:
+        name, sep, count = str(hit).rpartition(" ×")
+        if not sep:
+            name, count = str(hit), "1"
+        items.append((" ".join(name.split()), count.strip()))
+    return items
+
+
+def _notice_hits(hits):
+    """大奖奖品行：优先完整展示，过长时压缩名称并保留数量；返回(行, 是否截断)。"""
+    items = [(name, f"×{count}") for name, count in _notice_hit_items(hits)]
+    full = "、".join(name + suffix for name, suffix in items)
+    if _notice_len("🏆 " + full) <= NOTICE_WIDTH:
+        return "🏆 " + full, False
+    compact = "、".join(name.replace(" ", "") + suffix for name, suffix in items)
+    if _notice_len("🏆" + compact) <= NOTICE_WIDTH:
+        return "🏆" + compact, False
+    if len(items) == 1:
+        name, suffix = items[0]
+        room = max(1, NOTICE_WIDTH - _notice_len("🏆 ") - _notice_len(suffix))
+        return f"🏆 {_notice_fit(name, room)}{suffix}", True
+    suffix = f"等{len(items)}项"
+    room = max(1, NOTICE_WIDTH - _notice_len("🏆 ") - _notice_len(suffix))
+    return f"🏆 {_notice_fit(items[0][0], room)}{suffix}", True
+
+
 def _summary(records):
     result = {"rounds": len(records), "count": 0, "cost": 0, "earned": 0, "wins": 0}
     for record in records:
@@ -76,7 +208,7 @@ class PandaPTWheel(_PluginBase):
     plugin_name = "PANDA幸运大转盘·焕新版"
     plugin_desc = "PANDA 幸运大转盘工作台：单抽与 10/20/50/100 连抽、定时、通知、独立盈亏账本与只读站点记录"
     plugin_icon = "https://raw.githubusercontent.com/JinxJie/MoviePilot-Plugins/main/icons/pandaptwheel.png"
-    plugin_version = "3.0.4"
+    plugin_version = "3.0.5"
     plugin_author = "JinxJie"
     author_url = "https://github.com/JinxJie"
     plugin_config_prefix = "pandaptwheel_"
@@ -772,7 +904,7 @@ class PandaPTWheel(_PluginBase):
             self._store(data)
             self._refresh_statistics(data)
 
-    def _finish_round(self, round_id, reason):
+    def _finish_round(self, round_id, reason, final_balance=None):
         with self._data_lock:
             data = self._refresh_statistics(self._load_data())
             for entry in data["confirmed"]:
@@ -781,6 +913,13 @@ class PandaPTWheel(_PluginBase):
             record = next((item for item in data["round_records"] if item.get("id") == round_id), None)
             if record is not None:
                 record["stop_reason"] = reason
+            if isinstance(final_balance, (int, float)) and not isinstance(final_balance, bool):
+                final_time = _now()
+                data["balance"] = {"value": final_balance, "time": final_time}
+                if record is not None:
+                    record["balance"] = final_balance
+                    record["balance_time"] = final_time
+                    record["balance_final"] = True
             try:
                 self._store_statistics(data)
             except Exception:
@@ -801,49 +940,66 @@ class PandaPTWheel(_PluginBase):
             if prize["type"] in ("vip", "invite") or any(word in name.casefold() for word in keywords)
         ]
 
+    @staticmethod
+    def _unknown_identity(entry):
+        if not isinstance(entry, dict):
+            return entry
+        return {key: value for key, value in entry.items() if key not in ("handled", "handled_at")}
+
+    @classmethod
+    def _unhandled_unknown_history(cls, data):
+        history = data.get("unknown_history", []) if isinstance(data, dict) else []
+        if not isinstance(history, list):
+            return []
+        return [item for item in history if not (isinstance(item, dict) and item.get("handled"))]
+
+    def _mark_unknown_history_handled(self, entries):
+        """历史待核对已在通知中提示一次，自动标记已处理，后续不再重复提示。"""
+        if not entries:
+            return
+        try:
+            with self._data_lock:
+                data = self._load_data()
+                targets = [self._unknown_identity(item) for item in entries]
+                stamp = _now()
+                changed = False
+                updated = []
+                for item in data.get("unknown_history", []):
+                    if (not (isinstance(item, dict) and item.get("handled"))
+                            and self._unknown_identity(item) in targets):
+                        updated.append({**item, "handled": True, "handled_at": stamp})
+                        changed = True
+                    else:
+                        updated.append(item)
+                if not changed:
+                    return
+                data["unknown_history"] = updated
+                self._store_statistics(data)
+        except Exception as error:
+            logger.warning("PANDA 历史待核对标记已处理失败：%s", type(error).__name__)
+
     def _notify(self, settings, title, body):
+        unhandled_history = []
         if settings["notify"] and not self._skip_optional_network():
             try:
-                lines = [f"🕒 {_now()}", "", body]
+                lines = [_notice_time(), *str(body or "").strip().splitlines()]
                 try:
                     with self._data_lock:
                         data = self._load_data()
-                    if "本轮结束" in title and (
-                        data.get("pending")
-                        or data.get("unknown_history")
-                        or data.get("confirmed")
-                        or data.get("statistics_dirty")
-                    ):
-                        lines[2] = (
-                            "🐾 竹篮清单还没齐，先核实账目，再看完整收获。\n"
-                            + body.partition("\n")[2]
-                        )
+                    unhandled_history = self._unhandled_unknown_history(data)
                     if data.get("pending"):
-                        lines.append(
-                            "⚠️ 有一批结果还没核实，本次清单仅列已入账部分，请到工作台核对。"
-                        )
-                    if data.get("unknown_history"):
-                        lines.append(
-                            f"⚠️ 另有 {len(data['unknown_history'])} 笔历史结果待核对，未计入清单，请到工作台查看。"
-                        )
+                        lines.append("⚠️ 有1笔待核对")
+                        lines.append("以下仅计已确认")
+                    if unhandled_history:
+                        lines.append(f"⚠️ 历史待核对{len(unhandled_history)}笔")
                     if data.get("confirmed") or data.get("statistics_dirty"):
-                        lines.append(
-                            "ℹ️ 统计正在等候补算，确认流水已保存，这份清单可能还没列全。"
-                        )
+                        lines.append("ℹ️ 统计待补算")
                 except (ValueError, OSError, TypeError):
-                    if "本轮结束" in title:
-                        lines[2] = (
-                            "🐾 竹篮账目暂未齐全，请先核对完整结果。\n"
-                            + body.partition("\n")[2]
-                        )
-                    lines.append(
-                        "⚠️ 暂时读不到完整账本状态，请到工作台核对后再看本轮收获。"
-                    )
-                if "命中大奖" in title:
-                    lines.pop(1)
-                self.post_message(
-                    title="🐼 PANDA幸运大转盘 · " + title, text="\n".join(lines)
-                )
+                    lines.append("⚠️ 账本状态读取失败")
+                    lines.append("请到工作台核对")
+                self.post_message(title=title, text="\n".join(lines))
+                if unhandled_history:
+                    self._mark_unknown_history_handled(unhandled_history)
             except Exception:
                 logger.warning("PANDA 通知发送失败")
 
@@ -1029,39 +1185,45 @@ class PandaPTWheel(_PluginBase):
                 count += size
                 hits = self._big_prize_hits(result, settings)
                 if hits:
+                    hits_line, clipped = _notice_hits(hits)
                     notification_balance = "获取失败"
                     if settings["notify"]:
                         try:
                             current_balance, _ = self._read_balance(client)
-                            notification_balance = f"{current_balance:,.2f}"
+                            notification_balance = _notice_num(current_balance)
                         except Exception as error:
                             logger.warning("PANDA 大奖通知余额读取失败：%s", type(error).__name__)
-                    prizes = "、".join(hits)
-                    ending = (
-                        "🧺 珍藏竹篮已经合上，已按设置停下本轮，安心收下这份惊喜。"
-                        if settings["grand_stop"]
-                        else "🐾 这份好运先替你装好，后续仍按你的设置执行。"
-                    )
-                    self._notify(
-                        settings,
-                        "竹林报喜 · 命中大奖！",
-                        f"🏆 恭喜抽中：{prizes}\n"
-                        f"🎲 本轮已抽：{count} 次\n💰 当前余额：{notification_balance} 魔力\n\n{ending}",
-                    )
+                    ending = "🛑 已按设置停止" if settings["grand_stop"] else "🎲 继续抽奖"
+                    jackpot_lines = [
+                        hits_line,
+                        _notice_single("🎲", "已抽", f"{count} 次"),
+                        _notice_single("💰", "余额", notification_balance, "魔力"),
+                        "",
+                        ending,
+                    ]
+                    if clipped:
+                        jackpot_lines += ["", "🎁 完整奖品", *[
+                            _notice_item(name, amount)
+                            for name, amount in _notice_hit_items(hits)
+                        ]]
+                    self._notify(settings, "🎋 竹林报喜·命中大奖！", "\n".join(jackpot_lines))
                 if hits and settings["grand_stop"]:
                     reason = "命中大奖后停止"
                     break
                 if next_report and count >= next_report:
-                    prizes = "\n".join(
-                        f"• {name} × {prize['count']}"
+                    prizes = [
+                        _notice_item(name, prize["count"])
                         for name, prize in result["prizes"].items()
-                    )
+                    ]
                     self._notify(
                         settings,
-                        "熊猫巡场 · 运行播报",
-                        f"🐾 熊猫探出脑袋，送来一份进度小笺。\n\n"
-                        f"🎲 本轮已确认：{count} 抽\n💰 余额估计：{estimate:,.2f} 魔力\n"
-                        f"🧺 最近一批入篮：\n{prizes or '• 本批奖品明细尚未就绪，仅记消耗'}",
+                        "🐼 熊猫巡场·运行播报",
+                        "\n".join([
+                            *_notice_field("🎲", "已确认", f"{count} 抽"),
+                            *_notice_field("💰", "余额估", f"{_notice_num(estimate)} 魔力"),
+                            "🎁 本批奖品",
+                            *(prizes or ["• 暂无奖品"]),
+                        ]),
                     )
                     next_report = (count // settings["notify_interval"] + 1) * settings["notify_interval"]
                 if maximum and count >= maximum:
@@ -1077,7 +1239,23 @@ class PandaPTWheel(_PluginBase):
             self._error = reason
         finally:
             try:
-                record = self._finish_round(round_id, reason)
+                final_balance = None
+                has_record = False
+                with self._data_lock:
+                    try:
+                        has_record = any(
+                            item.get("id") == round_id
+                            for item in self._load_data().get("round_records", [])
+                            if isinstance(item, dict)
+                        )
+                    except Exception:
+                        has_record = False
+                if has_record and client is not None and not self._storage_failed and not self._skip_optional_network():
+                    try:
+                        final_balance, _ = self._read_balance(client)
+                    except Exception as error:
+                        logger.warning("PANDA 结算余额读取失败：%s", type(error).__name__)
+                record = self._finish_round(round_id, reason, final_balance)
                 self._cleanup_mail(client, settings)
                 if record:
                     logger.info(
@@ -1090,17 +1268,18 @@ class PandaPTWheel(_PluginBase):
                     )
                     self._notify(
                         settings,
-                        "竹篮盘点 · 本轮结束",
+                        "🐼 竹篮盘点·本轮结束",
                         self._build_summary(record, reason),
                     )
                 else:
                     logger.info("PANDA 本轮结束：原因=%s，未产生可入账结果", reason)
                     self._notify(
                         settings,
-                        "熊猫歇脚 · 任务停止" if self._error else "熊猫歇脚 · 本轮结束",
-                        "🐼 熊猫先坐下来陪你，这轮还没有可盘点的抽奖记录。\n"
-                        f"⏹️ 停止原因：{self._error or reason}\n"
-                        "若有结果等待核实，请先到工作台查看，暂不评价本轮赚亏。",
+                        "🐼 熊猫歇脚·任务停止" if self._error else "🐼 熊猫歇脚·本轮结束",
+                        "\n".join([
+                            f"⏹️ {_notice_reason(self._error or reason)}",
+                            "ℹ️ 暂无可盘点记录",
+                        ]),
                     )
             finally:
                 self._close_client(client)
@@ -1108,34 +1287,29 @@ class PandaPTWheel(_PluginBase):
     @staticmethod
     def _build_summary(record, reason):
         pnl, cost = record["pnl"], record["cost"]
-        if not record["count"]:
-            verdict = "🐾 竹篮还没装进已确认的收获，先把情况看清。"
-        elif pnl > 0 and cost > 0 and pnl >= cost:
-            verdict = "🎋 竹林大丰收！熊猫抱着满满一篮惊喜回家啦。"
-        elif pnl > 0:
-            verdict = "🐼 熊猫往竹篮里多放了一把嫩笋，小赚也值得开心。"
-        elif pnl == 0:
-            verdict = "⚖️ 竹篮两边刚刚好，这轮魔力收支打了个平手。"
-        elif cost > 0 and -pnl >= cost / 2:
-            verdict = "🫂 这轮竹篮轻了不少，熊猫先给你一个结结实实的抱抱。"
-        else:
-            verdict = "🍵 少了几根嫩笋，熊猫陪你喝口茶，今天辛苦啦。"
+        lines = [
+            *_notice_field("🎲", "已确认", f"{record['count']} 抽"),
+            *_notice_field("💸", "投入", f"{_notice_num(cost)} 魔力"),
+            *_notice_field("💰", "收回", f"{_notice_num(record['earned'])} 魔力"),
+            *_notice_field(
+                "🟢" if pnl >= 0 else "🔴",
+                "盈亏",
+                f"{'+' if pnl >= 0 else ''}{_notice_num(pnl)} 魔力",
+            ),
+        ]
         balance = record.get("balance")
-        balance_text = f"{balance:,.2f} 魔力" if balance is not None else "暂不可用"
-        prizes = "\n".join(
-            f"• {name} × {prize['count']}" for name, prize in record["prizes"].items()
+        balance_text = f"{_notice_num(balance)} 魔力" if balance is not None else "暂不可用"
+        lines += _notice_field(
+            "💰", "余额" if record.get("balance_final") else "余额估", balance_text
         )
-        return (
-            f"{verdict}\n\n"
-            f"🎲 已确认抽数：{record['count']} 抽\n"
-            f"💸 投入魔力：{cost:,.2f} 魔力\n"
-            f"💰 收回魔力：{record['earned']:,.2f} 魔力\n"
-            f"{'🟢' if pnl >= 0 else '🔴'} 本轮盈亏：{pnl:+,.2f} 魔力\n"
-            f"🎋 余额估计：{balance_text}（最近入账估计，非实时）\n"
-            f"⏹️ 停止原因：{reason}\n\n"
-            f"🧺 熊猫的收获清单：\n{prizes or '• 暂无可列出的奖品，未就绪明细请到工作台核对。'}\n\n"
-            "🤍 收好竹篮，也照顾好自己的心情。"
-        )
+        lines.append(f"⏹️ {_notice_reason(reason)}")
+        lines.append("🎁 收获清单")
+        prizes = [
+            _notice_item(name, prize["count"])
+            for name, prize in record["prizes"].items()
+        ]
+        lines += prizes or ["• 暂无奖品"]
+        return "\n".join(lines)
 
     def _api_workbench_refresh(self, request: RefreshRequest | None = None):
         request = request or RefreshRequest()
@@ -1286,7 +1460,7 @@ class PandaPTWheel(_PluginBase):
                 "site_records", {"records": [], "total": 0, "page": 1, "limit": 50, "refreshed_at": None, "error": None}
             ),
             "outcome_unknown": deepcopy(guard) if guard else None,
-            "unknown_history": deepcopy(data.get("unknown_history", []))[-20:],
+            "unknown_history": deepcopy(self._unhandled_unknown_history(data))[-20:],
             "statistics_dirty": bool(data.get("statistics_dirty")),
             "statistics_pending": len(data.get("confirmed", [])),
             "mail_cleanup": {**self._mail_status, "blocked_unknown": self._mail_protected(data)},

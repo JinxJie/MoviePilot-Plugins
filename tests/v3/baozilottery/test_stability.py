@@ -296,9 +296,9 @@ def test_experimental_reclaim_failure_never_interrupts_draw_statistics_or_notifi
     settlement = next(
         message["text"]
         for message in obj.messages
-        if message["title"].endswith("抽奖结束")
+        if message["title"].endswith("本轮结束")
     )
-    assert "回收已暂停（测试功能异常）" in settlement and "完成次数：2" in settlement
+    assert "暂停·回收" in settlement and "完成：2 次" in settlement
 
 
 @pytest.mark.parametrize("controlled", [True, False])
@@ -317,9 +317,9 @@ def test_cleanup_failure_notification_preserves_safe_stage_only(controlled, capl
         assert obj._run()["success"]
     text = "\n".join(message["text"] for message in obj.messages)
     assert "secret-test-value" not in text + caplog.text
-    assert (
-        "删除提交被拒绝（HTTP 403）" if controlled else "清理处理异常（RuntimeError）"
-    ) in text
+    assert "清信：异常" in text
+    if controlled:
+        assert "站内信删除提交被拒绝（HTTP 403）" in caplog.text
 
 
 def test_balance_readout_failure_mid_round_uses_last_known_balance():

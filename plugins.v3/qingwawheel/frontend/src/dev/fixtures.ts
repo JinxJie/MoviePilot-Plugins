@@ -96,6 +96,7 @@ export const previewSnapshot: WorkbenchSnapshot = {
     error: '站点记录接口返回 HTTP 500',
   },
   outcome_unknown: null,
+  unknown_history: [],
 };
 
 /** 仅供本地 UI 预览和组件测试使用，不会被 federation 构建入口引用。 */

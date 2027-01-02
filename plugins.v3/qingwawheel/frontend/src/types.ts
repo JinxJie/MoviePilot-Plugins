@@ -87,6 +87,8 @@ export interface WorkbenchSnapshot {
   site_records: SiteWheelRecords;
   /** 上次付费提交结果未知时非空；非空期间后端拒绝再次提交。 */
   outcome_unknown: UnknownOutcome | null;
+  /** 已归档的历史未知结果；清除提示不改动已确认账本。 */
+  unknown_history: UnknownOutcome[];
 }
 
 export type PluginConfig = Record<string, unknown> & {

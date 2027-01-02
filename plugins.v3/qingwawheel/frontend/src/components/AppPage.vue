@@ -275,6 +275,23 @@ async function resolveUnknown(consumed: boolean): Promise<void> {
   }
 }
 
+async function clearUnknownHistory(): Promise<void> {
+  if (
+    typeof window !== 'undefined' &&
+    !window.confirm('确认已在站点核对完这些批次？将只清除提示，不改动已入账统计。')
+  )
+    return;
+  try {
+    await requestHost(props.api, 'post', pluginPath(props.pluginId, '/workbench/resolve'), {
+      consumed: false,
+    });
+    requestError.value = '';
+    await refresh(siteRecordsPage.value, siteRecordsLimit.value);
+  } catch (error) {
+    requestError.value = errorMessage(error);
+  }
+}
+
 function changeSiteRecordsLimit(event: Event): void {
   siteRecordsLimit.value = Number((event.target as HTMLSelectElement).value);
   siteRecordsPage.value = 1;
@@ -438,6 +455,22 @@ onBeforeUnmount(() => {
             </button>
             <button class="button button-danger" type="button" @click="resolveUnknown(true)">
               站点已扣费
+            </button>
+          </div>
+        </div>
+        <div v-else-if="snapshot.unknown_history.length" class="guard-banner" role="status">
+          <div>
+            <strong>有 {{ snapshot.unknown_history.length }} 笔历史结果未计入统计</strong>
+            <p>
+              最近一笔：{{ formatRecordTime(snapshot.unknown_history.at(-1)?.time) }} · 约
+              {{ formatNumber(snapshot.unknown_history.at(-1)?.count) }} 抽 /
+              {{ formatNumber(snapshot.unknown_history.at(-1)?.cost) }}
+              蝌蚪。已归档，不影响后续抽奖； 到站点核对后可清除提示。
+            </p>
+          </div>
+          <div class="guard-actions">
+            <button class="button button-secondary" type="button" @click="clearUnknownHistory">
+              已在站点核对，清除提示
             </button>
           </div>
         </div>

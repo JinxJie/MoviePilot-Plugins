@@ -262,16 +262,24 @@ def test_unknown_result_guard_survives_runs_and_confirmation_without_blocking_ma
     obj._clean_messages = MagicMock(return_value=0)
     assert obj._run()["count"] == 0
     obj._clean_messages.assert_called_once_with(session)
-    assert obj.get_data("pending") is None and obj._unknown_mail_guard()
-    assert "历史未知结果待核对" in obj.messages[-1]["text"]
-    assert "中奖邮件仍按设置清理" in obj.messages[-1]["text"]
+    assert obj.get_data("pending") is None and not obj._unknown_mail_guard()
+    text = obj.messages[-1]["text"]
+    assert "历史未知结果待核对" in text
+    assert "清信：已清理 0 封" in text
+    assert all(module._notice_len(line) <= 14 for line in text.splitlines())
+    if source != "guard_only":
+        history = obj.get_data("unknown_history")
+        assert history and all(
+            item.get("handled") is True and item.get("handled_at") for item in history
+        )
     again, _ = plugin([], **config)
     again.data = obj.data
     again._session = lambda: session
     again._clean_messages = MagicMock(return_value=0)
     assert again._run()["success"]
     again._clean_messages.assert_called_once_with(session)
-    assert "中奖邮件清理仍按自动清理设置执行" in str(again.get_page())
+    assert "历史未知结果待核对" not in again.messages[-1]["text"]
+    assert "存在尚未核对的历史未知抽奖" not in str(again.get_page())
     archive = again.get_data("unknown_history")
     statistics = again.get_data("statistics")
     again.init_plugin({**config, "confirm_unknown": True})
@@ -286,7 +294,7 @@ def test_unknown_result_guard_survives_runs_and_confirmation_without_blocking_ma
 
 def test_unknown_guard_is_saved_before_archiving_and_survives_history_truncation():
     obj, session = plugin(
-        [Response(payload={"ret": 1, "msg": "魔力不足"})], clean_mail=True
+        [Response(payload={"ret": 1, "msg": "魔力不足"})], clean_mail=True, notify=False
     )
     archive = [{"time": str(index), "count": 1, "cost": 100} for index in range(200)]
     marker = {"time": "new", "count": 1, "cost": 100}
@@ -671,8 +679,8 @@ def test_history_save_failure_keeps_confirmed_cost_and_prizes():
     assert len(session.posts) == 1 and obj.get_data("pending")
     assert not obj.get_data("history")
     clean.assert_called_once_with(session)
-    assert "本轮消耗：100 魔力" in obj.messages[-1]["text"]
-    assert "本轮盈亏：-95 魔力" in obj.messages[-1]["text"]
+    assert "消耗：100 魔力" in obj.messages[-1]["text"]
+    assert "盈亏：-95 魔力" in obj.messages[-1]["text"]
     assert "魔力 5 ×1" in obj.messages[-1]["text"]
 
 
@@ -1209,7 +1217,7 @@ def test_run_cleans_confirmed_mail_after_stopping(ending, clean_mail):
         if "/messages.php" in url:
             mail_gets.append(url)
             assert not any(
-                message["title"].endswith("抽奖结束") for message in obj.messages
+                message["title"].endswith("本轮结束") for message in obj.messages
             )
             return Response(text=next(pages))
         return original_get(url, **kwargs)
@@ -1250,7 +1258,7 @@ def test_run_cleans_confirmed_mail_after_stopping(ending, clean_mail):
     if ending == "stop_service":
         # 服务停止/重载只保证写账收敛，跳过清信与结算通知。
         assert not any(
-            message["title"].endswith("抽奖结束") for message in obj.messages
+            message["title"].endswith("本轮结束") for message in obj.messages
         )
         assert "服务停止" in result["message"]
         assert not obj._lock.locked() and obj._run_finished.is_set()
@@ -1259,13 +1267,13 @@ def test_run_cleans_confirmed_mail_after_stopping(ending, clean_mail):
         settlement = next(
             message["text"]
             for message in obj.messages
-            if message["title"].endswith("抽奖结束")
+            if message["title"].endswith("本轮结束")
         )
-        assert "完成次数：1" in settlement and "本轮消耗：100 魔力" in settlement
-        assert "本轮盈亏：-95 魔力" in settlement and "魔力 5 ×1" in settlement
-        assert result["message"] in settlement
-        assert "临时邀请回收：未启用" in settlement
-        assert "中奖站内信清理：已确认清理 1 封中奖通知" in settlement
+        assert "完成：1 次" in settlement and "消耗：100 魔力" in settlement
+        assert "盈亏：-95 魔力" in settlement and "魔力 5 ×1" in settlement
+        assert f"⏹️ {module._notice_reason(result['message'])}" in settlement
+        assert "回收：未启用" in settlement
+        assert "清信：已清理 1 封" in settlement
         assert parse_qs(mail_posts[0][1]["data"]) == {
             "action": ["moveordel"],
             "messages[]": ["17"],
@@ -1276,12 +1284,12 @@ def test_run_cleans_confirmed_mail_after_stopping(ending, clean_mail):
         settlement = next(
             message["text"]
             for message in obj.messages
-            if message["title"].endswith("抽奖结束")
+            if message["title"].endswith("本轮结束")
         )
         expected_mail = "未启用"
-        assert f"中奖站内信清理：{expected_mail}" in settlement
+        assert f"清信：{expected_mail}" in settlement
     assert obj.get_data("pending") is None
-    assert obj.messages[-1]["title"].endswith("抽奖结束")
+    assert obj.messages[-1]["title"].endswith("本轮结束")
     assert not obj._lock.locked() and not obj._stop_requested.is_set()
 
 
@@ -1313,21 +1321,21 @@ def test_stop_before_first_draw_still_cleans_old_wins_and_sends_settlement(contr
         assert not [
             message
             for message in obj.messages
-            if message["title"].endswith("抽奖结束")
+            if message["title"].endswith("本轮结束")
         ]
         assert not obj._lock.locked() and not obj._stop_requested.is_set()
         return
     clean.assert_called_once_with(session)
     settlements = [
-        message for message in obj.messages if message["title"].endswith("抽奖结束")
+        message for message in obj.messages if message["title"].endswith("本轮结束")
     ]
     assert len(settlements) == 1
     assert (
-        "完成次数：0" in settlements[0]["text"]
-        and "本轮消耗：0 魔力" in settlements[0]["text"]
+        "完成：0 次" in settlements[0]["text"]
+        and "消耗：0 魔力" in settlements[0]["text"]
     )
-    assert "临时邀请回收：未启用" in settlements[0]["text"]
-    assert "中奖站内信清理：已确认清理 3 封中奖通知" in settlements[0]["text"]
+    assert "回收：未启用" in settlements[0]["text"]
+    assert "清信：已清理 3 封" in settlements[0]["text"]
     assert not obj._lock.locked() and not obj._stop_requested.is_set()
 
 
@@ -1366,10 +1374,10 @@ def test_stop_config_reload_keeps_current_round_notification_and_cleanup_options
     assert clean.call_count == int(clean_mail)
     assert len(obj.messages) == int(notify)
     if notify:
-        assert obj.messages[0]["title"].endswith("抽奖结束")
-        assert "本轮消耗：100 魔力" in obj.messages[0]["text"]
-        expected_mail = "已确认清理 2 封中奖通知" if clean_mail else "未启用"
-        assert f"中奖站内信清理：{expected_mail}" in obj.messages[0]["text"]
+        assert obj.messages[0]["title"].endswith("本轮结束")
+        assert "消耗：100 魔力" in obj.messages[0]["text"]
+        expected_mail = "已清理 2 封" if clean_mail else "未启用"
+        assert f"清信：{expected_mail}" in obj.messages[0]["text"]
     assert obj._clean_mail is not clean_mail and obj._notify is not notify
 
 
@@ -1389,10 +1397,10 @@ def test_cleanup_failure_keeps_settlement_and_releases_run_lock(notify, caplog):
     assert "清理未完成" in caplog.text
     assert len(obj.messages) == (1 if notify else 0)
     if notify:
-        assert obj.messages[0]["title"].endswith("抽奖结束")
-        assert "本轮消耗：100 魔力" in obj.messages[0]["text"]
+        assert obj.messages[0]["title"].endswith("本轮结束")
+        assert "消耗：100 魔力" in obj.messages[0]["text"]
         assert (
-            "中奖站内信清理：未能确认完成：清理处理异常（RuntimeError）"
+            "清信：异常"
             in obj.messages[0]["text"]
         )
     assert not obj._lock.locked() and not obj._stop_requested.is_set()
@@ -2005,8 +2013,8 @@ def test_pending_clear_failure_stops_after_confirmed_request():
     assert "站点已确认" in result["message"] and "保存失败" in result["message"]
     assert len(session.posts) == 1 and obj.get_data("pending")
     assert len(obj.get_data("history")) == 1
-    assert "完成次数：1" in obj.messages[-1]["text"]
-    assert "本轮消耗：100 魔力" in obj.messages[-1]["text"]
+    assert "完成：1 次" in obj.messages[-1]["text"]
+    assert "消耗：100 魔力" in obj.messages[-1]["text"]
     assert "谢谢参与 ×1" in obj.messages[-1]["text"]
 
 
@@ -2174,7 +2182,7 @@ def test_maximum_recalculates_target_from_latest_balance(first_prize, caplog):
         and "进度=1/3" in requests[1]
         and "进度=2/3" in requests[2]
     )
-    assert "当前余额：1,000,000 魔力" in obj.messages[-1]["text"]
+    assert "1,000,000 魔力" in obj.messages[-1]["text"]
 
 
 @pytest.mark.parametrize("mode", ["auto", "bulk"])
@@ -2341,8 +2349,8 @@ def test_continuous_reinvests_prize_and_stops_at_reserve():
         result = obj._run()
     assert result["count"] == 2 and len(session.posts) == 2
     assert "魔力不足" in result["message"]
-    assert len([m for m in obj.messages if "运行状态" in m["title"]]) == 2
-    assert "当前余额：2,100" in obj.messages[-1]["text"]
+    assert len([m for m in obj.messages if "运行播报" in m["title"]]) == 2
+    assert "余额：2,100" in obj.messages[-1]["text"]
 
 
 def test_continuous_stop_and_unknown_result():
@@ -2393,24 +2401,27 @@ def test_bulk_progress_grand_prize_and_template(balance, displayed):
     assert "大奖" in result["message"]
     assert read_page.call_count == 4
     progress, jackpot, settlement = obj.messages
-    assert "运行状态" in progress["title"] and "已抽：10 次" in progress["text"]
-    assert "本轮战利品" in progress["text"]
-    assert jackpot["title"] == "🎉 欧气爆棚 · 命中大奖！"
+    assert "运行播报" in progress["title"] and "已抽：10 次" in progress["text"]
+    assert "战利品" in progress["text"]
+    assert jackpot["title"] == "🎉 欧气爆棚·命中大奖！"
+    balance_line = "💰 余额：0 魔力" if balance == 0 else "💰1234567.25魔力"
     assert jackpot["text"].splitlines()[1:5] == [
-        "🏆 恭喜抽中：VIP 7天 ×1",
-        "🎲 本轮已抽：10 次",
-        f"💰 当前余额：{displayed} 魔力",
+        "🏆 VIP 7天×1",
+        "🎲 已抽：10 次",
+        balance_line,
         "",
     ]
-    assert "见好就收，已替你停下本轮" in jackpot["text"]
+    assert "🛑 已按设置停止" in jackpot["text"]
     assert result["message"] == "命中大奖，已按设置停止"
-    assert "命中大奖，已按设置停止" in settlement["text"]
+    assert "⏹️ 大奖后停止" in settlement["text"]
     assert "止损" not in jackpot["text"] + settlement["text"]
-    assert "本轮盈亏" in settlement["text"]
+    assert "盈亏" in settlement["text"]
     for message in obj.messages:
         assert message["text"].startswith("🕒 ")
-        assert f"当前余额：{displayed} 魔力" in message["text"]
-        assert "当前余额：2,200" not in message["text"]
+        assert all(module._notice_len(line) <= 14 for line in message["text"].splitlines())
+        assert "2,200" not in message["text"]
+    if balance == 0:
+        assert all("0 魔力" in message["text"] for message in obj.messages)
     assert obj.get_data("pending") is None
 
 
@@ -2430,10 +2441,10 @@ def test_progress_notifications_keep_cumulative_prizes_and_reset_for_next_run(
     obj, session = plugin(responses, count=draws, mode=mode, notify_interval=draws // 2)
     assert obj._run()["success"]
     progress = [
-        message["text"] for message in obj.messages if "运行状态" in message["title"]
+        message["text"] for message in obj.messages if "运行播报" in message["title"]
     ]
     assert len(progress) == 2
-    assert all("本轮战利品" in text and "本区间奖品" not in text for text in progress)
+    assert all("战利品" in text and "本区间奖品" not in text for text in progress)
     assert (
         f"已抽：{draws // 2} 次" in progress[0] and f"已抽：{draws} 次" in progress[1]
     )
@@ -2447,7 +2458,7 @@ def test_progress_notifications_keep_cumulative_prizes_and_reset_for_next_run(
     obj.messages.clear()
     assert obj._run()["success"]
     progress = [
-        message["text"] for message in obj.messages if "运行状态" in message["title"]
+        message["text"] for message in obj.messages if "运行播报" in message["title"]
     ]
     assert len(progress) == 2
     assert all("魔力 5" not in text and "魔力 10" not in text for text in progress)
@@ -2470,9 +2481,10 @@ def test_progress_notification_reads_post_draw_balance_without_grand_prize():
     assert result["success"] and result["count"] == 1 and len(session.posts) == 1
     assert read_page.call_count == 4
     progress, settlement = obj.messages
-    assert "运行状态" in progress["title"] and "抽奖结束" in settlement["title"]
-    assert "当前余额：2,100 魔力" in progress["text"]
+    assert "运行播报" in progress["title"] and "本轮结束" in settlement["title"]
+    assert "余额：2,100 魔力" in progress["text"]
     assert "谢谢参与 ×1" in progress["text"]
+    assert all(module._notice_len(line) <= 14 for line in progress["text"].splitlines())
 
 
 @pytest.mark.parametrize("grand_stop", [True, False])
@@ -2494,20 +2506,24 @@ def test_grand_prize_notification_without_progress_uses_live_balance(grand_stop,
     assert len(session.posts) == (1 if grand_stop else 2)
     assert read_page.call_count == len(balances)
     jackpot, settlement = obj.messages
-    assert "命中大奖" in jackpot["title"] and "抽奖结束" in settlement["title"]
+    assert "命中大奖" in jackpot["title"] and "本轮结束" in settlement["title"]
     preview = [jackpot["title"], *jackpot["text"].splitlines()]
     assert preview[1].startswith("🕒 ")
+    prize_line = "🏆 VIP 7天×1" if mode == "single" else "🏆 VIP 7天等2项"
     assert preview[2:5] == [
-        f"🏆 恭喜抽中：{displayed_prizes}",
-        f"🎲 本轮已抽：{draws} 次",
-        "💰 当前余额：2,100 魔力",
+        prize_line,
+        f"🎲 已抽：{draws} 次",
+        "💰 余额：2,100 魔力",
     ]
     assert preview[5] == ""
-    assert jackpot["text"].count(f"🏆 恭喜抽中：{displayed_prizes}") == 1
+    assert all(module._notice_len(line) <= 14 for line in preview)
+    if mode == "bulk":
+        assert "🎁 完整奖品" in jackpot["text"]
+        assert "VIP 7天" in jackpot["text"] and "魔力 1000000" in jackpot["text"]
     if grand_stop:
-        assert "见好就收，已替你停下本轮" in jackpot["text"]
+        assert "🛑 已按设置停止" in jackpot["text"]
     else:
-        assert "别急着走，好运还在路上" in jackpot["text"]
+        assert "🎲 继续抽奖" in jackpot["text"]
         assert "已按设置停止" not in jackpot["text"]
     assert obj.get_data("pending") is None
 
@@ -2548,7 +2564,7 @@ def test_no_progress_or_grand_prize_skips_notification_balance_read():
         result = obj._run()
     assert result["success"] and len(session.posts) == 1
     assert read_page.call_count == 3
-    assert len(obj.messages) == 1 and "抽奖结束" in obj.messages[0]["title"]
+    assert len(obj.messages) == 1 and "本轮结束" in obj.messages[0]["title"]
 
 
 @pytest.mark.parametrize("grand_stop", [True, False])
@@ -2575,13 +2591,14 @@ def test_notification_balance_failure_preserves_messages_and_draw_result(
     assert len(session.posts) == result["count"]
     assert read_page.call_count == len(reads)
     progress, jackpot = obj.messages[:2]
-    assert "运行状态" in progress["title"] and "命中大奖" in jackpot["title"]
+    assert "运行播报" in progress["title"] and "命中大奖" in jackpot["title"]
     for message in (progress, jackpot):
-        assert "当前余额：获取失败" in message["text"]
+        assert "余额：获取失败" in message["text"]
         assert "2,200" not in message["text"]
-    assert "VIP 7天 ×1" in jackpot["text"]
+        assert all(module._notice_len(line) <= 14 for line in message["text"].splitlines())
+    assert "VIP 7天×1" in jackpot["text"]
     if not grand_stop:
-        assert "当前余额：2,000 魔力" in obj.messages[2]["text"]
+        assert "余额：2,000 魔力" in obj.messages[2]["text"]
     assert "通知余额读取失败：RuntimeError" in caplog.text
     assert "获取失败" not in obj.messages[-1]["text"]
     assert obj.get_data("pending") is None
@@ -3083,7 +3100,7 @@ def test_continuous_draw_checks_real_inventory_with_unrecognized_prize_label(
 
     obj._notify_result = MagicMock(
         side_effect=lambda title, lines, **kwargs: (
-            obj._stop_requested.set() if "运行状态" in title else None
+            obj._stop_requested.set() if "运行播报" in title else None
         )
     )
     session.get.side_effect = get
@@ -3107,9 +3124,9 @@ def test_continuous_draw_checks_real_inventory_with_unrecognized_prize_label(
         "当前临时邀请：1 个" in caplog.text and "已确认回收：本轮 1 个" in caplog.text
     )
     progress = next(
-        call for call in obj._notify_result.call_args_list if "运行状态" in call.args[0]
+        call for call in obj._notify_result.call_args_list if "运行播报" in call.args[0]
     )
-    assert any("已确认回收 1 个" in line for line in progress.args[1])
+    assert any("已回收 1 个" in line for line in progress.args[1])
 
 
 @pytest.mark.parametrize(
@@ -3180,7 +3197,7 @@ def test_run_confirms_last_reclaim_when_site_disables_empty_inventory_controls(s
     assert len(reclaim_posts) == 1
     assert reclaim_posts[0].kwargs["data"]["invite_type"] == "temporary"
     settlement = obj.messages[-1]["text"]
-    assert "临时邀请回收：已确认回收 1 个临时邀请" in settlement
+    assert "回收：已回收 1 个" in settlement
     assert "回收已暂停" not in settlement
 
 
@@ -3715,9 +3732,9 @@ def test_run_notification_preserves_partial_invite_reclaims(failure, expected):
     settlement = obj.messages[-1]["text"]
     # 新逻辑以页面库存下降作为唯一凭据：中断前已确认的下降必须如实保留，
     # 结算不得把它们算成 0，也不得把未确认的提交算成成功。
-    assert f"已确认回收 {expected} 个临时邀请" in settlement
-    assert "未发送回收请求" in settlement or "暂停" in settlement
-    assert "中奖站内信清理：未启用" in settlement
+    assert f"回收{expected}个" in settlement
+    assert "暂停" in settlement or "重试" in settlement
+    assert "清信：未启用" in settlement
     assert obj.get_data("pending") is None
     assert not obj._lock.locked()
 
@@ -3742,9 +3759,11 @@ def test_run_notification_reports_zero_invites_or_inventory_read_failure(availab
     ):
         result = obj._run()
     assert result["success"]
-    expected = "临时邀请回收：已确认回收 0 个临时邀请"
-    assert expected in obj.messages[-1]["text"]
-    assert ("本次库存读取失败" in obj.messages[-1]["text"]) is not available
+    text = obj.messages[-1]["text"]
+    if available:
+        assert "已回收 0 个" in text and "重试" not in text
+    else:
+        assert "回收0个·重试" in text
     assert session.post.call_count == 1
 
 
@@ -3765,7 +3784,7 @@ def test_run_notification_includes_completed_mail_cleanup(deleted):
     with patch.object(obj, "_clean_messages", side_effect=cleanup):
         result = obj._run()
     assert result["success"] and len(obj.messages) == 1
-    assert f"中奖站内信清理：已确认清理 {deleted} 封中奖通知" in obj.messages[0]["text"]
+    assert f"清信：已清理 {deleted} 封" in obj.messages[0]["text"]
 
 
 def test_run_rechecks_invites_after_every_confirmed_single_draw():
@@ -3871,7 +3890,7 @@ def test_run_reclaims_before_balance_and_after_each_confirmed_ledger():
     assert sum(row["cost"] for row in obj.get_data("history")) == 200
     assert obj.get_data("pending") is None
     assert session.post.call_count == 2
-    assert "临时邀请回收：已确认回收 2 个临时邀请" in obj.messages[-1]["text"]
+    assert "回收：已回收 2 个" in obj.messages[-1]["text"]
 
 
 def test_run_reclaims_confirmed_invite_prize_before_grand_prize_stop():
@@ -3911,10 +3930,10 @@ def test_run_reclaims_confirmed_invite_prize_before_grand_prize_stop():
     assert obj.get_data("history")[0]["cost"] == 100
     assert read_page.call_count == 4
     progress, jackpot, settlement = obj.messages
-    assert "运行状态" in progress["title"] and "命中大奖" in jackpot["title"]
-    assert "临时邀请回收：已确认回收 1 个" in progress["text"]
+    assert "运行播报" in progress["title"] and "命中大奖" in jackpot["title"]
+    assert "回收：已回收 1 个" in progress["text"]
     for message in (progress, jackpot, settlement):
-        assert "当前余额：27,200 魔力" in message["text"]
+        assert "27200 魔力" in message["text"]
 
 
 @pytest.mark.parametrize("failure_phase", ["initial", "after_confirmed_draw"])
@@ -3951,14 +3970,14 @@ def test_run_reclaim_unconfirmed_result_disables_retry_for_round_and_preserves_d
     )
     assert sum(row["magic"] for row in history) == target_count * 5
     assert (
-        f"本轮消耗：{module.format_magic(target_count * 100)} 魔力"
+        f"消耗：{module.format_magic(target_count * 100)} 魔力"
         in obj.messages[-1]["text"]
     )
     assert (
-        f"本轮盈亏：-{module.format_magic(target_count * 95)} 魔力"
+        f"盈亏：-{module.format_magic(target_count * 95)} 魔力"
         in obj.messages[-1]["text"]
     )
-    assert "临时邀请回收：回收已暂停" in obj.messages[-1]["text"]
+    assert "暂停·回收" in obj.messages[-1]["text"]
 
 
 def test_reclaim_read_failure_after_submit_is_not_inventory_unavailable():
@@ -4024,7 +4043,7 @@ def test_run_reclaims_four_invite_wins_after_initial_read_failure_immediately(ca
     assert "库存检查已恢复" in caplog.text
     assert "定时邀请检查跳过" not in caplog.text
     assert "本轮 1 个，当前剩余 0 个" in caplog.text
-    assert "临时邀请回收：已确认回收 4 个临时邀请" in obj.messages[-1]["text"]
+    assert "回收：已回收 4 个" in obj.messages[-1]["text"]
 
 
 def test_run_repeated_read_failures_observe_cooldown_and_eventually_recover(caplog):

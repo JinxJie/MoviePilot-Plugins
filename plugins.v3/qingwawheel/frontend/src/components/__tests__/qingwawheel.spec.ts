@@ -403,6 +403,28 @@ describe('QingWaWheel frontend', () => {
     wrapper.unmount();
   });
 
+  it('shows archived unknown history and clears it only after confirmation', async () => {
+    window.scrollTo = vi.fn();
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const archived = structuredClone(previewSnapshot);
+    archived.unknown_history = [{ count: 10, cost: 20000, time: '2026-12-05 20:00:00' }];
+    const { api } = makeApi(archived);
+    const wrapper = mount(AppPage, { props: { api, pluginId: previewPluginId } });
+    await flushPromises();
+    expect(wrapper.text()).toContain('有 1 笔历史结果未计入统计');
+    expect(wrapper.text()).toContain('20,000');
+    await wrapper
+      .findAll('button')
+      .find((item) => item.text().includes('已在站点核对，清除提示'))!
+      .trigger('click');
+    await flushPromises();
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('只清除提示'));
+    expect(api.post).toHaveBeenCalledWith(`plugin/${previewPluginId}/workbench/resolve`, {
+      consumed: false,
+    });
+    wrapper.unmount();
+  });
+
   it('configuration page uses QingWa branding and emits through the host contract', async () => {
     const { api } = makeApi();
     const wrapper = mount(Config, {
